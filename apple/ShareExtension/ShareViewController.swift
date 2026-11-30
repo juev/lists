@@ -4,7 +4,6 @@ import UniformTypeIdentifiers
 
 /// What the host app handed over, reduced to what a task can hold.
 struct SharedContent {
-    var title = ""
     var notes = ""
     var files: [URL] = []
     /// R102: why an item that was shared did not arrive, for the log.
@@ -20,7 +19,8 @@ final class ShareViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        collect { [weak self] content in
+        let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
+        Self.collect(items) { [weak self] content in
             guard let self else { return }
             // R137: without the group the extension would open a database of its own, which Lists never reads.
             let store = Storage.groupContainer == nil ? nil : try? Storage.openStore()
@@ -87,13 +87,20 @@ final class ShareViewController: NSViewController {
         }
     }
 
-    private func collect(_ done: @escaping (SharedContent) -> Void) {
+    static func collect(_ items: [NSExtensionItem], _ done: @escaping (SharedContent) -> Void) {
         var content = SharedContent()
         let group = DispatchGroup()
         let lock = NSLock()
-        let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
+        func appendNote(_ text: String) {
+            guard !text.isEmpty else { return }
+            lock.withLock {
+                if !content.notes.isEmpty { content.notes += "\n" }
+                content.notes += text
+            }
+        }
+
         for item in items {
-            if let text = item.attributedContentText?.string, !text.isEmpty { content.notes = text }
+            if let text = item.attributedContentText?.string { appendNote(text) }
             for provider in item.attachments ?? [] {
                 if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                     group.enter()
@@ -109,7 +116,7 @@ final class ShareViewController: NSViewController {
                     group.enter()
                     provider.loadItem(forTypeIdentifier: UTType.url.identifier) { value, _ in
                         if let url = Self.url(from: value) {
-                            lock.withLock { content.notes = [content.notes, url.absoluteString].filter { !$0.isEmpty }.joined(separator: "\n") }
+                            appendNote(url.absoluteString)
                         }
                         group.leave()
                     }
@@ -135,24 +142,14 @@ final class ShareViewController: NSViewController {
                     group.enter()
                     provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) { value, _ in
                         if let text = value as? String {
-                            lock.withLock { content.notes = [content.notes, text].filter { !$0.isEmpty }.joined(separator: "\n") }
+                            appendNote(text)
                         }
                         group.leave()
                     }
                 }
             }
         }
-        group.notify(queue: .main) {
-            // The first line becomes the title; a long text stays whole in the note.
-            let firstLine = content.notes.split(separator: "\n").first.map(String.init) ?? ""
-            if !firstLine.isEmpty {
-                content.title = String(firstLine.prefix(120))
-                if content.notes == content.title { content.notes = "" }
-            } else if let file = content.files.first {
-                content.title = file.deletingPathExtension().lastPathComponent
-            }
-            done(content)
-        }
+        group.notify(queue: .main) { done(content) }
     }
 
     /// Whether the file lies in `folder` or under it, links followed.
@@ -184,11 +181,17 @@ struct ShareForm: View {
     @State private var listId = "inbox"
     @State private var error: String?
     @State private var saving = false
+    @FocusState private var titleFocused: Bool
+
+    private var canSave: Bool {
+        notice == nil && !saving && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextField(L("Title"), text: $title)
                 .font(.title3)
+                .focused($titleFocused)
                 .onSubmit(save)
             if !content.notes.isEmpty {
                 Text(content.notes).font(.callout).foregroundStyle(.secondary).lineLimit(3)
@@ -209,19 +212,18 @@ struct ShareForm: View {
                 Button(L("Cancel"), action: onCancel).keyboardShortcut(.cancelAction)
                 Button(L("Add"), action: save)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(notice != nil || saving || title.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!canSave)
             }
         }
         .padding(16)
         .onAppear {
-            title = content.title
             listId = defaultListId
+            DispatchQueue.main.async { titleFocused = true }
         }
     }
 
     private func save() {
-        guard notice == nil else { return }
-        guard !saving else { return }
+        guard canSave else { return }
         saving = true
         error = nil
         onSave(title, content.notes, listId) { failure in
