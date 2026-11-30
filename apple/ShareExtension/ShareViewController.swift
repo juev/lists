@@ -20,7 +20,8 @@ final class ShareViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        collect { [weak self] content in
+        let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
+        Self.collect(items) { [weak self] content in
             guard let self else { return }
             // R137: without the group the extension would open a database of its own, which Lists never reads.
             let store = Storage.groupContainer == nil ? nil : try? Storage.openStore()
@@ -87,11 +88,10 @@ final class ShareViewController: NSViewController {
         }
     }
 
-    private func collect(_ done: @escaping (SharedContent) -> Void) {
+    static func collect(_ items: [NSExtensionItem], _ done: @escaping (SharedContent) -> Void) {
         var content = SharedContent()
         let group = DispatchGroup()
         let lock = NSLock()
-        let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         for item in items {
             if let text = item.attributedContentText?.string, !text.isEmpty { content.notes = text }
             for provider in item.attachments ?? [] {
@@ -148,8 +148,6 @@ final class ShareViewController: NSViewController {
             if !firstLine.isEmpty {
                 content.title = String(firstLine.prefix(120))
                 if content.notes == content.title { content.notes = "" }
-            } else if let file = content.files.first {
-                content.title = file.deletingPathExtension().lastPathComponent
             }
             done(content)
         }
@@ -184,11 +182,17 @@ struct ShareForm: View {
     @State private var listId = "inbox"
     @State private var error: String?
     @State private var saving = false
+    @FocusState private var titleFocused: Bool
+
+    private var canSave: Bool {
+        notice == nil && !saving && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextField(L("Title"), text: $title)
                 .font(.title3)
+                .focused($titleFocused)
                 .onSubmit(save)
             if !content.notes.isEmpty {
                 Text(content.notes).font(.callout).foregroundStyle(.secondary).lineLimit(3)
@@ -209,19 +213,21 @@ struct ShareForm: View {
                 Button(L("Cancel"), action: onCancel).keyboardShortcut(.cancelAction)
                 Button(L("Add"), action: save)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(notice != nil || saving || title.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!canSave)
             }
         }
         .padding(16)
         .onAppear {
             title = content.title
             listId = defaultListId
+            if content.title.isEmpty && !content.files.isEmpty {
+                DispatchQueue.main.async { titleFocused = true }
+            }
         }
     }
 
     private func save() {
-        guard notice == nil else { return }
-        guard !saving else { return }
+        guard canSave else { return }
         saving = true
         error = nil
         onSave(title, content.notes, listId) { failure in

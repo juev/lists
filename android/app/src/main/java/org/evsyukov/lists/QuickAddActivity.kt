@@ -46,7 +46,7 @@ import uniffi.lists_core.TaskItem
 import uniffi.lists_core.TaskList
 
 /** What another app handed over, reduced to what a task can hold. */
-private data class Shared(val title: String = "", val notes: String = "", val files: List<Uri> = emptyList())
+internal data class Shared(val title: String = "", val notes: String = "", val files: List<Uri> = emptyList())
 
 /**
  * Quick entry over whatever is on screen. Reached from "Share", from the
@@ -122,7 +122,7 @@ class QuickAddActivity : ComponentActivity() {
         pasted = EntryPrefs.clipboardNote(this)
     }
 
-    private fun read(intent: Intent): Shared = when (intent.action) {
+    internal fun read(intent: Intent): Shared = when (intent.action) {
         Intent.ACTION_PROCESS_TEXT -> fromText(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(), null)
         Intent.ACTION_SEND -> fromText(
             intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty(),
@@ -130,8 +130,6 @@ class QuickAddActivity : ComponentActivity() {
         ).copy(files = listOfNotNull(stream(intent)))
         Intent.ACTION_SEND_MULTIPLE -> Shared(files = streams(intent))
         else -> Shared()
-    }.let { shared ->
-        if (shared.title.isEmpty() && shared.files.isNotEmpty()) shared.copy(title = str(R.string.file)) else shared
     }
 
     /** The subject or the first line becomes the title; a longer text stays whole in the note. */
