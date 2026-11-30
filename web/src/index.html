@@ -166,7 +166,7 @@ const RU = {
   "No tasks": "Задач нет", "Nothing found": "Ничего не найдено", "Synced": "Синхронизировано", "Sync failed": "Синхронизация не удалась",
   "waiting": "ожидает отправки", "Deleted": "Удалено", "Undo": "Отменить", "Created": "Создано", "Task completed": "Выполнено", "Moved to the next occurrence": "Перенесено на следующий повтор",
   "not downloaded yet": "ещё не загружено", "downloading…": "загружается…", "could not download, try later": "не удалось загрузить, попробуйте позже", "Attachments waiting to sync": "Вложения ждут синхронизации", "Download": "Скачать", "Close": "Закрыть", "from": "с", "Delete list": "Удалить список", "Delete this list and move its tasks to the trash?": "Удалить список и отправить его задачи в корзину?",
-  "Sort": "Сортировка", "Manually": "Вручную", "By due date": "По сроку", "By priority": "По приоритету", "By title": "По названию", "Rename": "Переименовать", "time": "время",
+  "Sort": "Сортировка", "Manually": "Вручную", "By due date": "По сроку", "By start date": "По дате начала", "By priority": "По приоритету", "By title": "По названию", "Rename": "Переименовать", "time": "время", "Move up": "Переместить выше", "Move down": "Переместить ниже", "Manual order": "Ручной порядок",
   "Sign in with single sign-on": "Войти через единый вход", "Import…": "Импорт…", "tasks": "задач", "attachments": "вложений",
   "Projects": "Проекты", "Filters": "Фильтры", "New filter": "Новый фильтр", "Make it a project": "Сделать проектом", "Turn back into a task": "Сделать обычной задачей", "Complete project": "Выполнить проект", "Project completed": "Проект выполнен",
   "Filter": "Фильтр", "Date": "Дата", "Any": "Любой", "The coming days": "Ближайшие дни", "No date": "Без даты", "Days": "Дней", "Priority at least": "Приоритет не ниже",
@@ -210,7 +210,7 @@ const ZH = {
   "All done for today": "今天的都完成了", "No tasks": "没有任务", "Nothing found": "没有找到结果", "Synced": "已同步", "Sync failed": "同步失败", "waiting": "项等待上传", "Deleted": "已删除",
   "Undo": "撤销", "Created": "已创建", "Task completed": "任务已完成", "Moved to the next occurrence": "已移到下一次", "not downloaded yet": "尚未下载", "downloading…": "正在下载…", "could not download, try later": "下载失败，请稍后再试",
   "Attachments waiting to sync": "等待同步的附件", "Download": "下载", "Close": "关闭", "from": "从", "Delete list": "删除清单", "Delete this list and move its tasks to the trash?": "要删除此清单并把其中的任务移到回收站吗？", "Sort": "排序",
-  "Manually": "手动", "By due date": "按到期日", "By priority": "按优先级", "By title": "按标题", "Rename": "重命名", "time": "时间", "Sign in with single sign-on": "使用单点登录",
+  "Manually": "手动", "By due date": "按到期日", "By start date": "按开始日期", "By priority": "按优先级", "By title": "按标题", "Rename": "重命名", "time": "时间", "Move up": "上移", "Move down": "下移", "Manual order": "手动排序", "Sign in with single sign-on": "使用单点登录",
   "Import…": "导入…", "tasks": "任务", "attachments": "附件", "Projects": "项目", "Filters": "筛选器", "New filter": "新建筛选器", "Make it a project": "转为项目",
   "Turn back into a task": "改回任务", "Complete project": "完成项目", "Project completed": "项目已完成", "Filter": "筛选器", "Date": "日期", "Any": "任意", "The coming days": "未来几天",
   "No date": "无日期", "Days": "天", "Priority at least": "优先级不低于", "Status": "状态", "Open": "未完成", "Contains": "包含", "Save": "保存",
@@ -379,7 +379,7 @@ async function load() {
 }
 // R131: what changes a task can be taken back; the bar comes after every such action but an edit of a text.
 const UNDONE = new Set(["quickAdd", "addSubtask", "duplicate", "setStart", "setDue", "setRemind", "setPriority", "setRepeat", "addTag", "removeTag",
-  "complete", "wontDo", "reopen", "delete", "restore", "moveToList", "moveToProject", "setProject", "removeAttachment"]);
+  "complete", "wontDo", "reopen", "delete", "restore", "moveToList", "moveToProject", "setProject", "removeAttachment", "moveTodayTasks"]);
 const CREATED = new Set(["quickAdd", "addSubtask", "duplicate"]);
 const undo = () => call("undo").then(load);
 const act = async (op, args, note) => {
@@ -401,8 +401,8 @@ function sections() {
   const tasks = state.tasks, s = state.search ? "search" : state.scope;
   const runs = (key, title) => { const out = []; for (const x of tasks) { const k = key(x); if (out.length && out.at(-1).key === k) out.at(-1).tasks.push(x); else out.push({ key: k, title: title(k), tasks: [x] }); } return out; };
   if (s === "today") {
-    const late = tasks.filter(x => dayOf(x.effectiveDue || x.effectiveStart || today()) < today()), rest = tasks.filter(x => !late.includes(x));
-    return late.length ? [{ key: "late", title: t("Overdue"), bad: true, tasks: late }, { key: "today", title: t("Today"), tasks: rest }].filter(x => x.tasks.length) : [{ key: "today", tasks: rest }];
+    const overdue = tasks.filter(x => x.todayGroup === "overdue"), current = tasks.filter(x => x.todayGroup === "current");
+    return overdue.length ? [{ key: "overdue", title: t("Overdue"), bad: true, tasks: overdue }, { key: "current", title: t("Today"), tasks: current }].filter(x => x.tasks.length) : [{ key: "current", tasks: current }];
   }
   if (s === "upcoming") return runs(x => dayOf(x.effectiveDue || x.effectiveStart), k => { const d = parseDay(k).toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long" }); return k === plus(1) ? `${t("Tomorrow")} · ${d}` : d; });
   if (s === "all") return runs(x => x.list, listName);
@@ -486,7 +486,7 @@ function selectionBar() {
     state.more ? [date("Start", "start"), $("span", { class: "chip" }, prio), tag, button("Won't do", "wontDo", "Completed")] : null);
 }
 
-function taskNode(x, origin) {
+function taskNode(x, origin, section, index) {
   // R118: in the selection mode the whole row only selects; it opens no card and its mark completes nothing.
   if (state.sel) {
     const on = state.sel.has(x.id);
@@ -518,7 +518,10 @@ function taskNode(x, origin) {
       open ? null : summary(x, origin)));
   // The subtasks a search found the task by (R22); an open task shows all of its subtasks instead.
   const found = !open && x.found && x.found.length ? $("div", { class: "sub" }, x.found.map(s => subLine(s, true))) : null;
-  return $("div", { class: "task" + (open ? " open" : "") }, row, found, open && state.details[x.id] ? editor(state.details[x.id]) : null);
+  const reorder = state.scope === "today" && state.overview.todaySort === "manual" && section?.key === x.todayGroup ? $("div", { class: "chips", "aria-label": t("Manual order") },
+    $("button", { class: "link", "aria-label": t("Move up"), disabled: index === 0, onclick: () => moveTodayTask(x.id, x.todayGroup, -1) }, "↑ " + t("Move up")),
+    $("button", { class: "link", "aria-label": t("Move down"), disabled: index === section.tasks.length - 1, onclick: () => moveTodayTask(x.id, x.todayGroup, 1) }, "↓ " + t("Move down"))) : null;
+  return $("div", { class: "task" + (open ? " open" : "") }, row, reorder, found, open && state.details[x.id] ? editor(state.details[x.id]) : null);
 }
 
 function commit(el, op, id, current) {
@@ -762,10 +765,27 @@ function projectNav(p) {
 
 function listTools(l) {
   const sort = $("select", { "aria-label": t("Sort"), onchange: e => act("setListSort", { id: l.id, value: e.target.value }) },
-    [["manual", "Manually"], ["due", "By due date"], ["priority", "By priority"], ["title", "By title"]].map(([v, n]) => $("option", { value: v, selected: l.sort === v }, t(n))));
+    sortChoices.map(([v, n]) => $("option", { value: v, selected: l.sort === v }, t(n))));
   return [$("span", { class: "chip" }, sort),
     l.id === "inbox" ? null : $("button", { class: "link", onclick: () => { const name = prompt(t("List name"), l.name); if (name && name.trim()) act("renameList", { id: l.id, value: name.trim() }); } }, t("Rename")),
     l.id === "inbox" ? null : $("button", { class: "link danger", onclick: () => { if (confirm(t("Delete this list and move its tasks to the trash?"))) { state.scope = "inbox"; act("deleteList", { id: l.id }); } } }, t("Delete list"))];
+}
+
+const sortChoices = [["manual", "Manually"], ["due", "By due date"], ["start", "By start date"], ["priority", "By priority"], ["title", "By title"]];
+
+function todayTools(o) {
+  const sort = $("select", { "aria-label": t("Sort"), onchange: e => act("setTodaySort", { value: e.target.value }) },
+    sortChoices.map(([v, n]) => $("option", { value: v, selected: o.todaySort === v }, t(n))));
+  return $("span", { class: "chip" }, sort);
+}
+
+function moveTodayTask(id, group, direction) {
+  const section = sections().find(s => s.key === group), index = section?.tasks.findIndex(x => x.id === id) ?? -1;
+  if (!section || index < 0) return;
+  const target = section.tasks[index + direction];
+  if (!target) return;
+  const after = direction < 0 ? section.tasks[index - 2]?.id || null : target.id;
+  act("moveTodayTasks", { group, ids: [id], after }, t("Changed"));
 }
 
 // The filter form replaces the task list while a filter is being created or edited.
@@ -863,12 +883,13 @@ function render() {
         $("button", { id: "sync", class: o.sync.lastError ? "bad" : "", title: o.sync.lastError || "", onclick: () => call("sync").then(load, load) }, syncText), search),
       state.filterEdit ? $("div", { id: "tasks" }, filterForm(state.filterEdit)) : state.notifyEdit ? $("div", { id: "tasks" }, notifyForm()) : state.tokensEdit ? $("div", { id: "tasks" }, tokensForm()) : state.exportEdit ? $("div", { id: "tasks" }, exportForm()) : $("div", { id: "tasks" },
         state.scope.startsWith("filter:") && !state.search ? $("div", { class: "chips", style: "padding:8px 10px 0" }, $("button", { class: "link", onclick: () => { state.filterEdit = o.filters.find(f => "filter:" + f.id === state.scope); render(); } }, t("Edit"))) : null,
-        current && !state.search ? $("div", { class: "chips", style: "padding:8px 10px 0" }, listTools(current)) : null,
+        current && !state.search ? $("div", { class: "chips", style: "padding:8px 10px 0" }, listTools(current)) :
+          state.scope === "today" && !state.search ? $("div", { class: "chips", style: "padding:8px 10px 0" }, todayTools(o)) : null,
         // R126 and R32: the project is completed here, and an empty one turns back into a task, since a project is not a row of its list (R120).
         project && !state.search ? $("div", { class: "chips", style: "padding:8px 10px 0" }, $("button", { class: "link", onclick: () => completeProject(project) }, t("Complete project")),
           project.subtasks ? null : $("button", { class: "link", onclick: async () => { await call("setProject", { id: project.id, value: false }); state.scope = project.list === "inbox" ? "inbox" : "list:" + project.list; toast(t("Changed"), undo); load(); } }, t("Turn back into a task"))) : null,
         empty ? $("div", { class: "empty" }, t(state.search ? "Nothing found" : state.scope === "today" ? "All done for today" : "No tasks"))
-          : secs.map(s => [s.title ? $("div", { class: "section" + (s.bad ? " bad" : "") }, s.title) : null, s.tasks.map(x => taskNode(x, origin))]),
+          : secs.map(s => [s.title ? $("div", { class: "section" + (s.bad ? " bad" : "") }, s.title) : null, s.tasks.map((x, i) => taskNode(x, origin, s, i))]),
         state.scope === "trash" && !empty ? $("div", { style: "text-align:right;padding:14px" }, $("button", { class: "link danger", onclick: () => confirm(t("Delete everything in the trash for good?")) && act("emptyTrash") }, t("Empty Trash"))) : null,
         state.scope === "completed" && !state.search && !empty ? $("div", { style: "text-align:right;padding:14px" }, clearCompleted()) : null),
       state.sel ? selectionBar() : readOnly() || state.filterEdit || state.notifyEdit || state.tokensEdit || state.exportEdit || state.scope.startsWith("filter:") ? null : $("div", { id: "add" }, $("span", { style: "color:var(--muted)" }, "+"), add))));

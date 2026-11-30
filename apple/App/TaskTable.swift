@@ -498,7 +498,11 @@ struct TaskTable: NSViewRepresentable {
         /// A drop between rows moves the dragged tasks in a list sorted by hand, when all of them are tasks of the list
         /// rather than subtasks or tasks of a project; anywhere else the table takes nothing.
         func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo, proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-            guard model.canReorder, info.draggingSource as AnyObject === tableView, operation == .above, ordered(dragged(info)) else { return [] }
+            let ids = dragged(info)
+            guard model.canReorder, info.draggingSource as AnyObject === tableView, operation == .above, ordered(ids) else { return [] }
+            if case .today = model.effectiveScope {
+                guard let source = todayGroup(ids), todayGroup(at: row, from: source) == source else { return [] }
+            }
             return .move
         }
 
@@ -512,14 +516,65 @@ struct TaskTable: NSViewRepresentable {
 
         /// Whether all of the tasks stand in the order of the list sorted by hand.
         private func ordered(_ ids: [String]) -> Bool {
+            guard !ids.isEmpty, Set(ids).count == ids.count else { return false }
+            if case .today = model.effectiveScope { return todayGroup(ids) != nil }
             let tasks = Set((model.visibleSections.first?.tasks ?? []).map(\.id))
-            return !ids.isEmpty && ids.allSatisfy(tasks.contains)
+            return ids.allSatisfy(tasks.contains)
+        }
+
+        private func todayGroup(_ ids: [String]) -> TodayGroup? {
+            let wanted = Set(ids)
+            for section in model.visibleSections where wanted.isSubset(of: Set(section.tasks.map(\.id))) {
+                switch section.id {
+                case "overdue": return .overdue
+                case "today": return .current
+                default: return nil
+                }
+            }
+            return nil
+        }
+
+        private func todayGroup(at row: Int, from source: TodayGroup) -> TodayGroup? {
+            if row >= rows.count { return model.visibleSections.last.flatMap { todayGroup($0.id) } }
+            guard rows.indices.contains(row) else { return nil }
+            switch rows[row] {
+            case .heading("today", _): return Reorder.todayDropGroup(at: .current, from: source)
+            case .heading(let id, _): return todayGroup(id)
+            case .task(let state) where state.depth == 0: return todayGroup([state.task.id])
+            default: return nil
+            }
+        }
+
+        private func todayGroup(_ id: String) -> TodayGroup? {
+            switch id {
+            case "overdue": return .overdue
+            case "today": return .current
+            default: return nil
+            }
         }
 
         /// Moves the tasks to the place before the row with that index, the way a drop between rows does.
         @discardableResult
         func move(_ ids: [String], toRow row: Int) -> Bool {
             guard ordered(ids) else { return false }
+            if case .today = model.effectiveScope {
+                guard let group = todayGroup(ids), todayGroup(at: row, from: group) == group,
+                      let section = model.visibleSections.first(where: { todayGroup($0.id) == group }) else { return false }
+                let groupIds = section.tasks.map(\.id)
+                let groupSet = Set(groupIds)
+                let above = Set(rows.prefix(max(row, 0)).compactMap(\.taskId).filter(groupSet.contains))
+                let moves = Reorder.moves(groupIds, moving: ids, to: groupIds.filter(above.contains).count)
+                guard !moves.isEmpty else { return true }
+                var order = groupIds
+                for move in moves {
+                    order.removeAll { $0 == move.id }
+                    order.insert(move.id, at: move.after.flatMap { order.firstIndex(of: $0).map { $0 + 1 } } ?? 0)
+                }
+                let moved = order.filter(Set(ids).contains)
+                let after = order.firstIndex(of: moved[0]).flatMap { $0 > 0 ? order[$0 - 1] : nil }
+                model.moveToday(moved, group: group, after: after)
+                return true
+            }
             // The order of the list counts its tasks alone: the rows of the view above the place that are its tasks.
             let tasks = model.visibleSections.first?.tasks ?? []
             let above = Set(rows.prefix(max(row, 0)).compactMap(\.taskId))

@@ -137,6 +137,7 @@
     <string name="sort_manual">Вручную</string>
     <string name="sort_due">По сроку</string>
     <string name="sort_priority">По приоритету</string>
+    <string name="sort_start">По дате начала</string>
     <string name="sort_title">По названию</string>
     <string name="show_completed">Показывать выполненные</string>
     <string name="new_tasks">Новые задачи</string>

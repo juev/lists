@@ -1,12 +1,15 @@
 //! The object the apps talk to. Every public method is synchronous and safe
 //! to call from any thread; apps call them off the main thread.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use icu_collator::options::{CollatorOptions, Strength};
+use icu_collator::Collator;
 use jiff::civil::{time, Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
 use jiff::{SignedDuration, Timestamp, ToSpan};
@@ -27,6 +30,8 @@ use crate::undo::Step;
 use crate::{order, quickadd, recur, subtasks};
 
 const MOMENT_FMT: &str = "%Y-%m-%dT%H:%M";
+const TODAY_SORT: &str = "today_sort";
+const TITLE_ORDER: &str = "t.title COLLATE lists_title";
 
 /// R140: where the limits of this device are kept in `meta`, next to the level of the log.
 const MAX_FILE_KEY: &str = "max_file_bytes";
@@ -141,6 +146,7 @@ pub(crate) struct Writer<'a> {
     pub tx: &'a Connection,
     clock: &'a mut Clock,
     now_ms: u64,
+    fixed_clock: bool,
     pub now: DateTime,
     touched: Touched,
     /// What an action that undo can take back has written so far (R131).
@@ -400,6 +406,18 @@ fn fixed_millis(local: DateTime, offset: Offset) -> u64 {
     millis.max(0) as u64
 }
 
+/// A moment of this device's local time on the clock of the stamps.
+fn local_millis(local: DateTime, fixed_clock: bool) -> u64 {
+    match zone() {
+        Some(offset) => fixed_millis(local, offset),
+        None if fixed_clock => fixed_millis(local, Offset::UTC),
+        None => local_day_boundary(&system_time_zone(), local)
+            .unwrap_or_else(Timestamp::now)
+            .as_millisecond()
+            .max(0) as u64,
+    }
+}
+
 impl Inner {
     pub fn now(&self) -> DateTime {
         match (self.now, zone()) {
@@ -415,20 +433,6 @@ impl Inner {
         match self.now {
             Some(fixed) => fixed_millis(fixed, Offset::UTC),
             None => Timestamp::now().as_millisecond().max(0) as u64,
-        }
-    }
-
-    /// A moment of this device's local time on the clock of the stamps.
-    fn ms_of(&self, local: DateTime) -> u64 {
-        match (self.now, zone()) {
-            // A zone given by its offset has no hour that the clocks skip.
-            (_, Some(offset)) => fixed_millis(local, offset),
-            // The clock of the tests has no time zone.
-            (Some(_), None) => fixed_millis(local, Offset::UTC),
-            (None, None) => local_day_boundary(&system_time_zone(), local)
-                .unwrap_or_else(Timestamp::now)
-                .as_millisecond()
-                .max(0) as u64,
         }
     }
 
@@ -457,6 +461,7 @@ impl Inner {
                 tx: &tx,
                 clock: &mut self.clock,
                 now_ms,
+                fixed_clock: self.now.is_some(),
                 now,
                 touched: Touched::new(),
                 noted,
@@ -581,16 +586,20 @@ fn keep_done_to_value(keep: KeepDone) -> Value {
     }
 }
 
-/// One field of the shared settings (S32); none when it is not there or does not parse.
-fn setting(conn: &Connection, field: &str) -> Result<Option<Value>> {
+fn register_value(conn: &Connection, kind: &str, id: &str, field: &str) -> Result<Option<Value>> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT value FROM fields WHERE kind = ?1 AND id = ?2 AND field = ?3",
-            [KIND_SETTINGS, SETTINGS_ID, field],
+            [kind, id, field],
             |r| r.get(0),
         )
         .optional()?;
     Ok(stored.and_then(|v| serde_json::from_str::<Value>(&v).ok()))
+}
+
+/// One field of the shared settings (S32); none when it is not there or does not parse.
+fn setting(conn: &Connection, field: &str) -> Result<Option<Value>> {
+    register_value(conn, KIND_SETTINGS, SETTINGS_ID, field)
 }
 
 fn keep_done(conn: &Connection) -> Result<KeepDone> {
@@ -697,22 +706,26 @@ struct Recent {
 
 impl Recent {
     fn at(inner: &Inner) -> Result<Self> {
-        let Some(Kept { window, .. }) = kept(inner)? else {
-            return Ok(Recent {
+        Ok(Self::from_kept(kept(inner)?))
+    }
+
+    fn from_kept(kept: Option<Kept>) -> Self {
+        let Some(Kept { window, .. }) = kept else {
+            return Recent {
                 open: "t.done IS NULL".into(),
                 settled: "t.done IS NOT NULL".into(),
                 live: LIVE.into(),
                 project_records: "0".into(),
-            });
+            };
         };
-        Ok(Recent {
+        Recent {
             open: format!("(t.done IS NULL OR {window})"),
             settled: format!("(t.done IS NOT NULL AND NOT {window})"),
             live: format!("t.eff_deleted = 0 AND (t.log_of IS NULL OR {window})"),
             project_records: format!(
                 "(t.eff_deleted = 0 AND {window} AND t.log_of IN (SELECT id FROM tasks WHERE eff_parent = ?1))"
             ),
-        })
+        }
     }
 }
 
@@ -730,7 +743,10 @@ struct Kept {
 /// The value of `done` has to agree with it to the minute, so that tasks whose completion was only
 /// recorded now (an import, a calendar read for the first time) are not taken for just completed.
 fn kept(inner: &Inner) -> Result<Option<Kept>> {
-    let (now, now_ms) = (inner.now(), inner.now_ms());
+    kept_at(&inner.conn, inner.now(), inner.now_ms(), inner.now.is_some())
+}
+
+fn kept_at(conn: &Connection, now: DateTime, now_ms: u64, fixed_clock: bool) -> Result<Option<Kept>> {
     let window = |stamps: (u64, u64), done: (DateTime, DateTime)| {
         format!(
             "(substr(t.done_stamp, 1, 12) BETWEEN '{:012x}' AND '{:012x}' AND t.done BETWEEN '{}' AND '{}')",
@@ -740,7 +756,7 @@ fn kept(inner: &Inner) -> Result<Option<Kept>> {
             done.1.strftime(MOMENT_FMT)
         )
     };
-    Ok(match keep_done(&inner.conn)? {
+    Ok(match keep_done(conn)? {
         KeepDone::Seconds { seconds: 0 } => None,
         KeepDone::Seconds { seconds } => {
             let span_ms = u64::from(seconds) * 1000;
@@ -757,7 +773,8 @@ fn kept(inner: &Inner) -> Result<Option<Kept>> {
         KeepDone::EndOfDay => {
             let midnight = now.date().to_datetime(Time::MIN);
             let next = midnight.saturating_add(1.day());
-            let (from_ms, until_ms) = (inner.ms_of(midnight), inner.ms_of(next));
+            let from_ms = local_millis(midnight, fixed_clock);
+            let until_ms = local_millis(next, fixed_clock);
             Some(Kept {
                 window: window(
                     (from_ms, until_ms.saturating_sub(1)),
@@ -1132,6 +1149,12 @@ impl Store {
         let database = dir.join("lists.sqlite");
         let conn = Connection::open(&database)?;
         private_file(&database)?;
+        let mut collation = CollatorOptions::default();
+        collation.strength = Some(Strength::Secondary);
+        let titles = Collator::try_new(Default::default(), collation).map_err(|err| AppError::Storage {
+            msg: format!("could not initialize title collation: {err}"),
+        })?;
+        conn.create_collation("lists_title", move |a, b| titles.compare(a, b))?;
         crate::backup::close_backups(&dir.join("backups"))?;
         // R92: a database of an earlier schema is backed up as it is, before anything in it is changed.
         let outdated = db::schema_version(&conn)?.is_some_and(|stored| stored < db::SCHEMA_VERSION);
@@ -1250,6 +1273,57 @@ impl Store {
 
     pub fn set_list_sort(&self, id: String, sort: SortMode) -> Result<()> {
         self.list_field(id, "sort", json!(sort.as_str()))
+    }
+
+    /// The sort mode used inside each of Today's two groups (R165).
+    pub fn today_sort(&self) -> Result<SortMode> {
+        today_sort(&self.lock().conn)
+    }
+
+    pub fn set_today_sort(&self, sort: SortMode) -> Result<()> {
+        self.write(|w| w.list(INBOX_ID, TODAY_SORT, json!(sort.as_str())))
+    }
+
+    pub fn today_sections(&self) -> Result<TodaySections> {
+        let inner = self.lock();
+        let today = inner.now().date().strftime(DATE_FMT).to_string();
+        today_sections(&inner.conn, &today, &Recent::at(&inner)?, today_sort(&inner.conn)?)
+    }
+
+    /// Move tasks within one group of Today, after the given task or to the top.
+    pub fn move_today_tasks(&self, group: TodayGroup, ids: Vec<String>, after: Option<String>) -> Result<()> {
+        self.act(|w| {
+            if today_sort(w.tx)? != SortMode::Manual {
+                return Err(AppError::invalid("Today must be sorted manually"));
+            }
+            let today = w.now.date().strftime(DATE_FMT).to_string();
+            let recent = Recent::from_kept(kept_at(w.tx, w.now, w.now_ms, w.fixed_clock)?);
+            let sections = today_sections(w.tx, &today, &recent, SortMode::Manual)?;
+            let tasks = match group {
+                TodayGroup::Overdue => sections.overdue,
+                TodayGroup::Current => sections.current,
+            };
+            let original: Vec<String> = tasks.into_iter().map(|task| task.id).collect();
+            let requested: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            let (moving, mut order): (Vec<_>, Vec<_>) =
+                original.iter().cloned().partition(|id| requested.contains(id.as_str()));
+            if moving.is_empty() || moving.len() != ids.len() {
+                return Err(AppError::invalid("the moved tasks must be in the same Today group"));
+            }
+            let index = match after {
+                Some(after) => order
+                    .iter()
+                    .position(|id| id == &after)
+                    .map(|index| index + 1)
+                    .ok_or_else(|| AppError::invalid("the destination must be in the same Today group"))?,
+                None => 0,
+            };
+            order.splice(index..index, moving);
+            if order != original {
+                w.list(INBOX_ID, today_order_field(group), json!(order))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn set_list_show_done(&self, id: String, show: bool) -> Result<()> {
@@ -1475,16 +1549,10 @@ impl Store {
         match view {
             Scope::Inbox => list_tasks(conn, INBOX_ID, &recent),
             Scope::List { id } => list_tasks(conn, &id, &recent),
-            Scope::Today => query_tasks(
-                conn,
-                &format!(
-                    "WHERE {live} AND {NOT_ARCHIVED} AND {NOT_PROJECT} AND {open}
-                       AND substr({EFF_DATE}, 1, 10) <= ?1
-                       AND ({EFF_START} IS NULL OR substr({EFF_START}, 1, 10) <= ?1)
-                     ORDER BY {EFF_DATE}, t.priority DESC, t.pos, t.id"
-                ),
-                &[&today],
-            ),
+            Scope::Today => {
+                let sections = today_sections(conn, &today, &recent, today_sort(conn)?)?;
+                Ok(sections.overdue.into_iter().chain(sections.current).collect())
+            }
             Scope::Upcoming => query_tasks(
                 conn,
                 &format!(
@@ -1659,13 +1727,14 @@ impl Store {
             )?)
         };
         let open = format!("{LIVE} AND {NOT_ARCHIVED} AND {NOT_PROJECT} AND t.done IS NULL");
+        let in_today = today_condition();
         Ok(Counts {
             inbox: count(&format!("{LIVE} AND t.done IS NULL AND t.eff_list = 'inbox' AND t.eff_parent IS NULL AND t.project = 0"), &[])?,
             today: count(
-                &format!("{open} AND substr({EFF_DATE}, 1, 10) <= ?1 AND ({EFF_START} IS NULL OR substr({EFF_START}, 1, 10) <= ?1)"),
+                &format!("{open} AND {in_today}"),
                 &[&today],
             )?,
-            overdue: count(&format!("{open} AND substr({EFF_DUE}, 1, 10) < ?1"), &[&today])?,
+            overdue: count(&format!("{open} AND {in_today} AND substr({EFF_DUE}, 1, 10) < ?1"), &[&today])?,
             upcoming: count(
                 &format!("{open} AND (substr({EFF_DATE}, 1, 10) > ?1 OR ({EFF_START} IS NOT NULL AND substr({EFF_START}, 1, 10) > ?1))"),
                 &[&today],
@@ -2651,13 +2720,87 @@ pub(crate) fn complete_in(w: &mut Writer, id: &str, wont: bool) -> Result<TaskIt
     get_task(w.tx, id)
 }
 
+fn today_sort(conn: &Connection) -> Result<SortMode> {
+    let mode = register_value(conn, KIND_LIST, INBOX_ID, TODAY_SORT)?;
+    Ok(mode
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(SortMode::from_key)
+        .unwrap_or(SortMode::Due))
+}
+
+fn today_order_field(group: TodayGroup) -> &'static str {
+    match group {
+        TodayGroup::Overdue => "today_order_overdue",
+        TodayGroup::Current => "today_order_current",
+    }
+}
+
+fn today_condition() -> String {
+    format!("substr({EFF_DATE}, 1, 10) <= ?1 AND ({EFF_START} IS NULL OR substr({EFF_START}, 1, 10) <= ?1)")
+}
+
+fn today_sections(conn: &Connection, today: &str, recent: &Recent, sort: SortMode) -> Result<TodaySections> {
+    let order = match sort {
+        SortMode::Start => format!("{EFF_START} IS NULL, {EFF_START}, {EFF_DATE}, t.priority DESC"),
+        SortMode::Priority => format!("t.priority DESC, {EFF_DATE}"),
+        SortMode::Title => format!("{TITLE_ORDER}, {EFF_DATE}, t.priority DESC"),
+        SortMode::Manual | SortMode::Due => format!("{EFF_DATE}, t.priority DESC"),
+    };
+    let tasks = query_tasks(
+        conn,
+        &format!(
+            "WHERE {} AND {NOT_ARCHIVED} AND {NOT_PROJECT} AND {} AND {} ORDER BY {order}, t.pos, t.id",
+            recent.live,
+            recent.open,
+            today_condition()
+        ),
+        &[today],
+    )?;
+    let (mut overdue, mut current): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|task| {
+        task.effective_due
+            .as_deref()
+            .and_then(|due| due.get(..10))
+            .is_some_and(|due| due < today)
+    });
+    if sort == SortMode::Manual {
+        apply_today_order(conn, TodayGroup::Overdue, &mut overdue)?;
+        apply_today_order(conn, TodayGroup::Current, &mut current)?;
+    }
+    Ok(TodaySections { overdue, current })
+}
+
+fn apply_today_order(conn: &Connection, group: TodayGroup, tasks: &mut [TaskItem]) -> Result<()> {
+    let Some(Value::Array(order)) = register_value(conn, KIND_LIST, INBOX_ID, today_order_field(group))? else {
+        return Ok(());
+    };
+    let mut ranks: HashMap<String, usize> = order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, id)| id.as_str().map(|id| (id.to_owned(), index)))
+        .collect();
+    // R68: a completed repeat keeps the former occurrence's place while it is visible.
+    for task in tasks.iter().filter(|task| task.is_log) {
+        if !ranks.contains_key(&task.id) {
+            let original: Option<String> =
+                conn.query_row("SELECT log_of FROM tasks WHERE id = ?1", [&task.id], |row| row.get(0))?;
+            if let Some(rank) = original.as_ref().and_then(|id| ranks.get(id)).copied() {
+                ranks.insert(task.id.clone(), rank);
+            }
+        }
+    }
+    tasks.sort_by_key(|task| ranks.get(&task.id).copied().unwrap_or(usize::MAX));
+    Ok(())
+}
+
 fn list_tasks(conn: &Connection, list_id: &str, recent: &Recent) -> Result<Vec<TaskItem>> {
     let list = get_list(conn, list_id)?;
     let order = match list.sort {
-        SortMode::Manual => "t.pos, t.id",
-        SortMode::Due => "coalesce(t.due, t.start) IS NULL, coalesce(t.due, t.start), t.pos, t.id",
-        SortMode::Priority => "t.priority DESC, t.pos, t.id",
-        SortMode::Title => "t.title COLLATE NOCASE, t.pos, t.id",
+        SortMode::Manual => "",
+        SortMode::Due => "coalesce(t.due, t.start) IS NULL, coalesce(t.due, t.start), ",
+        SortMode::Start => "t.start IS NULL, t.start, ",
+        SortMode::Priority => "t.priority DESC, ",
+        SortMode::Title => "t.title COLLATE lists_title, ",
     };
     let (open, settled) = (&recent.open, &recent.settled);
     let done = if list.show_done {
@@ -2668,7 +2811,7 @@ fn list_tasks(conn: &Connection, list_id: &str, recent: &Recent) -> Result<Vec<T
     query_tasks(
         conn,
         &format!(
-            "WHERE {} AND {OF_TOP_TASK} AND t.eff_list = ?1 AND t.eff_parent IS NULL AND t.project = 0 {done} ORDER BY {settled}, {order}",
+            "WHERE {} AND {OF_TOP_TASK} AND t.eff_list = ?1 AND t.eff_parent IS NULL AND t.project = 0 {done} ORDER BY {settled}, {order}t.pos, t.id",
             recent.live
         ),
         &[list_id],

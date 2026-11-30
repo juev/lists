@@ -1943,3 +1943,69 @@ fn r162_the_sidebar_has_the_icons_of_the_apps_and_a_settings_heading() {
     assert!(!page.contains("text-transform: uppercase"));
     assert!(page.contains("@media (min-width: 721px) { body { font-size: 14px; } }"));
 }
+
+#[test]
+fn r165_today_sorting_keeps_overdue_group_first_and_reorders_within_it() {
+    let web = web(None);
+    let past_start = call(
+        &web,
+        "",
+        json!({ "op": "quickAdd", "text": "началось", "scope": "inbox" }),
+    );
+    call(
+        &web,
+        "",
+        json!({ "op": "setStart", "id": past_start["id"], "value": "2000-01-01" }),
+    );
+    let beta = call(&web, "", json!({ "op": "quickAdd", "text": "Б", "scope": "inbox" }));
+    call(
+        &web,
+        "",
+        json!({ "op": "setDue", "id": beta["id"], "value": "2000-01-01" }),
+    );
+    let alpha = call(&web, "", json!({ "op": "quickAdd", "text": "А", "scope": "inbox" }));
+    call(
+        &web,
+        "",
+        json!({ "op": "setDue", "id": alpha["id"], "value": "2000-01-01" }),
+    );
+
+    let overview = get(&web, "", "/api/overview");
+    assert_eq!(overview["todaySort"], "due");
+    call(&web, "", json!({ "op": "setTodaySort", "value": "title" }));
+    let tasks = get(&web, "", "/api/tasks?scope=today");
+    assert_eq!(tasks[0]["title"], "А");
+    assert_eq!(tasks[0]["todayGroup"], "overdue");
+    assert_eq!(tasks[1]["title"], "Б");
+    assert_eq!(tasks[1]["todayGroup"], "overdue");
+    assert_eq!(tasks[2]["title"], "началось");
+    assert_eq!(tasks[2]["todayGroup"], "current");
+
+    call(&web, "", json!({ "op": "setTodaySort", "value": "manual" }));
+    call(
+        &web,
+        "",
+        json!({ "op": "moveTodayTasks", "group": "overdue", "ids": [beta["id"]], "after": null }),
+    );
+    let moved = get(&web, "", "/api/tasks?scope=today");
+    assert_eq!(moved[0]["id"], beta["id"]);
+    assert_eq!(moved[0]["todayGroup"], "overdue");
+    assert_eq!(moved[1]["id"], alpha["id"]);
+    assert_eq!(moved[2]["todayGroup"], "current");
+    call(&web, "", json!({ "op": "undo" }));
+    assert_eq!(get(&web, "", "/api/tasks?scope=today")[0]["id"], alpha["id"]);
+    call(
+        &web,
+        "",
+        json!({ "op": "moveTodayTasks", "group": "overdue", "ids": [alpha["id"]], "after": beta["id"] }),
+    );
+    let moved_down = get(&web, "", "/api/tasks?scope=today");
+    assert_eq!(moved_down[0]["id"], beta["id"]);
+    assert_eq!(moved_down[1]["id"], alpha["id"]);
+    call(
+        &web,
+        "",
+        json!({ "op": "moveTodayTasks", "group": "overdue", "ids": [beta["id"]], "after": null }),
+    );
+    assert_eq!(get(&web, "", "/api/tasks?scope=today")[0]["id"], beta["id"]);
+}

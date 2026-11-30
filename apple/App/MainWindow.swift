@@ -128,11 +128,43 @@ private extension View {
 struct ViewTitle: View {
     @Environment(AppModel.self) private var model
 
+    private func sortTitle(_ sort: SortMode) -> String {
+        switch sort {
+        case .manual: L("Manually")
+        case .due: L("By due date")
+        case .start: L("By start date")
+        case .priority: L("By priority")
+        case .title: L("By title")
+        }
+    }
+
     var body: some View {
         let icon = model.scopeIcon
         HStack(spacing: 8) {
             Image(systemName: icon.symbol).foregroundStyle(icon.tint)
             Text(model.scopeTitle).lineLimit(1)
+            if !model.isSearching && !model.searchOpen, let sort = model.currentSort {
+                Menu {
+                    ForEach([SortMode.manual, .due, .start, .priority, .title], id: \.self) { mode in
+                        Button {
+                            model.setSort(mode)
+                        } label: {
+                            if mode == sort {
+                                Label(sortTitle(mode), systemImage: "checkmark")
+                            } else {
+                                Text(sortTitle(mode))
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(AppFont.style(.body, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel(L("Sort"))
+            }
             Spacer(minLength: 8)
             if model.searchOpen || model.isSearching { SearchField().font(AppFont.style(.body)) }
         }
@@ -140,7 +172,7 @@ struct ViewTitle: View {
         .padding(.horizontal, 20)
         .padding(.top, 4)
         .padding(.bottom, 8)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isHeader)
     }
 }
@@ -353,6 +385,7 @@ struct ListEditor: View {
             Picker(L("Sort"), selection: $sort) {
                 Text(L("Manually")).tag(SortMode.manual)
                 Text(L("By due date")).tag(SortMode.due)
+                Text(L("By start date")).tag(SortMode.start)
                 Text(L("By priority")).tag(SortMode.priority)
                 Text(L("By title")).tag(SortMode.title)
             }

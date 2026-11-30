@@ -43,6 +43,7 @@ final class AppModel {
     var sections: [TaskSection] = []
     /// Minutes a completed task stays in its view; shared by all devices (R68).
     private(set) var keepDone: KeepDone = .seconds(seconds: 5)
+    private(set) var todaySort: SortMode = .due
     var children: [String: [TaskItem]] = [:]
     /// R22: the subtasks a search found a task by, shown as lines under its row.
     var found: [String: [TaskItem]] = [:]
@@ -677,7 +678,28 @@ final class AppModel {
         switch scope {
         case .inbox: return list("inbox")?.sort == .manual
         case .list(let id): return list(id)?.sort == .manual
+        case .today: return todaySort == .manual
         default: return false
+        }
+    }
+
+    var currentSort: SortMode? {
+        switch effectiveScope {
+        case .inbox: return list("inbox")?.sort
+        case .list(let id): return list(id)?.sort
+        case .today: return todaySort
+        default: return nil
+        }
+    }
+
+    func setSort(_ sort: SortMode) {
+        perform { store in
+            switch effectiveScope {
+            case .inbox: try store.setListSort(id: "inbox", sort: sort)
+            case .list(let id): try store.setListSort(id: id, sort: sort)
+            case .today: try store.setTodaySort(sort: sort)
+            default: break
+            }
         }
     }
 
@@ -696,6 +718,7 @@ final class AppModel {
             applyDockCount()
             syncStatus = try store.syncStatus()
             keepDone = try store.keepDone()
+            todaySort = try store.todaySort()
             newTaskList = try store.newTaskList()
             newTaskStart = try store.newTaskStart()
             inboxHidden = try store.inboxHidden()
@@ -712,7 +735,11 @@ final class AppModel {
             filters = try store.filters()
             if case .project(let id) = scope, !projects.contains(where: { $0.id == id }) { scope = .inbox }
             if case .filter(let id) = scope, !filters.contains(where: { $0.id == id }) { scope = .inbox }
-            sections = group(try store.tasks(view: effectiveScope))
+            if case .today = effectiveScope {
+                sections = todaySections(try store.todaySections())
+            } else {
+                sections = group(try store.tasks(view: effectiveScope))
+            }
             var loaded: [String: [TaskItem]] = [:]
             for id in expanded {
                 loaded[id] = try store.subtasks(parentId: id)
@@ -736,17 +763,7 @@ final class AppModel {
     private func group(_ tasks: [TaskItem]) -> [TaskSection] {
         switch effectiveScope {
         case .today:
-            let today = Moment.today()
-            // R84: overdue is a due date that has passed. A start date in the past only makes the task available.
-            // R125: a task of a project goes by the project's due date when it has none of its own.
-            let isOverdue: (TaskItem) -> Bool = { task in task.effectiveDue.map { Moment.day($0) < today } ?? false }
-            let overdue = tasks.filter(isOverdue)
-            let rest = tasks.filter { !isOverdue($0) }
-            if overdue.isEmpty { return [TaskSection(id: "today", title: nil, tasks: rest)] }
-            return [
-                TaskSection(id: "overdue", title: L("Overdue"), tasks: overdue),
-                TaskSection(id: "today", title: L("Today"), tasks: rest),
-            ].filter { !$0.tasks.isEmpty }
+            return [TaskSection(id: "today", title: nil, tasks: tasks)]
         case .upcoming:
             return sectioned(tasks, key: { Moment.day($0.effectiveDue ?? $0.effectiveStart ?? "") }, title: Moment.heading)
         case .all:
@@ -756,6 +773,13 @@ final class AppModel {
         default:
             return [TaskSection(id: "all", title: nil, tasks: tasks)]
         }
+    }
+
+    private func todaySections(_ today: TodaySections) -> [TaskSection] {
+        [
+            TaskSection(id: "overdue", title: L("Overdue"), tasks: today.overdue),
+            TaskSection(id: "today", title: today.overdue.isEmpty ? nil : L("Today"), tasks: today.current),
+        ].filter { !$0.tasks.isEmpty }
     }
 
     /// Splits an already ordered list into runs with the same key.
@@ -1314,12 +1338,18 @@ final class AppModel {
     /// Reorders within the single section of a manually sorted list.
     /// R123: the tasks put together before the task at `destination` of the list, in the order of the view; one undo.
     func move(_ ids: [String], to destination: Int) {
+        if case .today = effectiveScope { return }
         guard canReorder, let tasks = visibleSections.first?.tasks else { return }
         let moves = Reorder.moves(tasks.map(\.id), moving: ids, to: destination)
         guard !moves.isEmpty else { return }
         perform { store in
             for move in moves { try store.moveTask(id: move.id, listId: nil, parentId: nil, after: move.after) }
         }
+    }
+
+    func moveToday(_ ids: [String], group: TodayGroup, after: String?) {
+        guard canReorder, case .today = effectiveScope else { return }
+        perform { try $0.moveTodayTasks(group: group, ids: ids, after: after) }
     }
 
     // MARK: Import

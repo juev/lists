@@ -20,6 +20,7 @@ class ReorderTest {
         assertTrue(state.copy(scope = Scope.List("home")).reorderable())
         assertFalse("a list sorted by due date", state.copy(scope = Scope.List("work")).reorderable())
         assertFalse(state.copy(scope = Scope.Today).reorderable())
+        assertTrue(state.copy(scope = Scope.Today, todaySort = SortMode.MANUAL).reorderable())
         assertFalse(state.copy(scope = Scope.Project("trip")).reorderable())
         assertFalse(state.copy(scope = Scope.Inbox, search = "milk").reorderable())
         assertFalse(state.copy(scope = Scope.Inbox, selection = emptySet()).reorderable())
@@ -32,6 +33,7 @@ class ReorderTest {
         assertEquals(listOf("d", "a", "b", "c"), order.moved(3, 0))
         assertEquals(order, order.moved(1, 1))
         assertEquals("c", placedAfter(order.moved(0, 2), "a"))
+        assertEquals("current", (Dropped.Moved("a", "c", "current") as Dropped.Moved).group)
         assertEquals("first: after nothing", null, placedAfter(order.moved(3, 0), "d"))
     }
 

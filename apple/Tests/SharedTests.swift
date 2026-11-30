@@ -160,6 +160,12 @@ final class ReorderTests: XCTestCase {
         XCTAssertEqual(apply(order, Reorder.moves(order, moving: ["a", "e"], to: 2)), ["b", "a", "e", "c", "d"])
     }
 
+    func testTodayBoundaryKeepsTheDraggedTasksInTheirGroup() {
+        XCTAssertEqual(Reorder.todayDropGroup(at: .current, from: .overdue), .overdue)
+        XCTAssertEqual(Reorder.todayDropGroup(at: .current, from: .current), .current)
+        XCTAssertEqual(Reorder.todayDropGroup(at: .overdue, from: .current), .overdue)
+    }
+
     func testADropWhereTheTasksStandMovesNothing() {
         let order = ["a", "b", "c", "d"]
         XCTAssertTrue(Reorder.moves(order, moving: ["b", "c"], to: 1).isEmpty)

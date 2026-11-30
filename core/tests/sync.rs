@@ -240,6 +240,36 @@ fn s4_concurrent_inserts_end_up_in_the_same_order() {
 }
 
 #[test]
+fn s63_today_orders_merge_independently_and_reach_a_new_device() {
+    let storage = tempfile::tempdir().unwrap();
+    let (a, b) = (device(), device());
+    let add = |title: &str, due: &str| {
+        a.create_task(NewTask {
+            title: title.into(),
+            due: Some(due.into()),
+            ..NewTask::default()
+        })
+        .unwrap()
+    };
+    add("Oldest", "2026-10-01");
+    let late = add("Late", "2026-10-02");
+    add("Morning", "2026-10-05T08:00");
+    let today = add("Afternoon", "2026-10-05T14:00");
+    a.set_today_sort(SortMode::Manual).unwrap();
+    settle(&a, &b, &storage);
+    a.move_today_tasks(TodayGroup::Overdue, vec![late.id], None).unwrap();
+    b.move_today_tasks(TodayGroup::Current, vec![today.id], None).unwrap();
+    settle(&a, &b, &storage);
+    let c = device();
+    sync(&c, &storage);
+    for d in [&a, &b, &c] {
+        assert_eq!(d.today_sort().unwrap(), SortMode::Manual);
+        assert_eq!(view(d, Scope::Today), ["Late", "Oldest", "Afternoon", "Morning"]);
+        assert_eq!(view(d, Scope::Inbox), ["Oldest", "Late", "Morning", "Afternoon"]);
+    }
+}
+
+#[test]
 fn s5_concurrent_moves_into_each_other_do_not_leave_a_cycle() {
     let storage = tempfile::tempdir().unwrap();
     let (a, b) = (device(), device());

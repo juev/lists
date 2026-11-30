@@ -134,6 +134,7 @@
 "Sort" = "Сортировка";
 "Manually" = "Вручную";
 "By due date" = "По сроку";
+"By start date" = "По дате начала";
 "By priority" = "По приоритету";
 "By title" = "По названию";
 "Keep completed tasks in this list" = "Оставлять выполненные задачи в списке";

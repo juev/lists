@@ -138,6 +138,7 @@
     <string name="sort_manual">Manually</string>
     <string name="sort_due">By due date</string>
     <string name="sort_priority">By priority</string>
+    <string name="sort_start">By start date</string>
     <string name="sort_title">By title</string>
     <string name="show_completed">Show completed</string>
     <string name="new_tasks">New tasks</string>

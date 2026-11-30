@@ -8,14 +8,16 @@ A task belongs to one list. Inbox always exists and takes everything that has no
 
 People who do not use Inbox can hide it: Settings → General → Show Inbox, on macOS in the Sidebar group. Hiding asks for a list. When Inbox holds open tasks, Move and Hide sends them, with their subtasks, to the end of that list, and Hide Without Moving leaves them where they are. Hiding also sets the list for new tasks to the list used last and makes the chosen list the one used last; Edit → Undo on macOS or Undo in the notice on Android takes all of it back. Hiding needs at least one list that is not archived. The setting syncs to all devices. While Inbox is hidden its row is gone, except when open tasks reach it anyway (from another device, over CalDAV, or after Hide Without Moving): then the row shows with its counter until they are moved out. An import puts tasks without a list into the default list for new tasks. The web interface keeps showing Inbox.
 
-Each list has a name, a colour, an icon, a sort order (manual, by due date, by priority, by title), a switch for showing completed tasks, and defaults for new tasks: a priority and an optional due date of today. Lists can be archived and brought back. These settings sync with the tasks. A list is created with the "+" next to the heading Lists, or from the File menu on macOS, and the lists are put in order by hand.
+Each list has a name, a colour, an icon, a sort order (manual, by due date, by start date, by priority, by title), a switch for showing completed tasks, and defaults for new tasks: a priority and an optional due date of today. Lists can be archived and brought back. These settings sync with the tasks. A list is created with the "+" next to the heading Lists, or from the File menu on macOS, and the lists are put in order by hand.
+
+Use the sort menu in the header of Inbox, a list or Today to choose its order. Today applies the choice within Overdue and Today separately. For manual order, drag tasks within a group on macOS and Android. In Today on the web, use Move up and Move down. The chosen mode and manual order sync.
 
 The fixed views next to the lists:
 
 | View | Shows |
 |---|---|
 | Inbox | tasks without a list |
-| Today | tasks due today or earlier, and tasks without a due date whose start date has come; on macOS and Android in two groups, Overdue for the tasks whose due date has passed and Today for the rest |
+| Today | tasks due today or earlier, and tasks without a due date whose start date has come; in two groups, Overdue for the tasks whose due date has passed and Today for the rest |
 | Upcoming | tasks with a future date, by day |
 | All | every open task |
 | Completed | finished tasks and the record of each finished repeat, tasks marked "won't do" among them; Clear… at the bottom removes those older than a month, older than a year, or all of them |

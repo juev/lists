@@ -82,6 +82,128 @@ fn r2_list_settings_are_stored_and_applied() {
 }
 
 #[test]
+fn r165_list_sort_uses_dates_and_case_insensitive_unicode_titles() {
+    let d = device();
+    let work = d.create_list("Work".into()).unwrap();
+    let add = |title: &str, start: Option<&str>| {
+        d.create_task(NewTask {
+            title: title.into(),
+            list_id: Some(work.id.clone()),
+            start: start.map(str::to_owned),
+            ..NewTask::default()
+        })
+        .unwrap()
+    };
+    add("Жук", None);
+    let beta = add("бета", Some("2026-10-05T09:30"));
+    add("Alpha", Some("2026-10-05T11:00"));
+    let beta_upper = add("Бета", Some("2026-10-05T09:30"));
+    add("Ёж", Some("2026-10-05"));
+    add("apple", None);
+
+    let scope = Scope::List { id: work.id.clone() };
+    let manual = view(&d, scope.clone());
+    d.set_list_sort(work.id.clone(), SortMode::Start).unwrap();
+    assert_eq!(view(&d, scope.clone()), ["Ёж", "бета", "Бета", "Alpha", "Жук", "apple"]);
+    d.set_list_sort(work.id.clone(), SortMode::Title).unwrap();
+    let tasks = d.tasks(scope.clone()).unwrap();
+    assert_eq!(titles(&tasks), ["Alpha", "apple", "бета", "Бета", "Ёж", "Жук"]);
+    assert_eq!((&tasks[2].id, &tasks[3].id), (&beta.id, &beta_upper.id));
+    d.set_list_sort(work.id, SortMode::Manual).unwrap();
+    assert_eq!(view(&d, scope), manual);
+}
+
+#[test]
+fn r165_today_orders_each_group_and_keeps_the_list_order() {
+    let d = device();
+    let (project, child) = project_with(&d, &[("Inherited", None, None)]);
+    d.set_due(project.id, Some("2026-10-03".into())).unwrap();
+    let overdue = d
+        .create_task(NewTask {
+            title: "Budget".into(),
+            start: Some("2026-10-02".into()),
+            due: Some("2026-10-04".into()),
+            priority: Some(Priority::High),
+            ..NewTask::default()
+        })
+        .unwrap();
+    let today = add(&d, "Альфа");
+    d.set_due(today.id.clone(), Some("2026-10-05".into())).unwrap();
+    d.set_priority(today.id.clone(), Priority::High).unwrap();
+    let start_only = add(&d, "бета");
+    d.set_start(start_only.id.clone(), Some("2026-10-04".into())).unwrap();
+    let postponed = add(&d, "Postponed");
+    d.set_due(postponed.id.clone(), Some("2026-10-01".into())).unwrap();
+    d.set_start(postponed.id, Some("2026-10-06".into())).unwrap();
+    let order = || {
+        let sections = d.today_sections().unwrap();
+        (
+            sections.overdue.into_iter().map(|t| t.title).collect::<Vec<_>>(),
+            sections.current.into_iter().map(|t| t.title).collect::<Vec<_>>(),
+        )
+    };
+    let (late, current) = order();
+    assert_eq!(d.today_sort().unwrap(), SortMode::Due);
+    assert_eq!(late, ["Inherited", "Budget"]);
+    assert_eq!(current, ["бета", "Альфа"]);
+    assert_eq!(view(&d, Scope::Today), ["Inherited", "Budget", "бета", "Альфа"]);
+    assert_eq!(d.counts().unwrap().overdue, 2);
+
+    let inbox = view(&d, Scope::Inbox);
+    assert!(d
+        .move_today_tasks(TodayGroup::Current, vec![today.id.clone()], None)
+        .is_err());
+    d.set_today_sort(SortMode::Start).unwrap();
+    assert_eq!(order().0, ["Budget", "Inherited"]);
+    assert_eq!(order().1, ["бета", "Альфа"]);
+    d.set_today_sort(SortMode::Priority).unwrap();
+    assert_eq!(order().0, ["Budget", "Inherited"]);
+    assert_eq!(order().1, ["Альфа", "бета"]);
+    d.set_today_sort(SortMode::Title).unwrap();
+    assert_eq!(order().0, ["Budget", "Inherited"]);
+    assert_eq!(order().1, ["Альфа", "бета"]);
+
+    d.set_today_sort(SortMode::Manual).unwrap();
+    assert!(d
+        .move_today_tasks(TodayGroup::Overdue, vec![overdue.id.clone()], Some(start_only.id))
+        .is_err());
+    d.move_today_tasks(TodayGroup::Overdue, vec![overdue.id], None).unwrap();
+    assert_eq!(order().0, ["Budget", "Inherited"]);
+    assert_eq!(order().1, ["бета", "Альфа"]);
+    d.set_today_sort(SortMode::Due).unwrap();
+    assert_eq!(order().0, late);
+    d.set_today_sort(SortMode::Manual).unwrap();
+    assert_eq!(order().0, ["Budget", "Inherited"]);
+    assert_eq!(d.undo().unwrap(), 1);
+    assert_eq!(order().0, late);
+    d.move_today_tasks(TodayGroup::Overdue, vec![child[0].id.clone()], None)
+        .unwrap();
+    assert_eq!(view(&d, Scope::Inbox), inbox);
+
+    d.set_now_for_tests("2026-10-06T10:00");
+    let (late, current) = order();
+    assert_eq!(late, ["Postponed", "Inherited", "Budget", "Альфа"]);
+    assert_eq!(current, ["бета"]);
+}
+
+#[test]
+fn r165_a_completed_repeat_keeps_its_manual_place_in_today() {
+    let d = device();
+    let morning = add(&d, "Morning");
+    d.set_due(morning.id, Some("2026-10-05T08:00".into())).unwrap();
+    let repeat = add(&d, "Repeat");
+    d.set_due(repeat.id.clone(), Some("2026-10-05T16:00".into())).unwrap();
+    d.set_repeat(repeat.id.clone(), Some(weekly())).unwrap();
+    d.set_today_sort(SortMode::Manual).unwrap();
+    d.move_today_tasks(TodayGroup::Current, vec![repeat.id.clone()], None)
+        .unwrap();
+    d.complete_task(repeat.id).unwrap();
+    let tasks = d.today_sections().unwrap().current;
+    assert_eq!(titles(&tasks), ["Repeat", "Morning"]);
+    assert!(tasks[0].is_log);
+}
+
+#[test]
 fn r164_a_new_task_gets_the_start_of_the_settings() {
     let d = device();
     assert_eq!(d.new_task_start().unwrap(), None, "Never until a choice is made");

@@ -877,7 +877,7 @@ fn exported(d: &Store, dir: &std::path::Path) -> serde_json::Value {
 fn r155_i11_an_export_imported_into_an_empty_device_gives_the_same_data_and_a_second_import_changes_nothing() {
     let a = device();
     let home = a.create_list("Дом".into()).unwrap();
-    a.set_list_sort(home.id.clone(), SortMode::Due).unwrap();
+    a.set_list_sort(home.id.clone(), SortMode::Start).unwrap();
     a.set_list_color(home.id.clone(), "#379417".into()).unwrap();
     let old = a.create_list("Архив".into()).unwrap();
     let x = a

@@ -22,6 +22,8 @@ Both Rust workspaces use Jiff for calendar arithmetic and time zone conversion. 
 | macOS | Swift, SwiftUI and AppKit (task list, cards, sidebar) | windows, menu bar, global hotkey, Share Extension, quick entry helper, system calendar events (EventKit) |
 | Android | Kotlin, Jetpack Compose | screens, share target, Quick Settings tile, shortcuts, system calendar events (`CalendarContract`) |
 
+The Rust core orders tasks and assigns them to Overdue and Today. It uses the same bundled Unicode collation for task titles on each client.
+
 The core is connected to both shells through UniFFI: it generates Swift and Kotlin bindings from annotations in the Rust code.
 
 On macOS, while the task table is attached to the window, it watches left mouse-down events in that window for clicks that close an open card (R44). The table handles its own clicks. Scrollbars and popovers keep their own event handling.

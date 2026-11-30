@@ -78,6 +78,7 @@ import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -207,8 +208,10 @@ import uniffi.lists_core.Priority
 import uniffi.lists_core.QuickParse
 import uniffi.lists_core.SavedFilter
 import uniffi.lists_core.Scope
+import uniffi.lists_core.SortMode
 import uniffi.lists_core.TaskItem
 import uniffi.lists_core.TaskList
+import uniffi.lists_core.TodayGroup
 import java.time.Duration
 import java.time.LocalDateTime
 import kotlin.math.abs
@@ -402,7 +405,7 @@ fun MainScreen(model: MainViewModel, onReminderSet: () -> Unit) {
                 val eventsShown = state.effectiveScope == Scope.Today && events.isNotEmpty()
                 if (state.loaded && state.sections.all { it.tasks.isEmpty() }) {
                     Column(Modifier.fillMaxSize()) {
-                        if (state.search == null) ViewTitle(state)
+                        if (state.search == null) ViewTitle(state, model::setHeaderSort)
                         // R78: the events of the day are shown on a day without tasks as well.
                         if (eventsShown) EventsBlock(events)
                         EmptyState(state.effectiveScope)
@@ -413,15 +416,15 @@ fun MainScreen(model: MainViewModel, onReminderSet: () -> Unit) {
                     val reorderable = state.reorderable()
                     LaunchedEffect(state.sections) { reorder.forget() }
                     // While a row is dragged, a row held at an edge scrolls the column, frame by frame.
-                    LaunchedEffect(reorder.dragging) {
-                        val section = state.sections.firstOrNull() ?: return@LaunchedEffect
+                    LaunchedEffect(reorder.dragging, reorder.orderGroup) {
+                        val section = state.sections.firstOrNull { it.key == reorder.orderGroup } ?: return@LaunchedEffect
                         while (reorder.dragging != null) {
                             withFrameNanos {}
                             reorder.autoscroll(rows) { rowKey(section.key, it) }
                         }
                     }
                     LazyColumn(Modifier.fillMaxSize(), state = rows, contentPadding = PaddingValues(bottom = 88.dp)) {
-                        if (state.search == null) item(key = "title") { ViewTitle(state) }
+                        if (state.search == null) item(key = "title") { ViewTitle(state, model::setHeaderSort) }
                         if (eventsShown) item(key = "events") { EventsBlock(events) }
                         for (section in state.sections) {
                             section.title?.let { title ->
@@ -429,16 +432,25 @@ fun MainScreen(model: MainViewModel, onReminderSet: () -> Unit) {
                                     GroupHeading(title, alert = section.key == "overdue")
                                 }
                             }
-                            val shown = reorder.order?.takeIf { reorderable }
+                            val shown = reorder.order?.takeIf { reorderable && reorder.orderGroup == section.key }
                                 ?.mapNotNull { id -> section.tasks.firstOrNull { it.id == id } }
                                 ?.takeIf { it.size == section.tasks.size } ?: section.tasks
                             val last = shown.lastIndex
                             itemsIndexed(shown, key = { _, task -> rowKey(section.key, task.id) }) { index, task ->
                                 val drag = if (reorderable) {
                                     RowDrag(
-                                        onStart = { reorder.start(task.id, section.tasks.map { it.id }) },
+                                        onStart = { reorder.start(task.id, section.tasks.map { it.id }, section.key) },
                                         onDrag = { dy -> reorder.drag(dy, rows) { rowKey(section.key, it) } },
-                                        onEnd = { slop -> reorder.drop(slop).also { if (it is Dropped.Moved) model.moveTask(it.id, it.after) } },
+                                        onEnd = { slop ->
+                                            reorder.drop(slop).also { drop ->
+                                                if (drop is Dropped.Moved) {
+                                                    if (state.effectiveScope == Scope.Today) {
+                                                        val group = if (drop.group == "overdue") TodayGroup.OVERDUE else TodayGroup.CURRENT
+                                                        model.moveTodayTasks(group, listOf(drop.id), drop.after)
+                                                    } else model.moveTask(drop.id, drop.after)
+                                                }
+                                            }
+                                        },
                                         onCancel = reorder::cancel,
                                     )
                                 } else null
@@ -1538,7 +1550,7 @@ private fun ProjectMark(done: UInt, total: UInt, tint: Color, onComplete: () -> 
 
 /** R95: the large title of the view with its icon, at the top of the content. */
 @Composable
-private fun ViewTitle(state: UiState) {
+private fun ViewTitle(state: UiState, onSetSort: (SortMode) -> Unit) {
     val plain = MaterialTheme.colorScheme.onSurfaceVariant
     val (icon, tint) = when (val scope = state.scope) {
         Scope.Inbox -> Icons.Filled.Inbox to viewTint(ViewTint.Blue)
@@ -1554,6 +1566,15 @@ private fun ViewTitle(state: UiState) {
         is Scope.Tag -> Icons.Outlined.Tag to plain
         is Scope.Search -> Icons.Outlined.Search to plain
     }
+    var sortExpanded by remember(state.scope) { mutableStateOf(false) }
+    val sort = state.headerSort
+    val sortModes = listOf(
+        SortMode.MANUAL to R.string.sort_manual,
+        SortMode.DUE to R.string.sort_due,
+        SortMode.START to R.string.sort_start,
+        SortMode.PRIORITY to R.string.sort_priority,
+        SortMode.TITLE to R.string.sort_title,
+    )
     Row(Modifier.fillMaxWidth().padding(start = Space.xxl, end = Space.xxl, top = Space.l, bottom = Space.l), verticalAlignment = Alignment.CenterVertically) {
         // R159: the icon stands on a tile of its colour.
         Box(Modifier.size(Sizes.viewTile).background(tint.copy(alpha = 0.15f), Corners.viewTile), contentAlignment = Alignment.Center) {
@@ -1561,11 +1582,30 @@ private fun ViewTitle(state: UiState) {
         }
         Text(
             state.title,
-            Modifier.padding(start = Space.l).semantics { heading() },
+            Modifier.weight(1f).padding(start = Space.l).semantics { heading() },
             style = MaterialTheme.typography.viewTitle,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        if (sort != null) {
+            Box {
+                IconButton(onClick = { sortExpanded = true }, modifier = Modifier.semantics { contentDescription = str(R.string.sorting) }) {
+                    Icon(Icons.Outlined.Sort, contentDescription = null)
+                }
+                DropdownMenu(expanded = sortExpanded, onDismissRequest = { sortExpanded = false }) {
+                    for ((mode, label) in sortModes) {
+                        DropdownMenuItem(
+                            text = { Text(str(label)) },
+                            onClick = {
+                                sortExpanded = false
+                                if (mode != sort) onSetSort(mode)
+                            },
+                            trailingIcon = if (mode == sort) ({ Icon(Icons.Outlined.Check, null) }) else null,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

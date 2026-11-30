@@ -47,15 +47,22 @@ pub enum SortMode {
     Due,
     Priority,
     Title,
+    Start,
 }
 
 impl SortMode {
     pub fn parse(s: &str) -> Self {
+        Self::from_key(s).unwrap_or_default()
+    }
+
+    pub(crate) fn from_key(s: &str) -> Option<Self> {
         match s {
-            "due" => SortMode::Due,
-            "priority" => SortMode::Priority,
-            "title" => SortMode::Title,
-            _ => SortMode::Manual,
+            "manual" => Some(SortMode::Manual),
+            "due" => Some(SortMode::Due),
+            "priority" => Some(SortMode::Priority),
+            "title" => Some(SortMode::Title),
+            "start" => Some(SortMode::Start),
+            _ => None,
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -64,6 +71,7 @@ impl SortMode {
             SortMode::Due => "due",
             SortMode::Priority => "priority",
             SortMode::Title => "title",
+            SortMode::Start => "start",
         }
     }
 }
@@ -166,6 +174,20 @@ pub struct TaskItem {
     /// in Completed as well (R133). Computed when the task is read.
     #[uniffi(default = false)]
     pub undoable: bool,
+}
+
+/// Which group of Today a task is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TodayGroup {
+    Overdue,
+    Current,
+}
+
+/// Today as displayed by the clients, with each group in its selected order.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct TodaySections {
+    pub overdue: Vec<TaskItem>,
+    pub current: Vec<TaskItem>,
 }
 
 #[derive(Debug, Clone, Default, uniffi::Record)]

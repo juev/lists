@@ -134,6 +134,7 @@
 "Sort" = "排序";
 "Manually" = "手动";
 "By due date" = "按到期日";
+"By start date" = "按开始日期";
 "By priority" = "按优先级";
 "By title" = "按标题";
 "Keep completed tasks in this list" = "在此清单中保留已完成的任务";
