@@ -7,45 +7,62 @@ final class SharedEntryTests: XCTestCase {
     private let file = URL(fileURLWithPath: "/tmp/report.pdf")
     private let image = URL(fileURLWithPath: "/tmp/photo.png")
 
-    func testFilesAloneLeaveTheTitleEmpty() {
+    func testFilesAloneKeepTheAttachmentsAndLeaveTheNoteEmpty() {
         for files in [[file], [image], [file, image]] {
             let item = NSExtensionItem()
             item.attachments = files.map { NSItemProvider(item: $0 as NSURL, typeIdentifier: UTType.fileURL.identifier) }
 
-            checkContent(of: item) { content in
-                XCTAssertEqual(content.title, "")
+            checkContent(of: [item]) { content in
                 XCTAssertEqual(content.notes, "")
                 XCTAssertEqual(Set(content.files), Set(files))
             }
         }
     }
 
-    func testSharedTextStillPrefillsTheFormWithAnAttachment() {
+    func testSharedCaptionGoesInTheNoteWithTheFileAttached() {
         let item = NSExtensionItem()
         item.attributedContentText = NSAttributedString(string: "Review the report\nCheck the totals")
         item.attachments = [NSItemProvider(item: file as NSURL, typeIdentifier: UTType.fileURL.identifier)]
 
-        checkContent(of: item) { content in
-            XCTAssertEqual(content.title, "Review the report")
+        checkContent(of: [item]) { content in
             XCTAssertEqual(content.notes, "Review the report\nCheck the totals")
             XCTAssertEqual(content.files, [self.file])
         }
     }
 
-    func testSharedLinkStillPrefillsTheTitle() {
+    func testSharedTextGoesInTheNote() {
+        let item = NSExtensionItem()
+        item.attachments = [NSItemProvider(item: "Read this" as NSString, typeIdentifier: UTType.plainText.identifier)]
+
+        checkContent(of: [item]) { content in
+            XCTAssertEqual(content.notes, "Read this")
+        }
+    }
+
+    func testSharedLinkGoesInTheNote() {
         let item = NSExtensionItem()
         let link = NSURL(string: "https://example.com")!
         item.attachments = [NSItemProvider(item: link, typeIdentifier: UTType.url.identifier)]
 
-        checkContent(of: item) { content in
-            XCTAssertEqual(content.title, "https://example.com")
-            XCTAssertEqual(content.notes, "")
+        checkContent(of: [item]) { content in
+            XCTAssertEqual(content.notes, "https://example.com")
         }
     }
 
-    private func checkContent(of item: NSExtensionItem, _ check: @escaping (SharedContent) -> Void) {
+    func testTheNoteKeepsTextFromSeveralSharedItems() {
+        let first = NSExtensionItem()
+        first.attributedContentText = NSAttributedString(string: "First excerpt")
+        let second = NSExtensionItem()
+        second.attributedContentText = NSAttributedString(string: "Second excerpt")
+
+        checkContent(of: [first, second]) { content in
+            XCTAssertEqual(content.notes, "First excerpt\nSecond excerpt")
+        }
+    }
+
+    private func checkContent(of items: [NSExtensionItem], _ check: @escaping (SharedContent) -> Void) {
         let collected = expectation(description: "Share content collected")
-        ShareViewController.collect([item]) { content in
+        ShareViewController.collect(items) { content in
             XCTAssertTrue(content.failures.isEmpty)
             check(content)
             collected.fulfill()

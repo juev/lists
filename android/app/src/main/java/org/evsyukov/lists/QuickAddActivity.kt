@@ -46,7 +46,7 @@ import uniffi.lists_core.TaskItem
 import uniffi.lists_core.TaskList
 
 /** What another app handed over, reduced to what a task can hold. */
-internal data class Shared(val title: String = "", val notes: String = "", val files: List<Uri> = emptyList())
+internal data class Shared(val notes: String = "", val files: List<Uri> = emptyList())
 
 /**
  * Quick entry over whatever is on screen. Reached from "Share", from the
@@ -87,7 +87,7 @@ class QuickAddActivity : ComponentActivity() {
                             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
                     ) {
                         val (lists, projects, listId, newTaskStart) = start ?: return@Surface
-                        val entry = rememberSaveable(saver = NewTaskEntry.Saver) { NewTaskEntry(shared.title, shared.notes, listId) }
+                        val entry = rememberSaveable(saver = NewTaskEntry.Saver) { NewTaskEntry(notes = shared.notes, listId = listId) }
                         val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
                         Column {
                             // R97: the same handle as in the main window. In landscape the card has one size.
@@ -96,12 +96,9 @@ class QuickAddActivity : ComponentActivity() {
                                 lists = lists,
                                 listId = listId,
                                 projects = projects,
-                                // Typed text is parsed for dates and tags, unless that is turned off; shared text is taken as is.
-                                parse = shared.title.isEmpty() && EntryPrefs.parse(this@QuickAddActivity),
+                                parse = EntryPrefs.parse(this@QuickAddActivity),
                                 onSubmit = ::save,
                                 modifier = Modifier.padding(8.dp),
-                                title = shared.title,
-                                notes = shared.notes,
                                 files = shared.files,
                                 pastedNotes = pasted,
                                 newTaskStart = newTaskStart,
@@ -123,20 +120,22 @@ class QuickAddActivity : ComponentActivity() {
     }
 
     internal fun read(intent: Intent): Shared = when (intent.action) {
-        Intent.ACTION_PROCESS_TEXT -> fromText(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(), null)
-        Intent.ACTION_SEND -> fromText(
-            intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty(),
-            intent.getStringExtra(Intent.EXTRA_SUBJECT),
-        ).copy(files = listOfNotNull(stream(intent)))
-        Intent.ACTION_SEND_MULTIPLE -> Shared(files = streams(intent))
+        Intent.ACTION_PROCESS_TEXT -> Shared(notes = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty())
+        Intent.ACTION_SEND -> Shared(
+            notes = sharedNotes(intent.getStringExtra(Intent.EXTRA_SUBJECT), listOfNotNull(intent.getCharSequenceExtra(Intent.EXTRA_TEXT))),
+            files = listOfNotNull(stream(intent)),
+        )
+        Intent.ACTION_SEND_MULTIPLE -> Shared(
+            notes = sharedNotes(intent.getStringExtra(Intent.EXTRA_SUBJECT), intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT).orEmpty()),
+            files = streams(intent),
+        )
         else -> Shared()
     }
 
-    /** The subject or the first line becomes the title; a longer text stays whole in the note. */
-    private fun fromText(text: String, subject: String?): Shared {
-        val body = text.trim()
-        val title = subject?.trim()?.takeIf { it.isNotEmpty() } ?: body.lineSequence().firstOrNull().orEmpty().take(120)
-        return Shared(title = title, notes = if (body == title) "" else body)
+    private fun sharedNotes(subject: String?, text: List<CharSequence>): String {
+        val body = text.map { it.toString().trim() }.filter { it.isNotEmpty() }
+        val heading = subject?.trim()?.takeIf { it.isNotEmpty() && it !in body }
+        return (listOfNotNull(heading) + body).joinToString("\n\n")
     }
 
     @Suppress("DEPRECATION")

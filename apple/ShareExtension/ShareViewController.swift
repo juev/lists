@@ -4,7 +4,6 @@ import UniformTypeIdentifiers
 
 /// What the host app handed over, reduced to what a task can hold.
 struct SharedContent {
-    var title = ""
     var notes = ""
     var files: [URL] = []
     /// R102: why an item that was shared did not arrive, for the log.
@@ -92,8 +91,16 @@ final class ShareViewController: NSViewController {
         var content = SharedContent()
         let group = DispatchGroup()
         let lock = NSLock()
+        func appendNote(_ text: String) {
+            guard !text.isEmpty else { return }
+            lock.withLock {
+                if !content.notes.isEmpty { content.notes += "\n" }
+                content.notes += text
+            }
+        }
+
         for item in items {
-            if let text = item.attributedContentText?.string, !text.isEmpty { content.notes = text }
+            if let text = item.attributedContentText?.string { appendNote(text) }
             for provider in item.attachments ?? [] {
                 if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                     group.enter()
@@ -109,7 +116,7 @@ final class ShareViewController: NSViewController {
                     group.enter()
                     provider.loadItem(forTypeIdentifier: UTType.url.identifier) { value, _ in
                         if let url = Self.url(from: value) {
-                            lock.withLock { content.notes = [content.notes, url.absoluteString].filter { !$0.isEmpty }.joined(separator: "\n") }
+                            appendNote(url.absoluteString)
                         }
                         group.leave()
                     }
@@ -135,22 +142,14 @@ final class ShareViewController: NSViewController {
                     group.enter()
                     provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) { value, _ in
                         if let text = value as? String {
-                            lock.withLock { content.notes = [content.notes, text].filter { !$0.isEmpty }.joined(separator: "\n") }
+                            appendNote(text)
                         }
                         group.leave()
                     }
                 }
             }
         }
-        group.notify(queue: .main) {
-            // The first line becomes the title; a long text stays whole in the note.
-            let firstLine = content.notes.split(separator: "\n").first.map(String.init) ?? ""
-            if !firstLine.isEmpty {
-                content.title = String(firstLine.prefix(120))
-                if content.notes == content.title { content.notes = "" }
-            }
-            done(content)
-        }
+        group.notify(queue: .main) { done(content) }
     }
 
     /// Whether the file lies in `folder` or under it, links followed.
@@ -218,11 +217,8 @@ struct ShareForm: View {
         }
         .padding(16)
         .onAppear {
-            title = content.title
             listId = defaultListId
-            if content.title.isEmpty && !content.files.isEmpty {
-                DispatchQueue.main.async { titleFocused = true }
-            }
+            DispatchQueue.main.async { titleFocused = true }
         }
     }
 

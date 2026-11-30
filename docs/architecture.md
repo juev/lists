@@ -63,7 +63,7 @@ The data lives in an SQLite file, attachments in separate files next to it, name
 
 The database is opened in WAL mode: the extension, the quick entry helper and the app on macOS write to one file from different processes.
 
-The macOS Share Extension and Android quick entry pass the received files to the new-task form. Shared text can prefill the title. For files alone, the form waits for the user to enter a title before writing the task and its attachments.
+The macOS Share Extension and Android quick entry pass shared text and links to the note and files to the attachments of the new-task form. The title starts empty. The form waits for the user to enter a title before writing the task and its attachments.
 
 On Android the database is opened in the background when the process starts (`ListsApp`): opening may make a copy before a migration and the migration itself, and the main thread does not wait for them. Screens also read the core off the main thread, through `fromStore`, which hands the value to the composition once it is read; writes go through coroutines on `Dispatchers.IO`. The debug build turns on StrictMode with logging to the system log: disk access from the main thread is visible in `adb logcat` under the tag `StrictMode` (#320).
 

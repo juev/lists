@@ -2,6 +2,7 @@ package org.evsyukov.lists
 
 import android.content.Intent
 import android.net.Uri
+import android.text.SpannableString
 import org.evsyukov.lists.screenshots.ScreenshotApp
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -36,12 +37,38 @@ class SharedEntryTest {
     }
 
     @Test
-    fun shared_text_and_links_still_prefill_the_card() {
-        val text = Intent(Intent.ACTION_SEND).setType("application/pdf").putExtra(Intent.EXTRA_STREAM, file)
-            .putExtra(Intent.EXTRA_TEXT, "Review the report\nCheck the totals")
-        val link = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "https://example.com")
+    fun shared_text_and_links_go_in_the_note() {
+        for (note in listOf("Read this", "First line\nSecond line", "https://example.com")) {
+            val intent = Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, SpannableString(note))
 
-        assertEquals(Shared("Review the report", "Review the report\nCheck the totals", listOf(file)), activity.read(text))
-        assertEquals(Shared("https://example.com"), activity.read(link))
+            assertEquals(Shared(notes = note), activity.read(intent))
+        }
+    }
+
+    @Test
+    fun the_subject_and_caption_go_in_the_note_with_the_file_attached() {
+        val intent = Intent(Intent.ACTION_SEND).setType("application/pdf").putExtra(Intent.EXTRA_STREAM, file)
+            .putExtra(Intent.EXTRA_SUBJECT, "Monthly report")
+            .putExtra(Intent.EXTRA_TEXT, "Check the totals")
+
+        assertEquals(Shared(notes = "Monthly report\n\nCheck the totals", files = listOf(file)), activity.read(intent))
+    }
+
+    @Test
+    fun multiple_files_can_carry_a_note() {
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).setType("image/*")
+            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(file, image))
+            .putCharSequenceArrayListExtra(Intent.EXTRA_TEXT, arrayListOf("First caption", "Second caption"))
+
+        assertEquals(Shared(notes = "First caption\n\nSecond caption", files = listOf(file, image)), activity.read(intent))
+    }
+
+    @Test
+    fun selected_text_goes_in_the_note() {
+        val intent = Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain")
+            .putExtra(Intent.EXTRA_PROCESS_TEXT, "Extract from the report")
+
+        assertEquals(Shared(notes = "Extract from the report"), activity.read(intent))
     }
 }
