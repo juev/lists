@@ -96,8 +96,7 @@ enum SidebarRow: Equatable {
     }
 }
 
-/// The sidebar of the main window as an AppKit table (#308). Its rows
-/// draw the selection themselves, as Things does: the chosen view keeps its colour while the keyboard is with the tasks.
+/// The sidebar of the main window uses AppKit's source list selection (R117).
 struct SidebarTable: NSViewRepresentable {
     let model: AppModel
     let rows: [SidebarRow]
@@ -484,6 +483,7 @@ final class SidebarItemCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("sidebarItem")
 
     private let icon = NSImageView()
+    private var iconTint: NSColor = .secondaryLabelColor
     private let mark = ProjectMarkButton()
     private let title = NSTextField(labelWithString: "")
     private let count = NSTextField(labelWithString: "")
@@ -512,7 +512,7 @@ final class SidebarItemCell: NSTableCellView {
             icon.isHidden = item.symbol == nil
             mark.isHidden = true
             icon.image = item.symbol.flatMap { .symbol($0, font) }
-            icon.contentTintColor = item.tint.map(NSColor.init) ?? .secondaryLabelColor
+            iconTint = item.tint.map(NSColor.init) ?? .secondaryLabelColor
         }
         title.font = font
         title.stringValue = item.title
@@ -525,16 +525,16 @@ final class SidebarItemCell: NSTableCellView {
         needsLayout = true
     }
 
-    /// On the selected row the text stays readable over the colour of the selection.
+    /// The emphasized row uses the system's high-contrast foreground colour.
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet { applyColors() }
     }
 
     private func applyColors() {
-        let selected = backgroundStyle == .emphasized
-        title.textColor = selected ? .alternateSelectedControlTextColor : muted ? .secondaryLabelColor : .labelColor
-        count.textColor = selected ? .alternateSelectedControlTextColor : alert ? .systemRed : .secondaryLabelColor
-        if selected { icon.contentTintColor = .alternateSelectedControlTextColor }
+        let emphasized = backgroundStyle == .emphasized
+        title.textColor = emphasized ? .alternateSelectedControlTextColor : muted ? .secondaryLabelColor : .labelColor
+        count.textColor = emphasized ? .alternateSelectedControlTextColor : alert ? .systemRed : .secondaryLabelColor
+        icon.contentTintColor = emphasized ? .alternateSelectedControlTextColor : iconTint
     }
 
     override func layout() {

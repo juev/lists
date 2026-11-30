@@ -94,6 +94,8 @@ Open `http://127.0.0.1:8080` on the same machine and sign in with the password. 
 
 The [user guide](docs/usage.md) describes lists, tasks and attachments, subtasks and projects, repeats, quick entry, filters, sync, notifications, calendar events, keyboard shortcuts, backups, export and import.
 
+On macOS, built-in sidebar icons return to their usual colours when the selected row loses focus or selection.
+
 ## Sync
 
 | Kind | What is stored | When to pick it |
