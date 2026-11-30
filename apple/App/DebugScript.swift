@@ -60,6 +60,7 @@ import UserNotifications
 /// `wont` (closes the selected task as "won't do"; `task` prints the state of the selected task), `go:completed`, `go:wontdo`, `go:today`, `go:all`, `go:trash`, `go:#tag`, `go:List name` and `go:Project title` (switch to those views),
 /// `hideinbox:List name=move` (hides Inbox the way the dialog of R121 does, `=keep` without moving, `hideinbox:show` shows it; alone it prints the setting and the default list),
 /// `completedview:on` and `completedview:off` (show the Completed and Won't do views always or never), `sidebarshow:wontDo=filled` (sets when a built-in view has a row in the sidebar: `always`, `filled` or `never`; `sidebarshow` alone prints the built-in rows there are), `fold:lists` (collapses that section of the sidebar or expands it, R161), `sidebarshot:/path/to.png` (draws the rows of the sidebar into a file from a window that is never shown), `scope` (prints the current view), `quit` (quits the app the way ⌘Q does), `search` (prints whether search is open as a field and its text),
+/// `sidebarcolors` checks that the sidebar restores icon colours after emphasized selection (R79).
 /// `calendarevents` (prints the setting of R78, the access the system gave, and how many calendars are listed and hidden; nothing is asked of the system),
 /// `events:14:30=Bank,-=Birthday,09:00=Standup,y=Trip` (puts those events through the order of the block in place of the calendars of the system:
 /// `-` is an all-day event, `y` one that began yesterday) and `events` alone print whether the block is on show and its lines,
@@ -874,6 +875,7 @@ enum DebugScript {
                             print("debug: row drawn, \(image.pixelsWide)x\(image.pixelsHigh) pixels, text scale \(model.textScale), design \(model.fontDesign)")
                         }
                     }
+                case "sidebarcolors": checkSidebarColors()
                 case "sidebarshot":
                     // The rows of the sidebar drawn into a file, four pixels to a point, from a window that is never shown:
                     // a hidden window draws no rows. The selection is not drawn.
@@ -975,6 +977,31 @@ enum DebugScript {
             print("debug: script finished")
             fflush(stdout)
         }
+    }
+
+    private static func checkSidebarColors() {
+        let model = AppModel.shared
+        let items = SidebarRow.rows(model).compactMap(\.item)
+        for scope in [Scope.inbox, .today] {
+            guard let item = items.first(where: { $0.scope == scope }), let tint = item.tint else {
+                print("debug: missing sidebar icon for \(scope)")
+                return
+            }
+            let cell = SidebarItemCell(frame: .zero)
+            cell.configure(item, model: model)
+            let icon = cell.subviews.compactMap { $0 as? NSImageView }.first
+            let colors: [(NSView.BackgroundStyle, NSColor)] = [
+                (.normal, NSColor(tint)), (.emphasized, .alternateSelectedControlTextColor), (.normal, NSColor(tint)),
+            ]
+            for (style, expected) in colors {
+                cell.backgroundStyle = style
+                guard icon?.contentTintColor == expected else {
+                    print("debug: wrong sidebar icon colour for \(scope), style \(style.rawValue)")
+                    return
+                }
+            }
+        }
+        print("debug: sidebar icon colours restored")
     }
 
     private static func notesView(in view: NSView?) -> MarkdownTextView? {

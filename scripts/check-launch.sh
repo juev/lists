@@ -52,9 +52,15 @@ debug)
     trap cleanup EXIT
     run "loginitems:helper=on;sleep:1;loginitems;quit"
     grep -q "helper on" "$log" || { echo "launch: the helper could not be switched on:" >&2; cat "$log" >&2; exit 1; }
-    run "apphidden;quit" --env LISTS_DEBUG_LAUNCH_PROBE=1 || true
+    run "apphidden;sidebarcolors;quit" --env LISTS_DEBUG_LAUNCH_PROBE=1 || true
     if grep -q "debug: launch probe ran after the model was built" "$log" && grep -q "debug: app " "$log"; then
         echo "launch: the probe passed"
+        if ! grep -Fxq "debug: sidebar icon colours restored" "$log"; then
+            echo "launch: the sidebar icon colour check failed:" >&2
+            cat "$log" >&2
+            exit 1
+        fi
+        echo "launch: the sidebar icon colour check passed"
     else
         echo "launch: the app stopped at launch, or the probe did not run. Output:" >&2
         cat "$log" "$work/err.log" >&2 || true
