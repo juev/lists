@@ -1,0 +1,3 @@
+[bindings.kotlin]
+# Lists supports Android API 26, before Reference.reachabilityFence became available.
+java_8_compatible = true
