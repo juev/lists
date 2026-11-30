@@ -1055,7 +1055,7 @@ fun ListDialog(list: TaskList?, model: MainViewModel, onDismiss: () -> Unit) {
     var dueToday by remember { mutableStateOf(list?.defaultDueToday ?: false) }
     var archived by remember { mutableStateOf(list?.archived ?: false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    val sorts = listOf(SortMode.MANUAL to str(R.string.sort_manual), SortMode.DUE to str(R.string.sort_due), SortMode.PRIORITY to str(R.string.sort_priority), SortMode.TITLE to str(R.string.sort_title))
+    val sorts = listOf(SortMode.MANUAL to str(R.string.sort_manual), SortMode.DUE to str(R.string.sort_due), SortMode.START to str(R.string.sort_start), SortMode.PRIORITY to str(R.string.sort_priority), SortMode.TITLE to str(R.string.sort_title))
 
     FormDialog(
         title = if (list == null) str(R.string.new_list) else list.displayName(),

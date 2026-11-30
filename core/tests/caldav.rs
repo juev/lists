@@ -523,6 +523,32 @@ fn c6_cleared_completed_tasks_leave_the_server() {
 }
 
 #[test]
+fn s63_today_sort_and_order_travel_in_the_inbox_calendar() {
+    let dav = start();
+    let (a, b) = pair(&dav);
+    let list = a.create_list("Work".into()).unwrap();
+    a.set_list_sort(list.id.clone(), SortMode::Start).unwrap();
+    let add = |title: &str, due: &str| {
+        a.create_task(NewTask {
+            title: title.into(),
+            list_id: Some(list.id.clone()),
+            due: Some(due.into()),
+            ..NewTask::default()
+        })
+        .unwrap()
+    };
+    add("Early", "2026-10-05T08:00");
+    let late = add("Late", "2026-10-05T15:00");
+    a.set_today_sort(SortMode::Manual).unwrap();
+    a.move_today_tasks(TodayGroup::Current, vec![late.id], None).unwrap();
+    settle(&a, &b);
+    assert_eq!(b.today_sort().unwrap(), SortMode::Manual);
+    assert_eq!(b.list(list.id.clone()).unwrap().sort, SortMode::Start);
+    assert_eq!(view(&b, Scope::Today), ["Late", "Early"]);
+    assert_eq!(view(&b, Scope::List { id: list.id }), ["Early", "Late"]);
+}
+
+#[test]
 fn c1_c15_lists_are_calendars_with_their_settings() {
     let dav = start();
     let (a, b) = pair(&dav);

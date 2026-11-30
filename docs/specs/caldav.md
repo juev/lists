@@ -76,6 +76,7 @@ A run with nothing to transfer costs one request where the server allows it. Eac
 - An object larger than 32 MB, written by the app before the limit appeared, does not shrink on its own: it is rewritten at the next edit of the task on the device that wrote it.
 - The servers' own limits on object size have not been checked: a server with a threshold below 28 MB refuses the write, and that is a run error.
 - A server that does not keep the custom property of the collection (C1) does not carry the deletion of a list either while the calendar is not empty: on the other devices the list stays empty until the calendar disappears.
+- The Today sort choice and each group’s manual order travel in the Inbox calendar metadata (S63 in [sync.md](sync.md)).
 - The shared settings of the app (S32 in [sync.md](sync.md)) are not carried over CalDAV: the time a completed task stays in a view (R68 in [product.md](product.md)) is set on each device.
 - A foreign calendar becomes a new list after a move: its identifier is computed from the full address (C10), so a move cannot be told from one calendar being deleted and another appearing. The tasks move to a new list with the same name, and the old one is deleted.
 - The Trash is not shared: a task deleted on one device goes to the Trash on the others too, but each device empties its Trash on its own. For the same reason, what is cleared from "Completed" on one device ends up in the Trash on the others instead of disappearing.

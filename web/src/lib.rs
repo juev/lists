@@ -22,7 +22,7 @@ pub use oidc::OidcConfig;
 
 use lists_core::{
     markdown_layout, AppError, Attachment, AttachmentLimits, FilterSpec, KeepDone, MarkdownAlign, MarkdownKind,
-    NewTask, Priority, Repeat, Scope, SortMode, Store, SyncConfig, TaskItem, TaskList, DEFAULT_MAX_FILE,
+    NewTask, Priority, Repeat, Scope, SortMode, Store, SyncConfig, TaskItem, TaskList, TodayGroup, DEFAULT_MAX_FILE,
     DEFAULT_MAX_TASK,
 };
 use serde_json::{json, Value};
@@ -170,15 +170,6 @@ fn priority_to(p: Priority) -> i64 {
     }
 }
 
-fn sort_name(sort: SortMode) -> &'static str {
-    match sort {
-        SortMode::Manual => "manual",
-        SortMode::Due => "due",
-        SortMode::Priority => "priority",
-        SortMode::Title => "title",
-    }
-}
-
 fn task_json(t: &TaskItem) -> Value {
     json!({
         "id": t.id, "list": t.list_id, "parent": t.parent_id, "parentTitle": t.parent_title,
@@ -246,7 +237,7 @@ fn markdown_json(notes: &str) -> (Value, Value) {
 
 fn list_json(l: &TaskList) -> Value {
     json!({
-        "id": l.id, "name": l.name, "color": l.color, "icon": l.icon, "sort": sort_name(l.sort),
+        "id": l.id, "name": l.name, "color": l.color, "icon": l.icon, "sort": l.sort.as_str(),
         "showDone": l.show_done, "defaultPriority": priority_to(l.default_priority),
         "defaultDueToday": l.default_due_today, "archived": l.archived, "open": l.open_count,
     })
@@ -367,6 +358,7 @@ impl App {
             "counts": { "inbox": counts.inbox, "today": counts.today, "overdue": counts.overdue, "upcoming": counts.upcoming, "trash": counts.trash },
             "sync": { "configured": status.configured, "pending": status.pending, "attachmentsWaiting": status.attachments_waiting, "lastOk": status.last_ok, "lastError": status.last_error },
             // Seconds, or "day" for the end of the day (R68).
+            "todaySort": s.today_sort()?.as_str(),
             "keepDone": match s.keep_done()? {
                 KeepDone::Seconds { seconds } => json!(seconds),
                 KeepDone::EndOfDay => json!("day"),
@@ -574,14 +566,41 @@ impl App {
                         a.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
                     )
                     .map(|_| done)?,
-                "setListSort" => {
-                    let sort = match text_arg(a, "value")?.as_str() {
-                        "due" => SortMode::Due,
-                        "priority" => SortMode::Priority,
-                        "title" => SortMode::Title,
-                        _ => SortMode::Manual,
+                "setListSort" => s
+                    .set_list_sort(id()?, SortMode::parse(&text_arg(a, "value")?))
+                    .map(|_| done)?,
+                "setTodaySort" => {
+                    let key = text_arg(a, "value")?;
+                    let sort = SortMode::parse(&key);
+                    if sort.as_str() != key {
+                        return Err(AppError::invalid("value"));
+                    }
+                    s.set_today_sort(sort).map(|_| done)?
+                }
+                "moveTodayTasks" => {
+                    let group = match text_arg(a, "group")?.as_str() {
+                        "overdue" => TodayGroup::Overdue,
+                        "current" => TodayGroup::Current,
+                        _ => return Err(AppError::invalid("group")),
                     };
-                    s.set_list_sort(id()?, sort).map(|_| done)?
+                    let ids = a
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| AppError::invalid("ids"))?
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| AppError::invalid("ids"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let after = match a.get("after") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+                        _ => return Err(AppError::invalid("after")),
+                    };
+                    s.move_today_tasks(group, ids, after).map(|_| done)?
                 }
                 "setListShowDone" => s
                     .set_list_show_done(id()?, a.get("value").and_then(Value::as_bool).unwrap_or(false))
@@ -972,6 +991,20 @@ impl App {
                         Scope::Search { text } => Some(text.clone()),
                         _ => None,
                     };
+                    if scope == Scope::Today {
+                        let sections = self.store.today_sections()?;
+                        let rows = [("overdue", sections.overdue), ("current", sections.current)]
+                            .into_iter()
+                            .flat_map(|(group, tasks)| {
+                                tasks.into_iter().map(move |task| {
+                                    let mut row = task_json(&task);
+                                    row["todayGroup"] = json!(group);
+                                    row
+                                })
+                            })
+                            .collect();
+                        return Ok(json_reply(200, Value::Array(rows)));
+                    }
                     let mut rows = Vec::new();
                     for task in self.store.tasks(scope)? {
                         let mut row = task_json(&task);

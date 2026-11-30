@@ -25,18 +25,18 @@ internal fun <T> List<T>.moved(from: Int, to: Int): List<T> =
  */
 internal fun UiState.reorderable(): Boolean {
     if (selection != null || !search.isNullOrBlank()) return false
-    val list = when (val s = scope) {
-        Scope.Inbox -> list("inbox")
-        is Scope.List -> list(s.id)
-        else -> null
+    return when (val view = scope) {
+        Scope.Inbox -> list("inbox")?.sort == SortMode.MANUAL
+        is Scope.List -> list(view.id)?.sort == SortMode.MANUAL
+        Scope.Today -> todaySort == SortMode.MANUAL
+        else -> false
     }
-    return list?.sort == SortMode.MANUAL
 }
 
 /** How a drag of a row ended (R157). */
 sealed interface Dropped {
     /** The row went to another place: right after [after], or first. */
-    data class Moved(val id: String, val after: String?) : Dropped
+    data class Moved(val id: String, val after: String?, val group: String? = null) : Dropped
 
     /** The finger let go where it pressed: the long press opens what it opened before (the menu). */
     data object Still : Dropped
@@ -56,6 +56,10 @@ class Reorder {
     var order by mutableStateOf<List<String>?>(null)
         private set
 
+    /** The section whose independent manual order is being changed. */
+    var orderGroup by mutableStateOf<String?>(null)
+        private set
+
     /** How far the dragged row is drawn from its place in the column, in pixels. */
     var offset by mutableFloatStateOf(0f)
         private set
@@ -64,9 +68,10 @@ class Reorder {
     private var travel = 0f
     private var initial: List<String> = emptyList()
 
-    fun start(id: String, ids: List<String>) {
+    fun start(id: String, ids: List<String>, group: String? = null) {
         dragging = id
         order = ids
+        orderGroup = group
         initial = ids
         offset = 0f
         moved = false
@@ -124,7 +129,7 @@ class Reorder {
         val now = order
         val result = when {
             // Taken away and brought back is no move.
-            id != null && now != null && moved && now != initial -> Dropped.Moved(id, placedAfter(now, id))
+            id != null && now != null && moved && now != initial -> Dropped.Moved(id, placedAfter(now, id), orderGroup)
             travel < slop -> Dropped.Still
             else -> Dropped.Kept
         }
@@ -133,18 +138,25 @@ class Reorder {
         moved = false
         travel = 0f
         // A moved row stays where it was put until the view is read again with it there (see [forget]).
-        if (result !is Dropped.Moved) order = null
+        if (result !is Dropped.Moved) {
+            order = null
+            orderGroup = null
+        }
         return result
     }
 
     /** The view was read again: the order of the store is shown from here on. */
     fun forget() {
-        if (dragging == null) order = null
+        if (dragging == null) {
+            order = null
+            orderGroup = null
+        }
     }
 
     fun cancel() {
         dragging = null
         order = null
+        orderGroup = null
         offset = 0f
         moved = false
         travel = 0f

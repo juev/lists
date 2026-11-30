@@ -21,7 +21,6 @@ import org.evsyukov.lists.dateLabel
 import org.evsyukov.lists.dayHeading
 import org.evsyukov.lists.dayOf
 import org.evsyukov.lists.displayName
-import org.evsyukov.lists.dueDayPassed
 import org.evsyukov.lists.logError
 import org.evsyukov.lists.logged
 import org.evsyukov.lists.str
@@ -32,6 +31,7 @@ import uniffi.lists_core.KeepDone
 import uniffi.lists_core.NewTask
 import uniffi.lists_core.SavedFilter
 import uniffi.lists_core.Scope
+import uniffi.lists_core.SortMode
 import uniffi.lists_core.Store
 import uniffi.lists_core.SyncConfig
 import uniffi.lists_core.SyncSide
@@ -39,6 +39,8 @@ import uniffi.lists_core.SyncStatus
 import uniffi.lists_core.TagCount
 import uniffi.lists_core.TaskItem
 import uniffi.lists_core.TaskList
+import uniffi.lists_core.TodayGroup
+import uniffi.lists_core.TodaySections
 
 data class TaskSection(val key: String, val title: String?, val tasks: List<TaskItem>)
 
@@ -80,6 +82,7 @@ data class UiState(
     val selection: Set<String>? = null,
     /** R131: whether the menu of the bar offers Undo. */
     val canUndo: Boolean = false,
+    val todaySort: SortMode = SortMode.DUE,
 ) {
     val effectiveScope: Scope get() = search?.takeIf { it.isNotBlank() }?.let { Scope.Search(it) } ?: scope
 
@@ -93,6 +96,15 @@ data class UiState(
 
     /** The tasks of the view in the order of their rows. */
     val shownIds: List<String> get() = sections.flatMap { section -> section.tasks.map { it.id } }
+
+    /** Sort mode offered by the header of Inbox, a list, or Today. */
+    val headerSort: SortMode?
+        get() = if (search != null || selection != null) null else when (val view = scope) {
+            Scope.Inbox -> list("inbox")?.sort
+            is Scope.List -> list(view.id)?.sort
+            Scope.Today -> todaySort
+            else -> null
+        }
 
     val title: String
         get() = when (val s = scope) {
@@ -195,10 +207,12 @@ class MainViewModel : ViewModel() {
                     else -> shown
                 }
                 val base = current.copy(lists = lists, tags = tags, projects = projects, filters = filters, scope = scope)
-                val tasks = store.tasks(base.effectiveScope)
+                val today = if (base.effectiveScope == Scope.Today) store.todaySections() else null
+                val tasks = today?.let { it.overdue + it.current } ?: store.tasks(base.effectiveScope)
                 base.copy(
                     counts = store.counts(),
-                    sections = group(base, tasks),
+                    sections = group(base, tasks, today),
+                    todaySort = store.todaySort(),
                     found = found(store, base.effectiveScope, tasks),
                     editing = editingId?.let { id -> load(store, id) },
                     sync = store.syncStatus(),
@@ -246,12 +260,13 @@ class MainViewModel : ViewModel() {
             .filterValues { it.isNotEmpty() }
     }
 
-    private fun group(state: UiState, tasks: List<TaskItem>): List<TaskSection> = when (state.effectiveScope) {
+    private fun group(state: UiState, tasks: List<TaskItem>, today: TodaySections?): List<TaskSection> = when (state.effectiveScope) {
         Scope.Today -> {
-            // R125: a task of a project goes by the project's due date when it has none of its own.
-            val (overdue, rest) = tasks.partition { dueDayPassed(it.effectiveDue) }
-            if (overdue.isEmpty()) listOf(TaskSection("today", null, rest))
-            else listOf(TaskSection("overdue", str(R.string.overdue), overdue), TaskSection("today", str(R.string.today), rest)).filter { it.tasks.isNotEmpty() }
+            val sections = checkNotNull(today)
+            val overdue = sections.overdue
+            val current = sections.current
+            if (overdue.isEmpty()) listOf(TaskSection("current", null, current))
+            else listOf(TaskSection("overdue", str(R.string.overdue), overdue), TaskSection("current", str(R.string.today), current)).filter { it.tasks.isNotEmpty() }
         }
         Scope.Upcoming -> runs(tasks, { dayOf(it.effectiveDue ?: it.effectiveStart ?: "") }, ::dayHeading)
         Scope.All -> runs(tasks, { it.listId }, { id -> state.list(id)?.displayName().orEmpty() })
@@ -273,6 +288,22 @@ class MainViewModel : ViewModel() {
 
     /** R157: a row dragged to another place of a view sorted by hand; it goes right after [after], or first. */
     fun moveTask(id: String, after: String?) = act { it.moveTask(id, null, null, after) }
+
+    /** R165: moves a task within its manually ordered Today group without changing its list position. */
+    fun moveTodayTasks(group: TodayGroup, ids: List<String>, after: String?) = act { it.moveTodayTasks(group, ids, after) }
+
+    /** R165: the sort choice for the Today view is shared by synced devices. */
+    fun setHeaderSort(sort: SortMode) {
+        val view = _state.value.scope
+        act { store ->
+            when (view) {
+                Scope.Inbox -> store.setListSort("inbox", sort)
+                is Scope.List -> store.setListSort(view.id, sort)
+                Scope.Today -> store.setTodaySort(sort)
+                else -> return@act
+            }
+        }
+    }
 
     /** R157: a list dragged to another place in the panel of lists; it goes right after [after], or first. */
     fun moveList(id: String, after: String?) = act { it.moveList(id, after) }
