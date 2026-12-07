@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.evsyukov.lists.wasmprobe">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <application android:label="Lists WASM experiment" android:debuggable="true">
+        <activity android:name=".Probe" android:exported="false" />
+    </application>
+    <instrumentation android:name=".Probe$Runner" android:targetPackage="org.evsyukov.lists.wasmprobe" />
+</manifest>

@@ -1,0 +1,76 @@
+name: Lists Go migration probes
+on:
+  push:
+    branches: [hermes/lists-go-migration]
+    paths:
+      - .github/workflows/go-migration.yml
+      - go.mod
+      - core/cmd/wasm-probe/**
+      - core/internal/**
+      - docs/research/go-migration/**
+permissions:
+  contents: read
+env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: '0'
+
+jobs:
+  macos:
+    name: macOS system WebKit
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run the offline Go/WASM probe in a macOS window
+        run: |
+          p=docs/research/go-migration/platform
+          out="$RUNNER_TEMP/probe"
+          bash "$p/build-page.sh" "$out"
+          xcrun swiftc -swift-version 5 "$p/macos.swift" -o "$out/runner"
+          wc -c "$out/probe.wasm"
+          "$out/runner" "$out/probe.html"
+  android:
+    name: Android system WebView (x86_64 emulator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - name: Build the isolated probe APK
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+          p=docs/research/go-migration/platform
+          out="$RUNNER_TEMP/probe"
+          bash "$p/build-page.sh" "$out"
+          bash "$p/build-android.sh" "$out"
+          wc -c "$out/probe.wasm" "$out/probe.apk"
+      - name: Enable KVM on the disposable runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the offline probe in the Android emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          script: bash docs/research/go-migration/platform/run-android.sh "$RUNNER_TEMP/probe"
