@@ -1,0 +1,113 @@
+# cgo-free Go migration experiment
+
+Tracker: [#505](https://github.com/juev/lists/issues/505). This is an experimental branch, not a merge recommendation. The frozen Rust baseline is `02c173cb7172b8305df801be4561aaf04470176b` (0.8.10). Build and compare equivalent functionality before deciding whether to adopt Go.
+
+## Current findings
+
+- **Clock port:** `core/internal/hlc` implements the Rust hybrid logical clock and its canonical string validation. The Go tests cover exact stamps, time moving backward, observing another device, the counter carry, and rejecting noncanonical wire values. The original four Rust clock tests also passed. Nothing calls the Go clock from a shipped client yet.
+- **SQLite on Linux amd64:** the test with `github.com/ncruces/go-sqlite3 v0.38.2` ran under Go 1.27.0 with `CGO_ENABLED=0`. It opens a disposable copy of the real Rust demo database, checks schema and integrity, writes one probe key, verifies visibility and writer contention across two WAL connections, and reopens the database with the original Rust `lists list`. The task list is unchanged. This proves file-level interoperability for that write, not application-level task mutations, mixed-process locks, attachments or Android/macOS driver support.
+- **Android binding:** Go 1.27.0 rejects `GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -buildmode=c-shared` and rejects a native `android/amd64` executable for lack of external cgo linking. The default `android/arm64` executable probe failed in the linker, while an explicit `-buildmode=pie` produced an AArch64 PIE with `CGO_ENABLED=0` in its build info. A PIE is not a JNI shared library, and device execution/packaging was not tested. The macOS executable cross-links; `-buildmode=c-archive` emitted an archive with a missing `runtime/cgo` diagnostic, not a verified Swift-callable library. Do not infer a working app bridge from any of these linker probes.
+
+## Executed WASM probe
+
+Go 1.27.0 (`CGO_ENABLED=0`, `wasip1/wasm`) in Node.js 26.12.0 on Linux amd64:
+
+| Guest build | Raw bytes | Result on a copy of the Rust fixture |
+| --- | ---: | --- |
+| SQLite in guest (`-tags direct`) | 15,363,598 | WASI reads the SQLite header, but direct SQLite fails with `SQLITE_IOERR_LOCK` when reading the WAL mode. The host control succeeds. |
+| SQLite in host (default) | 2,567,093 | Go/WASM calls two imports to query a known task and write a test metadata row. SQLite retains WAL and passes integrity check. |
+
+The Rust CLI opened both copies afterward. The direct guest uses the default VFS of `ncruces/go-sqlite3 v0.38.2`; its `vfs/lock_other.go` does not implement locking for `wasip1` under the tested build tags. Do not use `nolock=1` to make this test pass. The positive control uses Node's SQLite only as a harness: it demonstrates a host-call boundary, not native app performance, security isolation, concurrent processes, task mutation parity, or a shipping ABI. The raw module sizes exclude the host and its SQLite and cannot be compared directly with an APK or DMG. Keep native Go for the web server; test filesystem/SQLite and network operations mediated by each app host before committing to a WASM ABI. [Go's WASI notes](https://go.dev/blog/wasi) also document the lack of a full socket API in WASI Preview 1.
+
+## Rust artifact baseline
+
+APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
+
+| Artifact | Bytes |
+| --- | ---: |
+| Android arm64 release APK | 9,380,674 |
+| Android arm64 `liblists_core.so` inside APK (stored) | 6,966,824 |
+| macOS arm64 DMG | 13,872,732 |
+| Linux amd64 `lists-web`, local glibc release build (not Docker) | 7,685,736 |
+
+No equivalent Go artifacts yet. Measure the native binary members separately from compressed packages. For Linux compare matching architecture, release/strip flags and runtime packaging; do not compare a host-glibc build with an image's static musl binary as if they were the same baseline. Capture build timings with matched runners and cold/warm caches; the existing GitHub CI timings describe historical runs, not a controlled comparison.
+
+## Reproduce the first checkpoint
+
+From the experiment checkout while it still has the Rust baseline files, with Go 1.27.0 and the pinned Rust toolchain available:
+
+```sh
+set -eu
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/lists-go.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/data"
+export CARGO_TARGET_DIR="$scratch/target"
+cargo build --locked --manifest-path core/Cargo.toml --examples
+"$CARGO_TARGET_DIR/debug/examples/demo" "$scratch/data"
+CGO_ENABLED=0 go test -count=1 ./...
+CGO_ENABLED=0 LISTS_RUST_FIXTURE="$scratch/data/lists.sqlite" \
+  LISTS_RUST_READER="$CARGO_TARGET_DIR/debug/examples/lists" \
+  go -C docs/research/go-migration/sqlite test -count=1 -v ./...
+```
+
+Execute both reactor variants with Node 26.12.0. `host.mjs` modifies the given database, so pass only the fresh copies made below:
+
+```sh
+for mode in direct bridge; do
+    tags=''
+    if [ "$mode" = direct ]; then tags=direct; fi
+    mkdir "$scratch/$mode"
+    cp "$scratch/data/lists.sqlite" "$scratch/$mode/"
+    CGO_ENABLED=0 GOOS=wasip1 GOARCH=wasm go -C docs/research/go-migration/sqlite build \
+        -tags "$tags" -trimpath -ldflags='-s -w' -buildmode=c-shared \
+        -o "$scratch/$mode.wasm" ./wasm
+    node docs/research/go-migration/sqlite/wasm/host.mjs "$scratch/$mode.wasm" "$scratch/$mode" "$mode"
+    wc -c "$scratch/$mode.wasm"
+    "$CARGO_TARGET_DIR/debug/examples/lists" "$scratch/$mode" list
+done
+```
+
+Linker probes (Go 1.27.0; `cmd/buildid` is a toolchain fixture, not the Lists binary):
+
+```sh
+CGO_ENABLED=0 GOOS=android GOARCH=amd64 go build -o "$scratch/android-x86_64" cmd/buildid
+CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -buildmode=exe -o "$scratch/android-default" cmd/buildid
+CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -buildmode=c-shared -o "$scratch/android.so" cmd/buildid
+CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -buildmode=pie -o "$scratch/android-pie" cmd/buildid
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -buildmode=c-archive -o "$scratch/macos.a" cmd/buildid
+CGO_ENABLED=0 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o "$scratch/probe.wasm" cmd/buildid
+```
+
+Run the linker commands independently: the first three intentionally fail. Go's source includes an [Android amd64 regression](https://go.dev/src/cmd/go/testdata/script/test_android_issue62123.txt?m=text) for the cgo-disabled linking diagnostic.
+
+To download and measure the same APK and DMG, with `gh` and Python 3:
+
+```sh
+gh run download 47796655512 -R juev/lists -n asset-macos -n asset-android -D "$scratch/baseline"
+python3 - "$scratch/baseline" <<'PY'
+from pathlib import Path
+from sys import argv
+from zipfile import ZipFile
+
+for artifact in sorted(Path(argv[1]).glob('*/*')):
+    if artifact.suffix not in {'.apk', '.dmg'}:
+        continue
+    print(artifact.name, artifact.stat().st_size)
+    if artifact.suffix == '.apk':
+        with ZipFile(artifact) as apk:
+            core = apk.getinfo('lib/arm64-v8a/liblists_core.so')
+            print(core.filename, core.file_size, core.compress_size)
+PY
+```
+
+## Migration map
+
+| Existing contract | Current Go evidence | Remaining acceptance |
+| --- | --- | --- |
+| SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Schema 2 fixture and two connections on Linux | Real task writes/readback, concurrent Rust/Go writers, downgrade, native filesystem/WAL, ZIP backup/restore |
+| Field clocks and conflict merge (`docs/specs/sync.md`) | Clock and stamp validation unit tests | Register merge, delete/tombstone semantics, undo, ordering and mixed-client convergence |
+| Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Not ported | Preserve existing fixtures, UI behaviour and data/offset formats |
+| Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Not ported | Run old/new in both directions, including passphrase, attachments and CalDAV client edits |
+| Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | Linker probes and a Linux WASM host-backed SQLite round trip | Validate host boundary inside both apps; keep UI, platform integrations and offline operation; deliver native and container artifacts without Rust or cgo; verify auth, API, push and PWA |
+
+The next native gate is one end-to-end offline task edit in both real wrappers with a cgo-free bridge. Do not sacrifice an ABI, native app behaviour, or support for existing data to obtain a candidate that looks smaller.
