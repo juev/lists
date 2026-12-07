@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/juev/lists/core/internal/folder"
 	"github.com/juev/lists/core/internal/hlc"
 	"github.com/juev/lists/core/internal/registers"
 )
@@ -39,17 +41,32 @@ func TestRustFolderWire(t *testing.T) {
 		run(reader, device, "sync")
 	}
 	before := run(reader, b, "list")
-	root := filepath.Join(remote, "lists")
-	logs := filepath.Join(root, "log")
-	paths, err := filepath.Glob(filepath.Join(root, "*", "*.jsonl"))
-	if err != nil || len(paths) == 0 {
-		t.Fatalf("no Rust log or snapshot fixtures: %v", err)
+	root, err := os.OpenRoot(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	transport := folder.Store{Root: root}
+	var paths []string
+	for _, dir := range []string{"lists/log", "lists/snap"} {
+		names, err := transport.List(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if strings.HasSuffix(name, ".jsonl") {
+				paths = append(paths, path.Join(dir, name))
+			}
+		}
+	}
+	if len(paths) == 0 {
+		t.Fatal("no Rust log or snapshot fixtures")
 	}
 	var title registers.Change
 	var last string
 	const goDevice = "aaaaaaaaaaaa"
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
+	for _, name := range paths {
+		data, err := transport.Get(name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -77,7 +94,7 @@ func TestRustFolderWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(logs, goDevice+"-0000000001.jsonl"), payload, 0600); err != nil {
+	if err := transport.Publish("lists/log/"+goDevice+"-0000000001.jsonl", payload); err != nil {
 		t.Fatal(err)
 	}
 	report := run(reader, b, "sync")
