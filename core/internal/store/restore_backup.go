@@ -130,6 +130,13 @@ func RestoreBackup(ctx context.Context, db *sql.DB, root *os.Root, source string
 		if err := rebuildTree(ctx, tx); err != nil {
 			return err
 		}
+		clock, err := loadWriteClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := tidySubtasks(ctx, tx, clock, now); err != nil {
+			return err
+		}
 		return restoreBackupBlobs(root, archive.File, newTaskID(now))
 	})
 }
@@ -179,7 +186,7 @@ func materializeEntity(ctx context.Context, tx *sql.Tx, kind, id string) error {
 		if _, err := blobPath(digest); err != nil {
 			digest = ""
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO attachments(id,task_id,name,mime,size,sha256,deleted) VALUES (?,?,?,?,?,?,?)`,
+		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO attachments(id,task_id,name,mime,size,sha256,deleted) VALUES (?,?,?,?,?,?,?)`,
 			id, f.text("task"), f.text("name"), f.text("mime"), max(0, f.integer("size")), digest, f.flag("deleted"))
 	}
 	return err

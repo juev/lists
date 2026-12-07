@@ -113,3 +113,56 @@ func TestCLIRestoresRustBackupBeforeChangingState(t *testing.T) {
 		t.Fatalf("restore allowed a configured sync destination: %v", err)
 	}
 }
+
+func TestCLIRestoreClearsLegacySubtaskExtras(t *testing.T) {
+	reader, demo := os.Getenv("LISTS_RUST_READER"), os.Getenv("LISTS_RUST_DEMO")
+	if reader == "" || demo == "" {
+		t.Skip("set LISTS_RUST_READER and LISTS_RUST_DEMO to the compiled Rust examples")
+	}
+	ctx := t.Context()
+	source, dest := t.TempDir(), t.TempDir()
+	cmd := exec.Command(demo, source)
+	cmd.Env = append(cmd.Environ(), "TMPDIR="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Rust demo: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(reader, dest, "list").CombinedOutput(); err != nil {
+		t.Fatalf("Rust init: %v\n%s", err, out)
+	}
+	db, err := openDatabase(source, "rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var task, file string
+	if err := db.QueryRow(`SELECT t.id,(SELECT id FROM attachments LIMIT 1) FROM tasks t JOIN tasks p ON p.id=t.eff_parent
+		WHERE p.project=0 LIMIT 1`).Scan(&task, &file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT OR REPLACE INTO fields(kind,id,field,value,stamp,dirty)
+		VALUES ('task',?1,'notes','"legacy note"','ffffffff0000-0000-aaaaaaaaaaaa',1),
+		       ('attachment',?2,'task',json_quote(?1),'ffffffff0000-0001-aaaaaaaaaaaa',1)`, task, file); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "old.listsbackup")
+	for _, args := range [][]string{{source, "backup", path}, {dest, "restore-backup", path}} {
+		if err := run(ctx, io.Discard, args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh, err := openDatabase(dest, "ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	var note string
+	var deleted bool
+	if err := fresh.QueryRow(`SELECT t.notes,a.deleted FROM tasks t JOIN attachments a ON a.task_id=t.id WHERE t.id=? AND a.id=?`, task, file).Scan(&note, &deleted); err != nil || note != "" || !deleted {
+		t.Fatalf("restored subtask kept a legacy note or live file: %q %t (%v)", note, !deleted, err)
+	}
+	var n int
+	if err := fresh.QueryRow(`SELECT count(*) FROM fields WHERE dirty=1 AND ((kind='task' AND id=? AND field='notes' AND value='null')
+		OR (kind='attachment' AND id=? AND field='deleted' AND value='true'))`, task, file).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("legacy repair not recorded as dirty registers: %d %v", n, err)
+	}
+}

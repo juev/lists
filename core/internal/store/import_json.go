@@ -234,7 +234,14 @@ func ImportJSON(ctx context.Context, db *sql.DB, data []byte, now time.Time) (Im
 			}
 			filters++
 		}
-		return rebuildTree(ctx, tx)
+		if err := rebuildTree(ctx, tx); err != nil {
+			return err
+		}
+		var held bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key='tidy_hold')`).Scan(&held); err != nil || held {
+			return err
+		}
+		return tidySubtasks(ctx, tx, clock, now)
 	})
 	if err != nil {
 		return ImportReport{}, err

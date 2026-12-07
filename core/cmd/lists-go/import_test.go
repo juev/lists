@@ -105,3 +105,60 @@ func TestCLIImportsListsJSONLikeRust(t *testing.T) {
 		t.Fatalf("independent Rust readback differs:\n%s\n%s", w, g)
 	}
 }
+
+func TestCLIImportFlattensSubtasksLikeRust(t *testing.T) {
+	reader := os.Getenv("LISTS_RUST_READER")
+	if reader == "" {
+		t.Skip("set LISTS_RUST_READER to the compiled Rust example")
+	}
+	source := filepath.Join(t.TempDir(), "old.json")
+	if err := os.WriteFile(source, []byte(`{"format":"lists","version":1,"tasks":[
+		{"id":"root","title":"Parent"},
+		{"id":"a","parent":"root","title":"Kitchen","notes":"About the kitchen","due":"2099-10-09","priority":"high","tags":["room"]},
+		{"id":"b","parent":"a","title":"Tiles","due":"2099-10-10","priority":"high"},
+		{"id":"c","parent":"b","title":"Grout"},
+		{"id":"d","parent":"root","title":"Hall"},
+		{"id":"project","title":"Project","project":true},
+		{"id":"dated","parent":"project","title":"Dated project task","due":"2099-10-11","tags":["keep"]}
+	]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, candidate := t.TempDir(), t.TempDir()
+	for _, args := range [][]string{{legacy, "import", source}, {candidate, "list"}} {
+		if out, err := exec.Command(reader, args...).CombinedOutput(); err != nil {
+			t.Fatalf("Rust fixture: %v %s", err, out)
+		}
+	}
+	if err := run(t.Context(), io.Discard, []string{candidate, "import-json", source}); err != nil {
+		t.Fatal(err)
+	}
+	export := func(dir string) []map[string]any {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(t.Context(), &out, []string{dir, "export-json"}); err != nil {
+			t.Fatal(err)
+		}
+		var doc struct{ Tasks []map[string]any }
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Tasks
+	}
+	want, got := export(legacy), export(candidate)
+	var order []string
+	var root any
+	for _, task := range want {
+		if task["title"] == "Parent" {
+			root = task["id"]
+		}
+		if task["parent"] == root && root != nil {
+			order = append(order, task["title"].(string))
+		}
+	}
+	if !reflect.DeepEqual(order, []string{"Kitchen", "Tiles", "Grout", "Hall"}) {
+		t.Fatalf("reference did not flatten the fixture: %v", order)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Go did not normalize nested tasks like Rust: %v", got)
+	}
+}
