@@ -67,6 +67,8 @@ The same live comparison covers `list-json wontdo`, `trash`, `upcoming`, and `pr
 
 `delete ID` and `restore ID` toggle the task's synced deletion mark and rebuild effective visibility without purging data. `start ID DATE`, `due ID DATE`, and `priority ID N` write dates and priority; empty date arguments clear the field. The integration driver reads the changes through Rust, including rejection of invalid calendar values and out-of-range priority without changing the task.
 
+A mixed-client test also creates and annotates a task through Go, uses the original Rust folder transport to deliver it exactly once to a second database, and reads the second Rust device's reply in Go. This proves register and materialization compatibility through Rust sync, not a Go sync engine.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
