@@ -63,6 +63,26 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 }
 
 func run(ctx context.Context, out io.Writer, args []string) error {
+	if (len(args) == 2 || len(args) == 3) && (args[1] == "export-json" || args[1] == "export-markdown") {
+		root, err := os.OpenRoot(args[0])
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		db, err := openDatabase(root.Name(), "ro")
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		var listID string
+		if len(args) == 3 {
+			listID = args[2]
+		}
+		if args[1] == "export-markdown" {
+			return store.ExportMarkdown(ctx, db, out, listID, time.Now())
+		}
+		return store.ExportJSON(ctx, db, root, out, listID, time.Now())
+	}
 	if len(args) == 3 && (args[1] == "backup" || args[1] == "restore-backup") {
 		root, err := os.OpenRoot(args[0])
 		if err != nil {
@@ -135,7 +155,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID]")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {

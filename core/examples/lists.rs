@@ -17,7 +17,7 @@ use lists_core::{Scope, Store, SyncConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: lists <data folder> list | add <text> | note <task id> [text] | webdav <url> <user> | folder <path> | attach <task id> <file> | files <task id> | sync | sync-off | import <file> | backup | restore-backup <file>";
+    let usage = "usage: lists <data folder> list | add <text> | note <task id> [text] | webdav <url> <user> | folder <path> | attach <task id> <file> | files <task id> | sync | sync-off | import <file> | backup | restore-backup <file> | export-json <file> [list id] | export-markdown <file> [list id]";
     let (dir, command) = match args.as_slice() {
         [dir, command, ..] => (dir.clone(), command.as_str()),
         _ => return Err(usage.into()),
@@ -54,6 +54,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("sync-off", []) => store.set_sync_config(SyncConfig::Off)?,
         ("backup", []) => println!("{}", store.create_backup()?.path),
         ("restore-backup", [file]) => store.restore_backup(file.clone(), false)?,
+        ("export-json", [file]) => store.export_json(file.clone(), None)?,
+        ("export-json", [file, list]) => store.export_json(file.clone(), Some(list.clone()))?,
+        ("export-markdown", [file]) => store.export_markdown(file.clone(), None)?,
+        ("export-markdown", [file, list]) => store.export_markdown(file.clone(), Some(list.clone()))?,
         ("import", [file]) => {
             let report = store.import_file(file.clone())?;
             println!(

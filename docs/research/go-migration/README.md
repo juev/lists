@@ -77,6 +77,8 @@ A mixed-client test also creates and annotates a task through Go, uses the origi
 
 `restore-backup PATH` restores a Rust v1 archive into an existing offline v2 store. It takes a safety backup under the destination writer lock, replaces the registers transactionally, rotates the device identity, marks restored registers dirty and verifies the digest of incoming blobs. The test compares five derived tables before Rust opens the restored database, then independently reads tasks with Rust and restores the safety archive. Malformed ZIP and configured sync are refused. Automatic scheduling, retention, storage backups, pre-R112 subtask repair and synced restore still need porting.
 
+`export-json [LIST_ID]` and `export-markdown [LIST_ID]` emit the Lists v1 JSON interchange and human-readable Markdown formats. The Rust oracle compares all values, JSON types and array order (full store and Inbox) and Markdown body bytes (full store, Inbox and an absent list). Only the generation minute/date is normalized. This does not yet import JSON or render/edit Markdown notes.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.

@@ -16,9 +16,10 @@ type Attachment struct {
 	MIME    string `json:"mime"`
 	Size    uint64 `json:"size"`
 	Present bool   `json:"present"`
+	digest  string
 }
 
-func Attachments(ctx context.Context, db *sql.DB, root *os.Root, task string) ([]Attachment, error) {
+func Attachments(ctx context.Context, db taskQuerier, root *os.Root, task string) ([]Attachment, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id,name,mime,size,sha256 FROM attachments WHERE task_id=? AND deleted=0 ORDER BY id`, task)
 	if err != nil {
 		return nil, err
@@ -27,11 +28,10 @@ func Attachments(ctx context.Context, db *sql.DB, root *os.Root, task string) ([
 	out := []Attachment{}
 	for rows.Next() {
 		var file Attachment
-		var digest string
-		if err := rows.Scan(&file.ID, &file.Name, &file.MIME, &file.Size, &digest); err != nil {
+		if err := rows.Scan(&file.ID, &file.Name, &file.MIME, &file.Size, &file.digest); err != nil {
 			return nil, err
 		}
-		path, err := blobPath(digest)
+		path, err := blobPath(file.digest)
 		if err == nil {
 			info, err := root.Lstat(path)
 			file.Present = err == nil && info.Mode().IsRegular()
