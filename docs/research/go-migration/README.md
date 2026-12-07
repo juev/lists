@@ -6,7 +6,7 @@ Tracker: [#505](https://github.com/juev/lists/issues/505). This is an experiment
 
 - **Clock port:** `core/internal/hlc` implements the Rust hybrid logical clock and its canonical string validation. The Go tests cover exact stamps, time moving backward, observing another device, the counter carry, and rejecting noncanonical wire values. The original four Rust clock tests also passed. Nothing calls the Go clock from a shipped client yet.
 - **Manual sorting:** `core/internal/ordering` generates the legacy fractional keys. Tests cover known exact keys and 1,000 repeated insertions in each direction. A malformed upper bound is treated as unbounded; this does not change valid keys. The original Rust ordering tests also passed.
-- **Register persistence:** `core/internal/registers` shares the wire `Change` type and uses a conditional SQLite UPSERT under the caller's transaction. The `CGO_ENABLED=0` test verifies older and duplicate stamps are ignored, newer remote writes clear the local dirty bit, JSON null survives, and invalid stamps are rejected. Task materialization is still separate and not ported.
+- **Register persistence:** `core/internal/registers` shares the wire `Change` type and uses a conditional SQLite UPSERT under the caller's transaction. The `CGO_ENABLED=0` test verifies older and duplicate stamps are ignored, newer remote writes clear the local dirty bit, JSON null survives, and invalid stamps are rejected. `core/internal/store` also renames one task directly via Go SQLite, with no WASM or JS on that path. `TestRenameTaskRoundTripWithRust` verifies rollback after a projection failure and complete Rust task-list readback after commit. Full task materialization and Undo are not ported.
 - **SQLite on Linux amd64:** the test with `github.com/ncruces/go-sqlite3 v0.38.2` ran under Go 1.27.0 with `CGO_ENABLED=0`. It opens a disposable copy of the real Rust demo database, checks schema and integrity, writes one probe key, verifies visibility and writer contention across two WAL connections, and reopens the database with the original Rust `lists list`. The task list is unchanged. This proves file-level interoperability for that write, not application-level task mutations, mixed-process locks, attachments or Android/macOS driver support.
 - **Android binding:** Go 1.27.0 rejects `GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -buildmode=c-shared` and rejects a native `android/amd64` executable for lack of external cgo linking. The default `android/arm64` executable probe failed in the linker, while an explicit `-buildmode=pie` produced an AArch64 PIE with `CGO_ENABLED=0` in its build info. A PIE is not a JNI shared library, and device execution/packaging was not tested. The macOS executable cross-links; `-buildmode=c-archive` emitted an archive with a missing `runtime/cgo` diagnostic, not a verified Swift-callable library. Do not infer a working app bridge from any of these linker probes.
 
@@ -36,7 +36,7 @@ bash docs/research/go-migration/sync-readback.sh \
     "$CARGO_TARGET_DIR/debug/examples/lists" "$CARGO_TARGET_DIR/debug/examples/demo"
 CGO_ENABLED=0 LISTS_RUST_READER="$CARGO_TARGET_DIR/debug/examples/lists" \
   LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo" \
-  go test -count=1 -v ./core/internal/syncwire
+  go test -count=1 -v ./core/internal/syncwire ./core/internal/store
 ```
 
 ### System WebViews
