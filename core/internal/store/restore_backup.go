@@ -123,7 +123,7 @@ func RestoreBackup(ctx context.Context, db *sql.DB, root *os.Root, source string
 			return err
 		}
 		for e := range entities {
-			if err := materializeRestored(ctx, tx, e.kind, e.id); err != nil {
+			if err := materializeEntity(ctx, tx, e.kind, e.id); err != nil {
 				return err
 			}
 		}
@@ -148,9 +148,9 @@ func extractRegisterDB(archive *zip.Reader, path string) error {
 	return errors.Join(err, out.Close())
 }
 
-func materializeRestored(ctx context.Context, tx *sql.Tx, kind, id string) error {
+func materializeEntity(ctx context.Context, tx *sql.Tx, kind, id string) error {
 	if kind == "task" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(id) VALUES (?)`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(id) VALUES (?) ON CONFLICT(id) DO NOTHING`, id); err != nil {
 			return err
 		}
 		return materializeTask(ctx, tx, id)
@@ -174,7 +174,6 @@ func materializeRestored(ctx context.Context, tx *sql.Tx, kind, id string) error
 		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO lists (id,name,color,icon,sort,show_done,default_priority,default_due,pos,archived,deleted)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, f.text("name"), f.text("color"), f.text("icon"), sort, f.flag("show_done"), f.integer("default_priority"),
 			f.flag("default_due"), f.text("pos"), id != "inbox" && f.flag("archived"), id != "inbox" && f.flag("deleted"))
-
 	case "attachment":
 		digest := f.text("sha256")
 		if _, err := blobPath(digest); err != nil {
