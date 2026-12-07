@@ -46,8 +46,14 @@ func InitializeFolder(remote folder.Store, now time.Time) error {
 	return nil
 }
 
-// ExchangeFolder performs the register pass on an existing plaintext v2 folder.
-func ExchangeFolder(ctx context.Context, db *sql.DB, remote folder.Store, now time.Time) (ExchangeReport, error) {
+type registerRemote interface {
+	Get(name string) ([]byte, error)
+	List(dir string) ([]string, error)
+	Publish(name string, data []byte) error
+}
+
+// ExchangeRegisters performs the register pass on an existing plaintext v2 vault.
+func ExchangeRegisters(ctx context.Context, db *sql.DB, remote registerRemote, now time.Time) (ExchangeReport, error) {
 	vault, err := folderVault(remote)
 	if err != nil {
 		return ExchangeReport{}, err
@@ -142,7 +148,7 @@ func ExchangeFolder(ctx context.Context, db *sql.DB, remote folder.Store, now ti
 	}
 }
 
-func folderVault(remote folder.Store) (string, error) {
+func folderVault(remote registerRemote) (string, error) {
 	b, err := remote.Get("lists/vault.json")
 	if err != nil {
 		return "", err
@@ -163,7 +169,7 @@ func validFolderDevice(id string) bool {
 
 type folderFiles map[int64]string
 
-func folderIndex(remote folder.Store, dir string) (map[string]folderFiles, error) {
+func folderIndex(remote registerRemote, dir string) (map[string]folderFiles, error) {
 	names, err := remote.List(dir)
 	if err != nil {
 		return nil, err
@@ -187,7 +193,7 @@ func folderIndex(remote folder.Store, dir string) (map[string]folderFiles, error
 	return index, nil
 }
 
-func pullFolderPeer(ctx context.Context, tx *sql.Tx, remote folder.Store, peer, local string, logs, snaps folderFiles) (int, error) {
+func pullFolderPeer(ctx context.Context, tx *sql.Tx, remote registerRemote, peer, local string, logs, snaps folderFiles) (int, error) {
 	var cursor, latestLog, latestSnap int64
 	if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT seq FROM peers WHERE device=?),0)`, peer).Scan(&cursor); err != nil {
 		return 0, err

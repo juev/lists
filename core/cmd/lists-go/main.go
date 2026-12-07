@@ -17,6 +17,7 @@ import (
 
 	"github.com/juev/lists/core/internal/folder"
 	"github.com/juev/lists/core/internal/store"
+	"github.com/juev/lists/core/internal/webdav"
 	_ "github.com/ncruces/go-sqlite3/driver"
 )
 
@@ -66,6 +67,27 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 }
 
 func run(ctx context.Context, out io.Writer, args []string) error {
+	if (len(args) == 3 || len(args) == 4) && args[1] == "webdav-exchange" {
+		var user string
+		if len(args) == 4 {
+			user = args[3]
+		}
+		remote, err := webdav.Open(ctx, args[2], user, os.Getenv("LISTS_PASSWORD"))
+		if err != nil {
+			return err
+		}
+		db, err := openDatabase(args[0], "rw")
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		report, err := store.ExchangeRegisters(ctx, db, remote, time.Now())
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "pulled: %d, pushed: %d\n", report.Pulled, report.Pushed)
+		return err
+	}
 	if len(args) == 2 && args[0] == "folder-init" {
 		remote, err := os.OpenRoot(args[1])
 		if err != nil {
@@ -96,7 +118,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 			_, outputErr := fmt.Fprintf(out, "uploaded: %d, downloaded: %d, waiting: %d\n", report.Uploaded, report.Downloaded, report.Waiting)
 			return errors.Join(err, outputErr)
 		}
-		report, err := store.ExchangeFolder(ctx, db, transport, time.Now())
+		report, err := store.ExchangeRegisters(ctx, db, transport, time.Now())
 		if err != nil {
 			return err
 		}
@@ -262,7 +284,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | folder-exchange PATH | folder-attachments PATH")
+	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | folder-exchange PATH | folder-attachments PATH | webdav-exchange URL [USER]")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {

@@ -40,7 +40,9 @@ func Decode(data []byte) (Batch, error) {
 		gz.Multistream(false)
 		input = gz
 	}
-	r := bufio.NewReader(input)
+	// shortcut: bound the inflated data until batches can be decoded into the transaction without buffering.
+	limited := &io.LimitedReader{R: input, N: 64<<20 + 1}
+	r := bufio.NewReader(limited)
 	var b Batch
 	if err := readLine(r, &b.Header, "v", "device", "seq", "count"); err != nil {
 		return Batch{}, fmt.Errorf("sync header: %w", err)
@@ -64,6 +66,9 @@ func Decode(data []byte) (Batch, error) {
 			err = errors.New("more changes than the header declared")
 		}
 		return Batch{}, err
+	}
+	if limited.N == 0 {
+		return Batch{}, errors.New("decoded batch exceeds size limit")
 	}
 	return b, nil
 }
