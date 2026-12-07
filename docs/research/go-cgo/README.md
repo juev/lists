@@ -20,7 +20,8 @@ Do not point both bundled SQLite copies at the same file from one Lists process.
 
 - Local Linux amd64, Go 1.27.0, GCC 14.2.0, Rust 1.100.0: C host verification passed, including all refusal and rollback assertions and independent Rust readback. The generated ELF shared library exported `ListsGoRename`; `go version -m` showed `c-shared`, `CGO_ENABLED=1` and the pinned SQLite driver. The stripped `.so` was **5,258,256 bytes**. This includes the Go runtime and bundled SQLite but not the host; it is not comparable to the WASM guest alone or a release package.
 - The retained Rust code passes `make test` and `make lint` on Linux (499 passed, 2 ignored). `go vet` ran in the staged probe source; `shellcheck` and `actionlint` checked the script and branch workflow. A no-op response control forwarded the refusals to the real bridge but returned success without writing on the final edit; the register assertion detected it.
-- The Swift and JNI checks are not part of the local result. [Branch workflow](https://github.com/juev/lists/actions/runs/47899523752) for `e3e9c57e084bd7c3f4f68d8e349d158be29f676b`.
+- Local Android cross-build: the same bridge sources built with NDK r28c (`28.2.13676358`, Clang 19.0.1) and API 26. `readelf` verified x86-64 and AArch64 ELF shared objects; `nm -D` showed both `Java_Probe_rename` and `ListsGoRename` in each. The stripped `.so` sizes were **5,391,448 bytes** (`x86_64`) and **5,080,080 bytes** (`arm64-v8a`). No APK/Dex packaging or Android runtime is implied by this check.
+- The Swift and JNI runtime checks are not part of the local result. [Branch workflow](https://github.com/juev/lists/actions/runs/47899523752) for `e3e9c57e084bd7c3f4f68d8e349d158be29f676b`.
 
 ## Reproduce
 
