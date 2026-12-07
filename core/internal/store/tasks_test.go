@@ -61,8 +61,25 @@ func TestRenameTaskRoundTripWithRust(t *testing.T) {
 	if _, err := db.Exec(`DROP TRIGGER reject_title`); err != nil {
 		t.Fatal(err)
 	}
+	var wantNotes, wantTags string
+	if err := db.QueryRow(`SELECT notes, (SELECT group_concat(tag) FROM (SELECT tag FROM task_tags WHERE task_id=tasks.id ORDER BY tag))
+		FROM tasks WHERE id=?`, id).Scan(&wantNotes, &wantTags); err != nil || wantNotes == "" || wantTags == "" {
+		t.Fatalf("fixture must have notes and tags: %q, %q, %v", wantNotes, wantTags, err)
+	}
+	if _, err := db.Exec(`UPDATE tasks SET notes='stale projection', eff_list='stale list' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM task_tags WHERE task_id=?`, id); err != nil {
+		t.Fatal(err)
+	}
 	if err := RenameTask(t.Context(), db, id, "  "+newTitle+"  ", time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	var notes string
+	var tags sql.NullString
+	if err := db.QueryRow(`SELECT notes, (SELECT group_concat(tag) FROM (SELECT tag FROM task_tags WHERE task_id=tasks.id ORDER BY tag))
+		FROM tasks WHERE id=?`, id).Scan(&notes, &tags); err != nil || notes != wantNotes || !tags.Valid || tags.String != wantTags {
+		t.Fatalf("projection not rebuilt from registers: notes=%q tags=%v err=%v", notes, tags, err)
 	}
 	var value string
 	var dirty int

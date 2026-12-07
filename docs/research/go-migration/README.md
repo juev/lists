@@ -59,7 +59,7 @@ The [Android Lists debug job](https://github.com/juev/lists/actions/runs/4785271
 
 The same live comparison covers `list-json wontdo`, `trash`, `upcoming`, and `project:ID`. It exercises real Rust mutations on a disposable database: declined tasks, title ordering in Trash, dates inherited from a project in Upcoming, and visibility of a completed recurrence in Project with and without the keep-completed window. The oracle and Go CLI both use UTC because completion date values are local civil time. This does not expose these scopes over Go HTTP or move the mutations to Go.
 
-`lists-go DATA_DIR rename ID TITLE` updates the title and its sync register in one transaction. The Rust CLI reads the result back; the Go writer rejects other schema versions without changing the title. Use the experiment only on disposable data: this path does not implement general edits or undo.
+`lists-go DATA_DIR rename ID TITLE` and `note ID TEXT` update the corresponding sync register, task row, tags and effective tree in one transaction. The Rust CLI reads back changes, including multiline notes and clearing notes. Tests verify subtask note rejection, rollback on projection failure, restoration of stale derived rows, and agreement with Rust for cyclic/missing/self parents, deleted lists and inherited deletion. The Go writer rejects unsupported database schema versions. Use the experiment only on disposable data: general editing, creating tasks and undo are not covered.
 
 ## Rust artifact baseline
 
