@@ -47,6 +47,10 @@ The [third run](https://github.com/juev/lists/actions/runs/47815113896) emitted 
 
 [Platform SQLite run](https://github.com/juev/lists/actions/runs/47826062781) (`6be36aa`) went beyond runtime initialization. The tested hosts used the original Rust demo database, computed the edit and clock stamp in Go/WASM, committed it via the system SQLite library in a WAL database, and passed independent Rust CLI readback. Android ran on API 36 x86_64, and macOS used the GitHub arm64 runner. The checker rejects an unchanged fixture, requires the new synced register and dirty bit, checks the WAL mode and integrity, and compares the complete Rust CLI task-list projection. The probes still run outside the product app processes and do not exercise Android arm64 or the macOS App Group. The Android probe APK was 971,301 bytes on that run (including the compressed offline page and demo fixture). This is not an estimate for the Lists APK.
 
+### Debug application builds
+
+The [Android Lists debug job](https://github.com/juev/lists/actions/runs/47852710754/job/146745345248), commit `9c427a5`, assembled the actual Lists debug APK with a CI-only instrumentation activity and a local Go/WASM page. The emulator was seeded with the closed Rust database before app startup. The probe ran inside the Lists process: OS SQLite wrote the change, the existing Lists `Store` read the new title, and the original Rust CLI observed exactly one changed task after export. The emulator was x86_64. The instrumented debug APK was 30,189,776 bytes; because it retains the Rust core and uses debug packaging, it is not comparable with the baseline release APK. [The next exact-head run](https://github.com/juev/lists/actions/runs/47853096030) adds an ad-hoc-signed macOS Lists.app debug probe on a disposable data directory. The signed App Group, helper and share extension are outside that probe's scope.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
