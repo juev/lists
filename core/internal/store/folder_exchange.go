@@ -58,11 +58,11 @@ func ExchangeRegisters(ctx context.Context, db *sql.DB, remote registerRemote, n
 	if err != nil {
 		return ExchangeReport{}, err
 	}
-	logs, err := folderIndex(remote, "lists/log")
+	logs, err := indexFolderFiles(remote, "lists/log", ".jsonl")
 	if err != nil {
 		return ExchangeReport{}, err
 	}
-	snaps, err := folderIndex(remote, "lists/snap")
+	snaps, err := indexFolderFiles(remote, "lists/snap", ".jsonl")
 	if err != nil {
 		return ExchangeReport{}, err
 	}
@@ -169,14 +169,14 @@ func validFolderDevice(id string) bool {
 
 type folderFiles map[int64]string
 
-func folderIndex(remote registerRemote, dir string) (map[string]folderFiles, error) {
+func indexFolderFiles(remote registerRemote, dir, suffix string) (map[string]folderFiles, error) {
 	names, err := remote.List(dir)
 	if err != nil {
 		return nil, err
 	}
 	index := map[string]folderFiles{}
 	for _, name := range names {
-		stem, ok := strings.CutSuffix(name, ".jsonl")
+		stem, ok := strings.CutSuffix(name, suffix)
 		if !ok {
 			continue
 		}
@@ -262,23 +262,28 @@ func pullFolderPeer(ctx context.Context, tx *sql.Tx, remote registerRemote, peer
 	return count, nil
 }
 
-func freezeFolderLog(ctx context.Context, tx *sql.Tx, device string) error {
-	r, err := tx.QueryContext(ctx, `SELECT kind,id,field,value,stamp FROM fields WHERE dirty=1 ORDER BY stamp,kind,id,field`)
+func syncChanges(ctx context.Context, tx *sql.Tx, query string) ([]registers.Change, error) {
+	r, err := tx.QueryContext(ctx, query)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer r.Close()
-	batch := syncwire.Batch{}
+	var changes []registers.Change
 	for r.Next() {
 		var c registers.Change
 		var raw string
 		if err := r.Scan(&c.Kind, &c.ID, &c.Field, &raw, &c.Stamp); err != nil {
-			return err
+			return nil, err
 		}
 		c.Value = json.RawMessage(raw)
-		batch.Changes = append(batch.Changes, c)
+		changes = append(changes, c)
 	}
-	if err := r.Err(); err != nil || len(batch.Changes) == 0 {
+	return changes, r.Err()
+}
+
+func freezeFolderLog(ctx context.Context, tx *sql.Tx, device string) error {
+	changes, err := syncChanges(ctx, tx, `SELECT kind,id,field,value,stamp FROM fields WHERE dirty=1 ORDER BY stamp,kind,id,field`)
+	if err != nil || len(changes) == 0 {
 		return err
 	}
 	var last string
@@ -290,7 +295,7 @@ func freezeFolderLog(ctx context.Context, tx *sql.Tx, device string) error {
 		return errors.New("invalid local log sequence")
 	}
 	seq := n + 1
-	batch.Header = syncwire.Header{Version: 2, Device: device, Seq: seq, Count: len(batch.Changes)}
+	batch := syncwire.Batch{Header: syncwire.Header{Version: 2, Device: device, Seq: seq, Count: len(changes)}, Changes: changes}
 	body, err := syncwire.Encode(batch)
 	if err != nil {
 		return err

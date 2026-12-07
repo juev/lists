@@ -15,6 +15,7 @@ import (
 )
 
 const format = 2
+const maxBatchSize = 64 << 20
 
 type Header struct {
 	Version uint32            `json:"v"`
@@ -41,7 +42,7 @@ func Decode(data []byte) (Batch, error) {
 		input = gz
 	}
 	// shortcut: bound the inflated data until batches can be decoded into the transaction without buffering.
-	limited := &io.LimitedReader{R: input, N: 64<<20 + 1}
+	limited := &io.LimitedReader{R: input, N: maxBatchSize + 1}
 	r := bufio.NewReader(limited)
 	var b Batch
 	if err := readLine(r, &b.Header, "v", "device", "seq", "count"); err != nil {
@@ -109,6 +110,9 @@ func Encode(b Batch) ([]byte, error) {
 		}
 		if err := enc.Encode(c); err != nil {
 			return nil, err
+		}
+		if out.Len() > maxBatchSize {
+			return nil, errors.New("encoded batch exceeds size limit")
 		}
 	}
 	return out.Bytes(), nil

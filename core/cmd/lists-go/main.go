@@ -96,7 +96,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		defer remote.Close()
 		return store.InitializeFolder(folder.Store{Root: remote}, time.Now())
 	}
-	if len(args) == 3 && (args[1] == "folder-exchange" || args[1] == "folder-attachments") {
+	if len(args) == 3 && (args[1] == "folder-exchange" || args[1] == "folder-attachments" || args[1] == "folder-compact") {
 		remote, err := os.OpenRoot(args[2])
 		if err != nil {
 			return err
@@ -108,6 +108,9 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		defer db.Close()
 		transport := folder.Store{Root: remote}
+		if args[1] == "folder-compact" {
+			return store.CompactFolder(ctx, db, transport)
+		}
 		if args[1] == "folder-attachments" {
 			local, err := os.OpenRoot(args[0])
 			if err != nil {
@@ -284,7 +287,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | folder-exchange PATH | folder-attachments PATH | webdav-exchange URL [USER]")
+	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | folder-exchange PATH | folder-attachments PATH | folder-compact PATH | webdav-exchange URL [USER]")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {
