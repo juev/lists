@@ -90,6 +90,28 @@ func writeTask(ctx context.Context, db *sql.DB, id string, now time.Time, prepar
 }
 
 func writeTasks(ctx context.Context, db *sql.DB, now time.Time, prepare func(*sql.Tx) ([]taskWrite, error)) error {
+	return writeTransaction(ctx, db, func(tx *sql.Tx) error {
+		tasks, err := prepare(tx)
+		if err != nil || len(tasks) == 0 {
+			return err
+		}
+		clock, err := loadWriteClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, task := range tasks {
+			if err := writeFields(ctx, tx, clock, now, "task", task.id, task.fields); err != nil {
+				return err
+			}
+			if err := materializeTask(ctx, tx, task.id); err != nil {
+				return err
+			}
+		}
+		return rebuildTree(ctx, tx)
+	})
+}
+
+func writeTransaction(ctx context.Context, db *sql.DB, write func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -102,41 +124,40 @@ func writeTasks(ctx context.Context, db *sql.DB, now time.Time, prepare func(*sq
 	if schema != "2" {
 		return errors.New("unsupported Lists database schema; expected version 2")
 	}
-	tasks, err := prepare(tx)
-	if err != nil || len(tasks) == 0 {
-		return err
-	}
-	var device string
-	var last sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT value, (SELECT max(stamp) FROM fields) FROM meta WHERE key='device'`).Scan(&device, &last); err != nil {
-		return err
-	}
-	if last.Valid && !hlc.Valid(last.String) {
-		return errors.New("invalid stored clock")
-	}
-	clock := hlc.New(device, last.String)
-	for _, task := range tasks {
-		for _, field := range task.fields {
-			value, err := json.Marshal(field.value)
-			if err != nil {
-				return err
-			}
-			changed, err := registers.Apply(ctx, tx, registers.Change{
-				Kind: "task", ID: task.id, Field: field.name, Value: value, Stamp: clock.Tick(uint64(max(0, now.UnixMilli()))),
-			}, true)
-			if err != nil {
-				return err
-			}
-			if !changed {
-				return errors.New("task field stamp did not advance")
-			}
-		}
-		if err := materializeTask(ctx, tx, task.id); err != nil {
-			return err
-		}
-	}
-	if err := rebuildTree(ctx, tx); err != nil {
+	if err := write(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func loadWriteClock(ctx context.Context, tx *sql.Tx) (*hlc.Clock, error) {
+	var device string
+	var last sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT value, (SELECT max(stamp) FROM fields) FROM meta WHERE key='device'`).Scan(&device, &last); err != nil {
+		return nil, err
+	}
+	if last.Valid && !hlc.Valid(last.String) {
+		return nil, errors.New("invalid stored clock")
+	}
+	clock := hlc.New(device, last.String)
+	return &clock, nil
+}
+
+func writeFields(ctx context.Context, tx *sql.Tx, clock *hlc.Clock, now time.Time, kind, id string, fields []taskField) error {
+	for _, field := range fields {
+		value, err := json.Marshal(field.value)
+		if err != nil {
+			return err
+		}
+		changed, err := registers.Apply(ctx, tx, registers.Change{
+			Kind: kind, ID: id, Field: field.name, Value: value, Stamp: clock.Tick(uint64(max(0, now.UnixMilli()))),
+		}, true)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			return errors.New("field stamp did not advance")
+		}
+	}
+	return nil
 }

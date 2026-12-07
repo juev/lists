@@ -35,7 +35,7 @@ func Attachments(ctx context.Context, db *sql.DB, root *os.Root, task string) ([
 		if err == nil {
 			info, err := root.Lstat(path)
 			file.Present = err == nil && info.Mode().IsRegular()
-			if file.Present && !knownAttachmentExtension(file.Name) {
+			if file.Present && attachmentMIME(file.Name) == unknownAttachmentMIME {
 				file.Name, file.MIME = sniffAttachment(root, path, file.Name, file.MIME)
 			}
 		}
@@ -82,16 +82,37 @@ func openBlob(root *os.Root, path string) (*os.File, error) {
 	return file, nil
 }
 
-func knownAttachmentExtension(name string) bool {
+const unknownAttachmentMIME = "application/octet-stream"
+
+func attachmentMIME(name string) string {
 	dot := strings.LastIndexByte(name, '.')
 	if dot < 0 {
-		return false
+		return unknownAttachmentMIME
 	}
-	switch strings.ToLower(name[dot+1:]) {
-	case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "pdf", "txt", "md", "log", "html", "htm", "json", "zip", "mp3", "m4a", "mp4", "mov":
-		return true
+	ext := strings.ToLower(name[dot+1:])
+	switch ext {
+	case "png", "gif", "webp", "heic":
+		return "image/" + ext
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "svg":
+		return "image/svg+xml"
+	case "pdf", "json", "zip":
+		return "application/" + ext
+	case "txt", "md", "log":
+		return "text/plain"
+	case "html", "htm":
+		return "text/html"
+	case "mp3":
+		return "audio/mpeg"
+	case "m4a":
+		return "audio/mp4"
+	case "mp4":
+		return "video/mp4"
+	case "mov":
+		return "video/quicktime"
 	}
-	return false
+	return unknownAttachmentMIME
 }
 
 func sniffAttachment(root *os.Root, path, name, mime string) (string, string) {

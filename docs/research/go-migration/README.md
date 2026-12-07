@@ -69,7 +69,9 @@ The same live comparison covers `list-json wontdo`, `trash`, `upcoming`, and `pr
 
 A mixed-client test also creates and annotates a task through Go, uses the original Rust folder transport to deliver it exactly once to a second database, and reads the second Rust device's reply in Go. This proves register and materialization compatibility through Rust sync, not a Go sync engine.
 
-`files-json TASK_ID` reads attachment metadata, including presence and type inference for extensionless files, and `file TASK_ID ATTACHMENT_ID` streams blob bytes from the local data directory. Tests use an original Rust attachment and a Rust-imported extensionless JPEG signature, and reject a mismatched task, invalid digest and symlink outside the blob tree. This does not add attachments or fetch missing content.
+`files-json TASK_ID` reads attachment metadata, including presence and type inference for extensionless files, and `file TASK_ID ATTACHMENT_ID` streams blob bytes from the local data directory. Tests use an original Rust attachment and a Rust-imported extensionless JPEG signature, and reject a mismatched task, invalid digest and symlink outside the blob tree.
+
+`attach TASK_ID PATH` streams the input to a private staging file, checks file and task quotas, records dirty attachment registers, and links content by digest without replacing a blob. Rust reads the resulting name and path. The interop test exercises deduplication, both quotas, a missing task, a title-only subtask, projection rollback and a same-size corrupt blob. Blob publication requires a filesystem with hard links; a failure after the link and before SQLite commit can leave unreferenced content rather than a broken attachment. This does not fetch missing content.
 
 ## Rust artifact baseline
 
