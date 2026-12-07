@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-public final class Runner extends Instrumentation {
+public class Runner extends Instrumentation {
     @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
 
     @Override public void onStart() {
@@ -40,16 +40,24 @@ public final class Runner extends Instrumentation {
         }
     }
 
-    private void rename(Probe activity) throws Exception {
+    protected File database(Probe activity) throws Exception {
         var file = new File(activity.getNoBackupFilesDir(), "lists.sqlite");
         try (var input = activity.getAssets().open("lists.sqlite"); var output = new FileOutputStream(file)) {
             byte[] buf = new byte[8192];
             for (int n; (n = input.read(buf)) != -1;) output.write(buf, 0, n);
         }
+        return file;
+    }
+
+    protected void verifyInApp(Probe activity, String id, String title) throws Exception {}
+
+    private void rename(Probe activity) throws Exception {
+        var file = database(activity);
+        String id, title;
         try (var db = SQLiteDatabase.openDatabase(file.getPath(), null, SQLiteDatabase.OPEN_READWRITE | SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING)) {
             db.beginTransactionNonExclusive();
             try {
-                String id, device, last;
+                String device, last;
                 try (var cursor = db.rawQuery("SELECT id,(SELECT value FROM meta WHERE key='device'),(SELECT max(stamp) FROM fields) FROM tasks WHERE title=?", new String[]{"Квартальный отчёт"})) {
                     if (!cursor.moveToFirst()) throw new IllegalStateException("No demo task");
                     id = cursor.getString(0);
@@ -60,7 +68,8 @@ public final class Runner extends Instrumentation {
                 var args = new JSONArray().put("  Квартальный отчёт — native WASM  ").put(device).put(last).put(System.currentTimeMillis());
                 runOnMainSync(() -> activity.view.evaluateJavascript("prepareRename(..." + args + ")", result::add));
                 var change = new JSONArray(result.poll(5, TimeUnit.SECONDS));
-                String title = change.getString(0), stamp = change.getString(1);
+                title = change.getString(0);
+                String stamp = change.getString(1);
                 if (!stamp.matches("[0-9a-f]{12}-[0-9a-f]{4}-[0-9a-f]{12}") || !stamp.endsWith("-" + device) || stamp.compareTo(last) <= 0) throw new IllegalStateException("Invalid stamp");
                 try (var statement = db.compileStatement("UPDATE fields SET value=?,stamp=?,dirty=1 WHERE kind='task' AND field='title' AND id=?")) {
                     statement.bindString(1, JSONObject.quote(title));
@@ -81,5 +90,6 @@ public final class Runner extends Instrumentation {
                 if (!checkpoint.moveToFirst() || checkpoint.getInt(0) != 0) throw new IllegalStateException("WAL checkpoint failed");
             }
         }
+        verifyInApp(activity, id, title);
     }
 }
