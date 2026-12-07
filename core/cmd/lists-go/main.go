@@ -2,33 +2,26 @@ package main
 
 import (
 	"context"
-	"database/sql"
+
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net/url"
+
 	"os"
-	"path/filepath"
+
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/juev/lists/core"
 	"github.com/juev/lists/core/internal/folder"
 	"github.com/juev/lists/core/internal/store"
 	"github.com/juev/lists/core/internal/webdav"
-	_ "github.com/ncruces/go-sqlite3/driver"
 )
 
-func openDatabase(dir, mode string) (*sql.DB, error) {
-	path, err := filepath.Abs(filepath.Join(dir, "lists.sqlite"))
-	if err != nil {
-		return nil, err
-	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=" + mode}
-	return sql.Open("sqlite3", dsn.String())
-}
+var openDatabase = core.OpenDatabase
 
 func list(ctx context.Context, out io.Writer, dir, mode string) error {
 	db, err := openDatabase(dir, "ro")
@@ -36,22 +29,11 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 		return err
 	}
 	defer db.Close()
-	mode, id, _ := strings.Cut(mode, ":")
-	var tasks []store.OpenTask
-	switch mode {
-	case "completed", "wontdo":
-		tasks, err = store.CompletedTasks(ctx, db, mode == "wontdo")
-	case "trash":
-		tasks, err = store.TrashTasks(ctx, db)
-	case "upcoming":
-		tasks, err = store.UpcomingTasks(ctx, db, time.Now())
-	case "project":
-		tasks, err = store.ProjectTasks(ctx, db, time.Now(), id)
-	case "filter":
-		tasks, err = store.FilterTasks(ctx, db, time.Now(), id)
-	default:
-		tasks, err = store.AllTasks(ctx, db, time.Now())
+	scope := mode
+	if mode == "list" || mode == "list-json" {
+		scope = "all"
 	}
+	tasks, err := core.Tasks(ctx, db, scope, time.Now())
 	if err != nil {
 		return err
 	}

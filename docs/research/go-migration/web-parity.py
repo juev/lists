@@ -30,6 +30,8 @@ with ExitStack() as stack:
             sock.bind(('127.0.0.1', 0))
             addr = f'127.0.0.1:{sock.getsockname()[1]}'
         env = {'TZ': 'UTC', 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
+        if binary == go:
+            env['LISTS_GO_PREVIEW_DATA'] = str(data)
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL)
 
         def stop():
@@ -55,14 +57,18 @@ with ExitStack() as stack:
     print(f'PASS: status, selected headers and bytes match on {len(paths)} public routes')
 
     def compare(scope, *args):
-        expected = json.loads(read(old, f'/api/tasks?scope={scope}')[2])
+        path = f'/api/tasks?scope={scope}'
+        rust_http, go_http = read(old, path), read(new, path)
+        assert rust_http[:2] == go_http[:2], (path, rust_http[:2], go_http[:2])
+        expected = json.loads(rust_http[2])
+        assert json.dumps(json.loads(go_http[2]), sort_keys=True) == json.dumps(expected, sort_keys=True), scope
         assert expected and all(len(row) == 23 for row in expected)
         actual = json.loads(subprocess.check_output([go_cli, data, 'list-json', *args],
                                                     env={'TZ': 'UTC'}, timeout=5))
         assert len(actual) == len(expected), (scope, len(actual), len(expected))
         for got, want in zip(actual, expected, strict=True):
             assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True), (scope, got, want)
-        print(f'PASS: Go matches all 23 Rust API fields in order on {len(expected)} {scope} tasks')
+        print(f'PASS: Go HTTP and CLI match all 23 Rust API fields in order on {len(expected)} {scope} tasks')
         return expected
 
     rows = compare('all')
@@ -235,8 +241,9 @@ with ExitStack() as stack:
         name, = db.execute('SELECT name FROM filters WHERE id=?', (ident,)).fetchone()
         assert name == 'Go-edited filter'
     go_mutation('filter-delete', ident)
-    try:
-        read(old, f'/api/tasks?scope={actual}')
-        raise AssertionError('Rust still sees a Go-deleted filter')
-    except urllib.error.HTTPError as error:
-        assert error.code == 404, error.code
+    for addr in (old, new):
+        try:
+            read(addr, f'/api/tasks?scope={actual}')
+            raise AssertionError('HTTP API still sees a Go-deleted filter')
+        except urllib.error.HTTPError as error:
+            assert error.code == 404, error.code

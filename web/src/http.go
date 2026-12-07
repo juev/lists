@@ -1,15 +1,21 @@
 package main
 
 import (
+	"database/sql"
 	"embed"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/juev/lists/core"
 )
 
 //go:embed index.html manifest.json sw.js icon.svg icon-*.png
@@ -17,7 +23,7 @@ var assets embed.FS
 
 var version = "go-experiment"
 
-func publicRoutes() http.Handler {
+func publicRoutes(db *sql.DB) http.Handler {
 	routes := http.NewServeMux()
 	asset := func(path, name, contentType string) {
 		body, err := assets.ReadFile(name)
@@ -51,6 +57,36 @@ func publicRoutes() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok")
 	})
+	if db != nil {
+		routes.HandleFunc("GET /api/tasks", func(w http.ResponseWriter, r *http.Request) {
+			host, _, err := net.SplitHostPort(r.Host)
+			if err != nil {
+				host = strings.Trim(r.Host, "[]")
+			}
+			if host != "localhost" && !net.ParseIP(host).IsLoopback() {
+				http.Error(w, "loopback Host required", http.StatusForbidden)
+				return
+			}
+			now := time.Now()
+			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
+				now = now.In(time.FixedZone("browser", zone*60))
+			}
+			tasks, err := core.Tasks(r.Context(), db, r.URL.Query().Get("scope"), now)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			if err != nil {
+				status, msg := http.StatusInternalServerError, "could not read tasks"
+				if errors.Is(err, core.ErrBadScope) {
+					status, msg = http.StatusBadRequest, "bad scope"
+				} else if errors.Is(err, sql.ErrNoRows) {
+					status, msg = http.StatusNotFound, "filter not found"
+				}
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(tasks)
+		})
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -96,7 +132,18 @@ func serve(addr string) error {
 	if !net.ParseIP(host).IsLoopback() {
 		return fmt.Errorf("the Go preview can only listen on loopback: %q", addr)
 	}
-	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	var db *sql.DB
+	if dir := os.Getenv("LISTS_GO_PREVIEW_DATA"); dir != "" {
+		db, err = core.OpenDatabase(dir, "ro")
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if err := db.Ping(); err != nil {
+			return err
+		}
+	}
+	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(db), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	return s.ListenAndServe()
 }
 

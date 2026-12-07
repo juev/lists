@@ -114,7 +114,11 @@ No equivalent Go artifacts yet. Measure the native binary members separately fro
 
 ### Go web precursor (not feature-equivalent)
 
-`web/src` now serves the existing embedded browser assets and `/healthz`, with a standalone `healthcheck` command. It listens only on loopback and does not expose unported API routes. On Linux amd64, `web-parity.py` compared the live Rust and Go binaries: all 11 public routes matched status, selected caching/security/content headers, and body bytes, except for the expected HTML version string. The health command succeeded only while the server answered. The arm64 target was cross-built, not run. The Go binaries contain no SQLite, authentication, sync or data API yet; these sizes are a progress observation, not a Rust/Go comparison.
+`web/src` serves the embedded browser assets and `/healthz`, with a standalone `healthcheck` command. On Linux amd64, `web-parity.py` compared the live Rust and Go binaries: all 11 public routes matched status, selected caching/security/content headers, and body bytes, except for the expected HTML version string. The health command succeeded only while the server answered.
+
+With `LISTS_GO_PREVIEW_DATA` set to a disposable store, the server also exposes read-only `GET /api/tasks` on loopback. The same script compares the status, selected headers and ordered 23-field JSON rows from both live HTTP servers and the Go CLI across `all`, `completed`, `wontdo`, `trash`, `upcoming`, `project:<id>` and `filter:<id>`. The Go endpoint rejects non-loopback Host headers, does not accept task writes, and is off by default. This is an unauthenticated local preview, not a complete API: do not expose it through a reverse proxy or point it at production data. Auth, task detail, mutation endpoints, background services and the container are not verified.
+
+The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |
 | --- | ---: |
@@ -208,6 +212,6 @@ PY
 | Field clocks and conflict merge (`docs/specs/sync.md`) | Clock, stamp validation, transactional last-writer-wins UPSERT, fractional keys and a mixed Rust/Go register pass | Broader mixed-client fixtures for concurrent edits, tombstones, and recovery |
 | Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Task CLI reads and selected mutations, Quick Add parser, saved filters, close/recurrence undo, local attachments, Lists JSON import/export and Markdown export | Full editing and action history, native quick entry, Markdown UTF-16 editing, remaining formats and application integration |
 | Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext vault setup, register exchange with Rust over folder and WebDAV, verified folder attachment streaming and explicit compaction | Folder switching/scheduling, on-demand and legacy blobs, automatic/WebDAV compaction, WebDAV attachments, encryption, CalDAV and broader mixed-client recovery |
-| Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | In-process debug app WAL edit with Rust-backed readback; Go web assets and health endpoint | Remove Rust from both apps, verify arm64 and signed helper/extension, and verify Go API, auth, push, PWA and release containers |
+| Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | In-process debug app WAL edit with Rust-backed readback; Go web assets, health endpoint and opt-in task reads | Remove Rust from both apps, verify arm64 and signed helper/extension, and verify full Go API, auth, push, PWA and release containers |
 
 The debug app probes still retain Rust. Do not sacrifice an ABI, native app behaviour, or support for existing data to obtain a candidate that looks smaller.

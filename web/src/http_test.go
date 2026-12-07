@@ -6,10 +6,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/juev/lists/core"
 )
 
 func TestPublicRoutes(t *testing.T) {
-	h := publicRoutes()
+	h := publicRoutes(nil)
 	for _, c := range []struct{ path, contentType string }{
 		{"/", "text/html; charset=utf-8"}, {"/healthz", "text/plain; charset=utf-8"},
 		{"/manifest.json", "application/manifest+json"}, {"/sw.js", "text/javascript; charset=utf-8"},
@@ -37,6 +39,32 @@ func TestPublicRoutes(t *testing.T) {
 	}
 }
 
+func TestTaskPreviewRefusesNonLocalHostsAndWrites(t *testing.T) {
+	// The directory has no database, so accessing it cannot yield these responses.
+	db, err := core.OpenDatabase(t.TempDir(), "ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h := publicRoutes(db)
+	for _, c := range []struct {
+		method, host, scope string
+		status              int
+	}{
+		{http.MethodGet, "example.com", "all", http.StatusForbidden},
+		{http.MethodPost, "localhost:8080", "all", http.StatusMethodNotAllowed},
+		{http.MethodGet, "[::1]:8080", "invalid", http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(c.method, "/api/tasks?scope="+c.scope, nil)
+		req.Host = c.host
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		if res.Code != c.status || res.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s %s: status %d, expected %d", c.method, c.host, res.Code, c.status)
+		}
+	}
+}
+
 func TestHealthChecksOnlyExpectedStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
@@ -50,7 +78,7 @@ func TestHealthChecksOnlyExpectedStatus(t *testing.T) {
 	if err := checkHealth(server.Listener.Addr().String()); err == nil || !strings.Contains(err.Error(), "302") {
 		t.Fatalf("redirect: %v", err)
 	}
-	ready := httptest.NewServer(publicRoutes())
+	ready := httptest.NewServer(publicRoutes(nil))
 	defer ready.Close()
 	if err := checkHealth(ready.Listener.Addr().String()); err != nil {
 		t.Fatal(err)

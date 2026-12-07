@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -18,7 +19,7 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 	var raw string
 	if err := tx.QueryRowContext(ctx, `SELECT spec FROM filters WHERE id=? AND deleted=0`, id).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errors.New("filter not found")
+			return nil, fmt.Errorf("filter not found: %w", err)
 		}
 		return nil, err
 	}
