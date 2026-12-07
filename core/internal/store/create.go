@@ -17,12 +17,35 @@ import (
 
 // CreateTask appends a top-level task to the specified list.
 func CreateTask(ctx context.Context, db *sql.DB, list, title string, now time.Time) (string, error) {
-	title = strings.TrimSpace(title)
-	if title == "" || !utf8.ValidString(title) {
+	return createTask(ctx, db, list, quickDraft{title: title}, now)
+}
+
+func civilDay(now time.Time) time.Time {
+	y, m, d := now.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+func createTask(ctx context.Context, db *sql.DB, list string, draft quickDraft, now time.Time) (string, error) {
+	title := strings.TrimSpace(draft.title)
+	if title == "" && draft.listName == "" || !utf8.ValidString(title) {
 		return "", errors.New("invalid title")
 	}
 	id := newTaskID(now)
 	err := writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
+		if draft.listName != "" {
+			matched, err := quickList(ctx, tx, draft.listName)
+			if err != nil {
+				return nil, err
+			}
+			if matched == "" {
+				title = strings.TrimSpace(title + " @" + draft.listName)
+			} else {
+				list = matched
+			}
+		}
+		if title == "" {
+			return nil, errors.New("invalid title")
+		}
 		var priority int64
 		var dueToday bool
 		var last, setting sql.NullString
@@ -36,21 +59,30 @@ func CreateTask(ctx context.Context, db *sql.DB, list, title string, now time.Ti
 			return nil, err
 		}
 		fields := []taskField{{"list", list}, {"pos", ordering.Between(last.String, "")}, {"title", title}}
-		y, m, d := now.Date()
-		day := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		day := civilDay(now)
+		due := draft.due
+		if due == "" && dueToday {
+			due = day.Format(dateLayout)
+		}
 		var days *uint32
 		if json.Unmarshal([]byte(setting.String), &days) == nil && days != nil && *days <= 365 {
-			start := day
-			if !dueToday {
-				start = day.AddDate(0, 0, int(*days))
+			start := day.AddDate(0, 0, int(*days)).Format(dateLayout)
+			if due != "" {
+				start = min(start, due[:len(dateLayout)])
 			}
-			fields = append(fields, taskField{"start", start.Format("2006-01-02")})
+			fields = append(fields, taskField{"start", start})
 		}
-		if dueToday {
-			fields = append(fields, taskField{"due", day.Format("2006-01-02")})
+		if due != "" {
+			fields = append(fields, taskField{"due", due})
+		}
+		if draft.priority != 0 {
+			priority = draft.priority
 		}
 		if priority >= 1 && priority <= 3 {
 			fields = append(fields, taskField{"priority", priority})
+		}
+		for _, tag := range draft.tags {
+			fields = append(fields, taskField{"tag:" + tag, true})
 		}
 		return fields, nil
 	})
