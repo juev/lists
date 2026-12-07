@@ -33,7 +33,7 @@ func publicRoutes() http.Handler {
 				w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'")
 			}
 			if path == "/sw.js" {
-				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Add("Cache-Control", "no-cache")
 			}
 			_, _ = w.Write(body)
 		})
@@ -51,7 +51,12 @@ func publicRoutes() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok")
 	})
-	return routes
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		routes.ServeHTTP(w, r)
+	})
 }
 
 func checkHealth(addr string) error {

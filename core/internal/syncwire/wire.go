@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"unicode/utf8"
+
+	"github.com/juev/lists/core/internal/registers"
 )
 
 const format = 2
@@ -22,17 +24,9 @@ type Header struct {
 	Covers  map[string]uint64 `json:"covers,omitempty"`
 }
 
-type Change struct {
-	Kind  string          `json:"k"`
-	ID    string          `json:"i"`
-	Field string          `json:"f"`
-	Value json.RawMessage `json:"v"`
-	Stamp string          `json:"t"`
-}
-
 type Batch struct {
 	Header  Header
-	Changes []Change
+	Changes []registers.Change
 }
 
 func Decode(data []byte) (Batch, error) {
@@ -55,7 +49,7 @@ func Decode(data []byte) (Batch, error) {
 		return Batch{}, errors.New("unsupported sync version or invalid change count")
 	}
 	for i := 0; i < b.Header.Count; i++ {
-		var c Change
+		var c registers.Change
 		if err := readLine(r, &c, "k", "i", "f", "t"); err != nil {
 			return Batch{}, fmt.Errorf("sync change %d: %w", i+1, err)
 		}

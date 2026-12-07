@@ -20,8 +20,11 @@ func TestPublicRoutes(t *testing.T) {
 		if res.Code != 200 || res.Header().Get("Content-Type") != c.contentType || res.Body.Len() == 0 {
 			t.Errorf("%s: status %d, MIME %q, %d bytes", c.path, res.Code, res.Header().Get("Content-Type"), res.Body.Len())
 		}
-		if c.path == "/sw.js" && res.Header().Get("Cache-Control") != "no-cache" {
-			t.Error("service worker must revalidate")
+		if res.Header().Get("Cache-Control") != "no-store" || res.Header().Get("X-Content-Type-Options") != "nosniff" || res.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Errorf("%s: missing default response headers", c.path)
+		}
+		if c.path == "/sw.js" && strings.Join(res.Header().Values("Cache-Control"), ",") != "no-store,no-cache" {
+			t.Error("service worker must retain no-store and no-cache")
 		}
 		if c.path == "/" && (strings.Contains(res.Body.String(), "{{version}}") || !strings.Contains(res.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'")) {
 			t.Error("index missing version substitution or frame policy")

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/juev/lists/core/internal/hlc"
+	"github.com/juev/lists/core/internal/registers"
 )
 
 func TestRustFolderWire(t *testing.T) {
@@ -44,7 +45,7 @@ func TestRustFolderWire(t *testing.T) {
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("no Rust log or snapshot fixtures: %v", err)
 	}
-	var title Change
+	var title registers.Change
 	var last string
 	const goDevice = "aaaaaaaaaaaa"
 	for _, path := range paths {
@@ -72,7 +73,7 @@ func TestRustFolderWire(t *testing.T) {
 	clock := hlc.New(goDevice, last)
 	title.Stamp = clock.Tick(0)
 	title.Value = json.RawMessage(`"Квартальный отчёт — Go wire"`)
-	payload, err := Encode(Batch{Header: Header{Version: 2, Device: goDevice, Seq: 1, Count: 1}, Changes: []Change{title}})
+	payload, err := Encode(Batch{Header: Header{Version: 2, Device: goDevice, Seq: 1, Count: 1}, Changes: []registers.Change{title}})
 	if err != nil {
 		t.Fatal(err)
 	}
