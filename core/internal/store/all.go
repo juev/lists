@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// AllTasks returns the basic task rows of the All scope at the supplied local time.
+// AllTasks returns the task rows of the All scope at the supplied local time.
 func AllTasks(ctx context.Context, db *sql.DB, now time.Time) ([]OpenTask, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

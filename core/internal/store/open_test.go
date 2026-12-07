@@ -48,7 +48,7 @@ func TestOpenTasksMatchesRustAllAfterCompletionWindow(t *testing.T) {
 		if task.ID == "" {
 			t.Fatal("task without ID")
 		}
-		fmt.Fprintf(&got, "%s\t%s\t%s\n", task.ListID, task.Due.String, task.Title)
+		fmt.Fprintf(&got, "%s	%s	%s\n", task.ListID, task.DueText(), task.Title)
 	}
 	want, err := exec.Command(reader, dir, "list").CombinedOutput()
 	if err != nil {

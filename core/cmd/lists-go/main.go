@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,7 +26,7 @@ func openDatabase(dir, mode string) (*sql.DB, error) {
 	return sql.Open("sqlite3", dsn.String())
 }
 
-func list(ctx context.Context, out io.Writer, dir string) error {
+func list(ctx context.Context, out io.Writer, dir string, asJSON bool) error {
 	db, err := openDatabase(dir, "ro")
 	if err != nil {
 		return err
@@ -35,8 +36,11 @@ func list(ctx context.Context, out io.Writer, dir string) error {
 	if err != nil {
 		return err
 	}
+	if asJSON {
+		return json.NewEncoder(out).Encode(tasks)
+	}
 	for _, task := range tasks {
-		if _, err := fmt.Fprintf(out, "%s\t%s\t%s\n", task.ListID, task.Due.String, task.Title); err != nil {
+		if _, err := fmt.Fprintf(out, "%s	%s	%s\n", task.ListID, task.DueText(), task.Title); err != nil {
 			return err
 		}
 	}
@@ -44,8 +48,8 @@ func list(ctx context.Context, out io.Writer, dir string) error {
 }
 
 func run(ctx context.Context, out io.Writer, args []string) error {
-	if len(args) == 2 && args[1] == "list" {
-		return list(ctx, out, args[0])
+	if len(args) == 2 && (args[1] == "list" || args[1] == "list-json") {
+		return list(ctx, out, args[0], args[1] == "list-json")
 	}
 	if len(args) == 4 && args[1] == "rename" {
 		db, err := openDatabase(args[0], "rw")
@@ -54,7 +58,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(store.RenameTask(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | rename ID TITLE")
+	return errors.New("usage: lists-go DATA_DIR list | list-json | rename ID TITLE")
 }
 
 func main() {

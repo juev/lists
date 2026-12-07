@@ -40,14 +40,15 @@ jobs:
           export LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo"
           go test -count=1 -v ./...
           go vet ./...
-      - name: Compare the actual Rust and Go public HTTP routes
+      - name: Compare public HTTP routes and the All task projection
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
           cargo build --release --locked --manifest-path web/Cargo.toml
           mkdir "$RUNNER_TEMP/data"
           "$CARGO_TARGET_DIR/debug/examples/demo" "$RUNNER_TEMP/data"
           go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/go-web" ./web/src
-          python3 docs/research/go-migration/web-parity.py "$CARGO_TARGET_DIR/release/lists-web" "$RUNNER_TEMP/go-web" "$RUNNER_TEMP/data"
+          go build -o "$RUNNER_TEMP/lists-go" ./core/cmd/lists-go
+          python3 docs/research/go-migration/web-parity.py "$CARGO_TARGET_DIR/release/lists-web" "$RUNNER_TEMP/go-web" "$RUNNER_TEMP/data" "$RUNNER_TEMP/lists-go"
   macos:
     name: macOS Lists debug app
     runs-on: macos-latest

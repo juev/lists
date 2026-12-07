@@ -53,7 +53,7 @@ The [Android Lists debug job](https://github.com/juev/lists/actions/runs/4785271
 
 ### Native Go CLI
 
-`CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$scratch/lists-go" ./core/cmd/lists-go` builds an independent `lists-go DATA_DIR list` command. It opens a Rust SQLite database read-only, does not create a missing database, and matches the Rust CLI's basic `All` projection and order on the demo. Tests cover archived lists, completed tasks with disabled/second/legacy minute settings, and the local end-of-day boundary on a DST transition. The stripped Linux amd64 CLI was 8,224,928 bytes including the cgo-free SQLite driver; this is not a web binary or a release-size comparison. The full task model and HTTP API are not exposed by this CLI.
+`CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$scratch/lists-go" ./core/cmd/lists-go` builds an independent CLI. `lists-go DATA_DIR list` opens a Rust SQLite database read-only, does not create a missing database, and matches the Rust CLI's TSV order on the demo. `list-json` matches the live Rust `/api/tasks?scope=all` response for all 23 fields and 11 rows with the completed-task window disabled, including non-empty notes, recurrence rules, tags, and subtask and attachment counts. Separate tests cover archived lists, completed tasks with disabled/second/legacy minute settings, and the local end-of-day boundary on a DST transition. Other scopes, project-inherited dates, and the Go HTTP task API are not covered by this result. The earlier read-only Linux amd64 CLI was 8,224,928 bytes stripped, including the cgo-free SQLite driver; that is not a release-size comparison.
 
 `lists-go DATA_DIR rename ID TITLE` updates the title and its sync register in one transaction. The Rust CLI reads the result back; the Go writer rejects other schema versions without changing the title. Use the experiment only on disposable data: this path does not implement general edits or undo.
 
@@ -86,7 +86,8 @@ LISTS_WEB_LISTEN=127.0.0.1:8080 "$scratch/lists-web-preview"
 # In another shell:
 LISTS_WEB_LISTEN=127.0.0.1:8080 "$scratch/lists-web-preview" healthcheck
 # With the frozen Rust release binary and demo fixture:
-python3 docs/research/go-migration/web-parity.py /path/to/rust/lists-web "$scratch/lists-web-preview" /path/to/demo-data
+CGO_ENABLED=0 go build -o "$scratch/lists-go" ./core/cmd/lists-go
+python3 docs/research/go-migration/web-parity.py /path/to/rust/lists-web "$scratch/lists-web-preview" /path/to/demo-data "$scratch/lists-go"
 ```
 
 ## Reproduce the first checkpoint

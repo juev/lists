@@ -34,14 +34,14 @@ func TestListMatchesRustCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got bytes.Buffer
-	if err := list(t.Context(), &got, dir); err != nil {
+	if err := run(t.Context(), &got, []string{dir, "list"}); err != nil {
 		t.Fatal(err)
 	}
 	if got.Len() == 0 || !bytes.Equal(got.Bytes(), want) {
 		t.Fatalf("Go:\n%s\nRust:\n%s", got.Bytes(), want)
 	}
 	missing := t.TempDir()
-	if err := list(t.Context(), &got, missing); err == nil {
+	if err := run(t.Context(), &got, []string{missing, "list"}); err == nil {
 		t.Fatal("missing database accepted")
 	}
 	if _, err := os.Stat(filepath.Join(missing, "lists.sqlite")); !os.IsNotExist(err) {

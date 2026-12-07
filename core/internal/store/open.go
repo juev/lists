@@ -3,11 +3,53 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"strings"
 )
 
 type OpenTask struct {
-	ID, ListID, Title string
-	Due               sql.NullString
+	ID             string   `json:"id"`
+	ListID         string   `json:"list"`
+	ParentID       *string  `json:"parent"`
+	ParentTitle    *string  `json:"parentTitle"`
+	Title          string   `json:"title"`
+	Notes          string   `json:"notes"`
+	Start          *string  `json:"start"`
+	Due            *string  `json:"due"`
+	EffectiveStart *string  `json:"effectiveStart"`
+	EffectiveDue   *string  `json:"effectiveDue"`
+	Priority       int64    `json:"priority"`
+	Tags           []string `json:"tags"`
+	Repeat         *repeat  `json:"repeat"`
+	Remind         *string  `json:"remind"`
+	Done           *string  `json:"done"`
+	Wont           bool     `json:"wont"`
+	Deleted        bool     `json:"deleted"`
+	Log            bool     `json:"log"`
+	Undoable       bool     `json:"undoable"`
+	Project        bool     `json:"project"`
+	Subtasks       uint32   `json:"subtasks"`
+	SubtasksDone   uint32   `json:"subtasksDone"`
+	Attachments    uint32   `json:"attachments"`
+}
+
+func (t OpenTask) DueText() string {
+	if t.Due == nil {
+		return ""
+	}
+	return *t.Due
+}
+
+type repeat struct {
+	Freq       string   `json:"freq"`
+	Interval   *uint32  `json:"interval"`
+	Weekdays   []uint32 `json:"weekdays,omitempty"`
+	Monthday   *uint32  `json:"monthday,omitempty"`
+	Nth        *int32   `json:"nth,omitempty"`
+	NthWeekday *uint32  `json:"nth_weekday,omitempty"`
+	FromDone   bool     `json:"from_done"`
+	Count      *uint32  `json:"count,omitempty"`
+	Until      *string  `json:"until,omitempty"`
 }
 
 // OpenTasks lists unfinished top-level tasks in Lists' manual order.
@@ -20,7 +62,19 @@ type taskQuerier interface {
 }
 
 func taskRows(ctx context.Context, db taskQuerier, window [4]string) ([]OpenTask, error) {
-	rows, err := db.QueryContext(ctx, `SELECT t.id, t.eff_list, t.title, t.due FROM tasks t
+	rows, err := db.QueryContext(ctx, `SELECT t.id, t.eff_list, t.title, t.notes, t.start, t.due,
+		t.priority, t.repeat, t.remind, t.done, t.wont, t.deleted, t.log_of IS NOT NULL,
+		(SELECT count(*) FROM tasks c WHERE c.eff_parent=t.id AND c.deleted=0 AND c.purged=0 AND c.wont=0),
+		(SELECT count(*) FROM tasks c WHERE c.eff_parent=t.id AND c.deleted=0 AND c.purged=0 AND c.wont=0 AND c.done IS NOT NULL),
+		(SELECT count(*) FROM attachments a WHERE a.task_id=t.id AND a.deleted=0),
+		(SELECT group_concat(tag, char(31)) FROM (SELECT tag FROM task_tags WHERE task_id=t.id ORDER BY tag)),
+		CASE WHEN t.log_of IS NULL OR t.done IS NULL THEN 0 ELSE EXISTS (
+			SELECT 1 FROM fields f, tasks o
+			WHERE f.kind='task' AND f.id=t.id AND f.field='undo' AND o.id=t.log_of AND o.purged=0 AND o.done IS NULL
+			AND CASE WHEN json_valid(f.value) AND json_type(f.value)='object'
+				THEN o.due IS json_extract(f.value,'$.next_due') AND o.start IS json_extract(f.value,'$.next_start')
+				ELSE 0 END) END
+		FROM tasks t
 		WHERE t.eff_deleted=0 AND t.eff_parent IS NULL AND t.project=0
 		AND t.eff_list NOT IN (SELECT id FROM lists WHERE archived=1)
 		AND ((t.done IS NULL AND t.log_of IS NULL) OR
@@ -34,8 +88,29 @@ func taskRows(ctx context.Context, db taskQuerier, window [4]string) ([]OpenTask
 	tasks := []OpenTask{}
 	for rows.Next() {
 		var task OpenTask
-		if err := rows.Scan(&task.ID, &task.ListID, &task.Title, &task.Due); err != nil {
+		var rule, tags sql.NullString
+		if err := rows.Scan(&task.ID, &task.ListID, &task.Title, &task.Notes, &task.Start, &task.Due,
+			&task.Priority, &rule, &task.Remind, &task.Done, &task.Wont, &task.Deleted, &task.Log,
+			&task.Subtasks, &task.SubtasksDone, &task.Attachments, &tags, &task.Undoable); err != nil {
 			return nil, err
+		}
+		// These views exclude subtasks and projects, so no dates are inherited.
+		task.EffectiveStart, task.EffectiveDue = task.Start, task.Due
+		if task.Priority < 1 || task.Priority > 3 {
+			task.Priority = 0
+		}
+		task.Tags = []string{}
+		if tags.Valid {
+			task.Tags = strings.Split(tags.String, "\x1f")
+		}
+		if rule.Valid {
+			var r repeat
+			if err := json.Unmarshal([]byte(rule.String), &r); err == nil && r.Interval != nil {
+				switch r.Freq {
+				case "daily", "weekly", "monthly", "yearly":
+					task.Repeat = &r
+				}
+			}
 		}
 		tasks = append(tasks, task)
 	}

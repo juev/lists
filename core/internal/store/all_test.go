@@ -51,7 +51,7 @@ func TestAllTasksKeepDoneMatchesRust(t *testing.T) {
 			}
 			var got strings.Builder
 			for _, task := range tasks {
-				fmt.Fprintf(&got, "%s\t%s\t%s\n", task.ListID, task.Due.String, task.Title)
+				fmt.Fprintf(&got, "%s	%s	%s\n", task.ListID, task.DueText(), task.Title)
 			}
 			if got.String() != string(want) {
 				t.Fatalf("Go:\n%s\nRust:\n%s", got.String(), want)
