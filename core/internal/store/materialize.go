@@ -13,13 +13,15 @@ type storedField struct {
 	value, stamp string
 }
 
-func taskFields(ctx context.Context, tx *sql.Tx, id string) (map[string]storedField, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT field,value,stamp FROM fields WHERE kind='task' AND id=?`, id)
+type storedFields map[string]storedField
+
+func loadFields(ctx context.Context, tx *sql.Tx, kind, id string) (storedFields, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT field,value,stamp FROM fields WHERE kind=? AND id=?`, kind, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	fields := map[string]storedField{}
+	fields := storedFields{}
 	for rows.Next() {
 		var name string
 		var field storedField
@@ -31,43 +33,60 @@ func taskFields(ctx context.Context, tx *sql.Tx, id string) (map[string]storedFi
 	return fields, rows.Err()
 }
 
+func (fields storedFields) text(name string) string {
+	var value string
+	if json.Unmarshal([]byte(fields[name].value), &value) != nil {
+		return ""
+	}
+	return value
+}
+
+func (fields storedFields) flag(name string) bool {
+	return strings.TrimSpace(fields[name].value) == "true"
+}
+
+func (fields storedFields) integer(name string) int64 {
+	var value int64
+	if json.Unmarshal([]byte(fields[name].value), &value) != nil {
+		return 0
+	}
+	return value
+}
+
+func (fields storedFields) object(name string) string {
+	if s := strings.TrimSpace(fields[name].value); strings.HasPrefix(s, "{") && json.Valid([]byte(s)) {
+		return s
+	}
+	return ""
+}
+
 // materializeTask refreshes an existing task's stored projection, not its effective tree.
 func materializeTask(ctx context.Context, tx *sql.Tx, id string) error {
-	fields, err := taskFields(ctx, tx, id)
+	fields, err := loadFields(ctx, tx, "task", id)
 	if err != nil {
 		return err
 	}
-	text := func(name string) string {
-		var value string
-		if json.Unmarshal([]byte(fields[name].value), &value) != nil {
-			return ""
-		}
-		return value
-	}
+	text, flag := fields.text, fields.flag
 	optional := func(name string) any {
 		if s := text(name); s != "" {
 			return s
 		}
 		return nil
 	}
-	flag := func(name string) bool { return strings.TrimSpace(fields[name].value) == "true" }
+
 	list := text("list")
 	if list == "" {
 		list = "inbox"
 	}
-	var priority int64
-	if json.Unmarshal([]byte(fields["priority"].value), &priority) != nil {
-		priority = 0
-	}
 	var repeat any
-	if s := strings.TrimSpace(fields["repeat"].value); strings.HasPrefix(s, "{") && json.Valid([]byte(s)) {
+	if s := fields.object("repeat"); s != "" {
 		repeat = s
 	}
 	done := text("done")
 	res, err := tx.ExecContext(ctx, `UPDATE tasks SET list_id=?,parent_id=?,parent_stamp=?,title=?,notes=?,start=?,due=?,
 		priority=?,repeat=?,remind=?,pos=?,done=?,deleted=?,purged=?,log_of=?,project=?,done_stamp=?,wont=? WHERE id=?`,
 		list, optional("parent"), fields["parent"].stamp, text("title"), text("notes"), optional("start"), optional("due"),
-		min(3, max(0, priority)), repeat, optional("remind"), text("pos"), optional("done"), flag("deleted"), flag("purged"),
+		min(3, max(0, fields.integer("priority"))), repeat, optional("remind"), text("pos"), optional("done"), flag("deleted"), flag("purged"),
 		optional("log_of"), flag("project"), fields["done"].stamp, done != "" && done == text("wont"), id)
 	if err != nil {
 		return err

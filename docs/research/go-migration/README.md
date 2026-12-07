@@ -73,7 +73,9 @@ A mixed-client test also creates and annotates a task through Go, uses the origi
 
 `attach TASK_ID PATH` streams the input to a private staging file, checks file and task quotas, records dirty attachment registers, and links content by digest without replacing a blob. Rust reads the resulting name and path. The interop test exercises deduplication, both quotas, a missing task, a title-only subtask, projection rollback and a same-size corrupt blob. Blob publication requires a filesystem with hard links; a failure after the link and before SQLite commit can leave unreferenced content rather than a broken attachment. This does not fetch missing content.
 
-`backup PATH` writes a v1 `.listsbackup` using a SQLite register snapshot (including committed WAL changes) and the locally present content. The archive excludes device metadata and cannot overwrite an existing file. The original Rust restore path reopened an independent Go archive and recovered the same task list and attachment bytes. This covers manual archive creation, not Go-side restore, scheduling, rotation or storage backups.
+`backup PATH` writes a v1 `.listsbackup` using a SQLite register snapshot (including committed WAL changes) and the locally present content. The archive excludes device metadata and cannot overwrite an existing file. The original Rust restore path reopened an independent Go archive and recovered the same task list and attachment bytes.
+
+`restore-backup PATH` restores a Rust v1 archive into an existing offline v2 store. It takes a safety backup under the destination writer lock, replaces the registers transactionally, rotates the device identity, marks restored registers dirty and verifies the digest of incoming blobs. The test compares five derived tables before Rust opens the restored database, then independently reads tasks with Rust and restores the safety archive. Malformed ZIP and configured sync are refused. Automatic scheduling, retention, storage backups, pre-R112 subtask repair and synced restore still need porting.
 
 ## Rust artifact baseline
 
