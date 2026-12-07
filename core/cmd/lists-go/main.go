@@ -74,10 +74,13 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 			return list(ctx, out, args[0], args[2])
 		}
 	}
-	if len(args) == 3 && (args[1] == "complete" || args[1] == "wont-do") {
+	if len(args) == 3 && (args[1] == "complete" || args[1] == "wont-do" || args[1] == "undo-close") {
 		db, err := openDatabase(args[0], "rw")
 		if err != nil {
 			return err
+		}
+		if args[1] == "undo-close" {
+			return errors.Join(store.UndoCloseTask(ctx, db, args[2], time.Now()), db.Close())
 		}
 		return errors.Join(store.CompleteTask(ctx, db, args[2], args[1] == "wont-do", time.Now()), db.Close())
 	}
@@ -100,7 +103,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID")
 }
 
 func main() {

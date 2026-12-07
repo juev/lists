@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 
 rust, go, demo_fixture, go_cli = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
 headers = ('Content-Type', 'Cache-Control', 'Content-Security-Policy', 'X-Content-Type-Options', 'Referrer-Policy')
@@ -136,11 +137,40 @@ with ExitStack() as stack:
         subprocess.run([go_cli, data, 'complete', parent['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
         assert db.execute(query, ids).fetchall() == before
 
+    call('setRepeat', id=child['id'], value={'freq': 'daily', 'interval': 1, 'count': 3})
+    recurring_subtask = call('addSubtask', parent=child['id'], title='Recurring parity: previously declined')
+    call('wontDo', id=recurring_subtask['id'])
+    original_subtask = task(recurring_subtask['id'])
     repeating_row = task(child['id'])
-    result = subprocess.run([go_cli, data, 'complete', child['id']], capture_output=True,
-                            env={'TZ': 'UTC'}, timeout=5)
-    assert result.returncode != 0 and b'recurring tasks' in result.stderr
-    assert task(child['id']) == repeating_row
+    from_day = repeating_row['due'][:10]
+    log_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{child['id']}|{from_day}"))
+    subprocess.run([go_cli, data, 'complete', child['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
+    moved, record = task(child['id']), task(log_id)
+    assert moved['done'] is None and moved['due'] == '2099-03-04' and moved['repeat']['count'] == 2
+    assert record['log'] and record['undoable'] and record['done'] and record['due'] == repeating_row['due']
+    assert task(recurring_subtask['id'])['done'] is None
+    call('reopen', id=log_id)
+    assert task(child['id']) == repeating_row and task(log_id)['done'] is None
+    assert task(recurring_subtask['id']) == original_subtask
+    print('PASS: Rust undoes a recurring occurrence completed by Go')
+
+    call('complete', id=child['id'])
+    assert task(log_id)['undoable'] and task(recurring_subtask['id'])['done'] is None
+    subprocess.run([go_cli, data, 'undo-close', log_id], check=True, env={'TZ': 'UTC'}, timeout=5)
+    assert task(child['id']) == repeating_row and task(log_id)['done'] is None
+    assert task(recurring_subtask['id']) == original_subtask
+
+    call('complete', id=child['id'])
+    call('setDue', id=child['id'], value='2099-03-15')
+    diverged, stale = task(child['id']), task(log_id)
+    assert stale['done'] and not stale['undoable']
+    subprocess.run([go_cli, data, 'undo-close', log_id], check=True, env={'TZ': 'UTC'}, timeout=5)
+    assert task(child['id']) == diverged and task(log_id) == stale
+
+    subprocess.run([go_cli, data, 'undo-close', parent['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
+    assert task(parent['id'])['done'] is None and task(open_child['id'])['done'] is None
+    assert task(done_child['id']) == previous
+    print('PASS: Go undoes Rust and Go closures and leaves a stale occurrence untouched')
 
     skipped = call('quickAdd', text='Completion parity: decline', scope='inbox')
     subprocess.run([go_cli, data, 'wont-do', skipped['id']], check=True, env={'TZ': 'UTC'}, timeout=5)

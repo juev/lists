@@ -68,5 +68,9 @@ func newTaskID(now time.Time) string {
 	binary.BigEndian.PutUint16(id[4:6], uint16(ms))
 	id[6] = id[6]&0x0f | 0x70
 	id[8] = id[8]&0x3f | 0x80
+	return formatUUID(id)
+}
+
+func formatUUID(id [16]byte) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
 }
