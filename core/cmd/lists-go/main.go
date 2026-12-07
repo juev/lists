@@ -74,9 +74,17 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 			return list(ctx, out, args[0], args[2])
 		}
 	}
-	if len(args) == 4 && (args[1] == "rename" || args[1] == "note") {
+	if len(args) == 4 && (args[1] == "rename" || args[1] == "note" || args[1] == "add") {
 		db, err := openDatabase(args[0], "rw")
 		if err != nil {
+			return err
+		}
+		if args[1] == "add" {
+			id, err := store.CreateTask(ctx, db, args[2], args[3], time.Now())
+			if err := errors.Join(err, db.Close()); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(out, id)
 			return err
 		}
 		write := store.RenameTask
@@ -85,7 +93,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE")
 }
 
 func main() {

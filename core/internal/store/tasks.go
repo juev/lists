@@ -30,6 +30,25 @@ func SetTaskNotes(ctx context.Context, db *sql.DB, id, notes string, now time.Ti
 }
 
 func setTaskText(ctx context.Context, db *sql.DB, id, field, text string, now time.Time) error {
+	return writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
+		var subtask bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
+			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
+			return nil, err
+		}
+		if field == "notes" && subtask {
+			return nil, errors.New("a subtask has a title only")
+		}
+		return []taskField{{field, text}}, nil
+	})
+}
+
+type taskField struct {
+	name  string
+	value any
+}
+
+func writeTask(ctx context.Context, db *sql.DB, id string, now time.Time, prepare func(*sql.Tx) ([]taskField, error)) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -42,36 +61,33 @@ func setTaskText(ctx context.Context, db *sql.DB, id, field, text string, now ti
 	if schema != "2" {
 		return errors.New("unsupported Lists database schema; expected version 2")
 	}
-	if field == "notes" {
-		var subtask bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks t JOIN tasks p ON p.id=t.eff_parent
-			WHERE t.id=? AND p.project=0)`, id).Scan(&subtask); err != nil {
-			return err
-		}
-		if subtask {
-			return errors.New("a subtask has a title only")
-		}
+	fields, err := prepare(tx)
+	if err != nil {
+		return err
 	}
-	var device, last string
+	var device string
+	var last sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT value, (SELECT max(stamp) FROM fields) FROM meta WHERE key='device'`).Scan(&device, &last); err != nil {
 		return err
 	}
-	if !hlc.Valid(last) {
+	if last.Valid && !hlc.Valid(last.String) {
 		return errors.New("invalid stored clock")
 	}
-	stamp := hlc.New(device, last)
-	value, err := json.Marshal(text)
-	if err != nil {
-		return err
-	}
-	changed, err := registers.Apply(ctx, tx, registers.Change{
-		Kind: "task", ID: id, Field: field, Value: value, Stamp: stamp.Tick(uint64(max(0, now.UnixMilli()))),
-	}, true)
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return errors.New("task field stamp did not advance")
+	clock := hlc.New(device, last.String)
+	for _, field := range fields {
+		value, err := json.Marshal(field.value)
+		if err != nil {
+			return err
+		}
+		changed, err := registers.Apply(ctx, tx, registers.Change{
+			Kind: "task", ID: id, Field: field.name, Value: value, Stamp: clock.Tick(uint64(max(0, now.UnixMilli()))),
+		}, true)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			return errors.New("task field stamp did not advance")
+		}
 	}
 	if err := materializeTask(ctx, tx, id); err != nil {
 		return err
