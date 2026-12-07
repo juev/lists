@@ -7,6 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
+	"time"
+
+	"github.com/juev/lists/core/internal/hlc"
 )
 
 const fixture = "/fixture/lists.sqlite"
@@ -16,6 +20,12 @@ func countReport() int32
 
 //go:wasmimport lists set_probe
 func setProbe(value int32) int32
+
+//go:wasmimport lists read_clock
+func readClock(device *[hlc.DeviceIDLen]byte, last *[30]byte) bool
+
+//go:wasmimport lists set_title
+func setTitle(title, stamp string) bool
 
 //go:wasmexport readSQLiteHeader
 func readSQLiteHeader() int32 {
@@ -42,6 +52,26 @@ func hostRoundTrip() int32 {
 		return 1
 	}
 	return 0
+}
+
+//go:wasmexport renameReport
+func renameReport(blank bool) bool {
+	input := "  Квартальный отчёт — WASM  "
+	if blank {
+		input = " \t "
+	}
+	title := strings.TrimSpace(input)
+	if title == "" {
+		return false
+	}
+	var device [hlc.DeviceIDLen]byte
+	var last [30]byte
+	if !readClock(&device, &last) || !hlc.Valid(string(last[:])) {
+		return false
+	}
+	clock := hlc.New(string(device[:]), string(last[:]))
+	stamp := clock.Tick(uint64(time.Now().UnixMilli()))
+	return hlc.Valid(stamp) && setTitle(title, stamp)
 }
 
 func main() {}

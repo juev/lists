@@ -14,10 +14,12 @@ Go 1.27.0 (`CGO_ENABLED=0`, `wasip1/wasm`) in Node.js 26.12.0 on Linux amd64:
 
 | Guest build | Raw bytes | Result on a copy of the Rust fixture |
 | --- | ---: | --- |
-| SQLite in guest (`-tags direct`) | 15,363,598 | WASI reads the SQLite header, but direct SQLite fails with `SQLITE_IOERR_LOCK` when reading the WAL mode. The host control succeeds. |
-| SQLite in host (default) | 2,567,093 | Go/WASM calls two imports to query a known task and write a test metadata row. SQLite retains WAL and passes integrity check. |
+| SQLite in guest (`-tags direct`) | 15,371,759 | WASI reads the SQLite header, but direct SQLite fails with `SQLITE_IOERR_LOCK` when reading the WAL mode. The host control succeeds. |
+| SQLite in host (default) | 2,623,586 | Go/WASM validates a title and issues a stamp with the ported Go clock. Host SQLite updates the task register and projected title in one transaction, retaining WAL. |
 
-The Rust CLI opened both copies afterward. The direct guest uses the default VFS of `ncruces/go-sqlite3 v0.38.2`; its `vfs/lock_other.go` does not implement locking for `wasip1` under the tested build tags. Do not use `nolock=1` to make this test pass. The positive control uses Node's SQLite only as a harness: it demonstrates a host-call boundary, not native app performance, security isolation, concurrent processes, task mutation parity, or a shipping ABI. The raw module sizes exclude the host and its SQLite and cannot be compared directly with an APK or DMG. Keep native Go for the web server; test filesystem/SQLite and network operations mediated by each app host before committing to a WASM ABI. [Go's WASI notes](https://go.dev/blog/wasi) also document the lack of a full socket API in WASI Preview 1.
+The Rust CLI observed exactly one renamed task in each copy; the other task-list rows were unchanged. Both builds reject an empty title. With a trigger that prevents the projection update, the host rolls back the already attempted register update. A committed title has `dirty=1`, a stamp newer than the previous maximum, and passes `PRAGMA integrity_check`.
+
+The direct guest uses the default VFS of `ncruces/go-sqlite3 v0.38.2`; its `vfs/lock_other.go` does not implement locking for `wasip1` under the tested build tags. Do not use `nolock=1` to make this test pass. Node's SQLite is only a test host. One title-only write does not cover Undo, reconciliation, actual sync, concurrent processes, or a shipping ABI. The raw module sizes exclude the host and its SQLite and cannot be compared directly with an APK or DMG. Keep native Go for the web server; test filesystem/SQLite and network operations mediated by each app host before committing to a WASM ABI. [Go's WASI notes](https://go.dev/blog/wasi) also document the lack of a full socket API in WASI Preview 1.
 
 ## Rust artifact baseline
 
@@ -63,7 +65,7 @@ for mode in direct bridge; do
         -o "$scratch/$mode.wasm" ./wasm
     node docs/research/go-migration/sqlite/wasm/host.mjs "$scratch/$mode.wasm" "$scratch/$mode" "$mode"
     wc -c "$scratch/$mode.wasm"
-    "$CARGO_TARGET_DIR/debug/examples/lists" "$scratch/$mode" list
+    "$CARGO_TARGET_DIR/debug/examples/lists" "$scratch/$mode" list | grep -F 'Квартальный отчёт — WASM'
 done
 ```
 
@@ -104,7 +106,7 @@ PY
 
 | Existing contract | Current Go evidence | Remaining acceptance |
 | --- | --- | --- |
-| SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Schema 2 fixture and two connections on Linux | Real task writes/readback, concurrent Rust/Go writers, downgrade, native filesystem/WAL, ZIP backup/restore |
+| SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Schema 2 fixture, two connections, and one Go/WASM rename with Rust readback on Linux | Wider task writes, concurrent Rust/Go writers, downgrade, native filesystem/WAL, ZIP backup/restore |
 | Field clocks and conflict merge (`docs/specs/sync.md`) | Clock and stamp validation unit tests | Register merge, delete/tombstone semantics, undo, ordering and mixed-client convergence |
 | Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Not ported | Preserve existing fixtures, UI behaviour and data/offset formats |
 | Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Not ported | Run old/new in both directions, including passphrase, attachments and CalDAV client edits |
