@@ -7,6 +7,7 @@ tools="$sdk/build-tools/36.0.0"
 jar="$sdk/platforms/android-36/android.jar"
 mkdir -p "$out"/assets "$out"/classes "$out"/dex
 cp "$out/probe.html" "$out/assets/"
+cp "$out/before/lists.sqlite" "$out/assets/"
 "$tools/aapt2" link -I "$jar" --manifest "$platform/AndroidManifest.xml" -A "$out/assets" -o "$out/unsigned.apk"
 javac -encoding UTF-8 --release 17 -classpath "$jar" -d "$out/classes" "$platform/Probe.java" "$platform/Runner.java"
 "$tools/d8" --lib "$jar" --min-api 26 --output "$out/dex" "$out/classes"/org/evsyukov/lists/wasmprobe/*.class

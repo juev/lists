@@ -62,10 +62,12 @@ jobs:
         run: |
           p=docs/research/go-migration/platform
           out="$RUNNER_TEMP/probe"
+          bash "$p/make-fixture.sh" "$out"
           bash "$p/build-page.sh" "$out"
           xcrun swiftc -swift-version 5 "$p/macos.swift" -o "$out/runner"
           wc -c "$out/probe.wasm"
-          "$out/runner" "$out/probe.html"
+          "$out/runner" "$out/probe.html" "$out/after/lists.sqlite"
+          python3 "$p/check-rename.py" "$out/before" "$out/after" "$out/rust/debug/examples/lists"
   android:
     name: Android system WebView (x86_64 emulator)
     runs-on: ubuntu-24.04
@@ -88,6 +90,7 @@ jobs:
           sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
           p=docs/research/go-migration/platform
           out="$RUNNER_TEMP/probe"
+          bash "$p/make-fixture.sh" "$out"
           bash "$p/build-page.sh" "$out"
           bash "$p/build-android.sh" "$out"
           wc -c "$out/probe.wasm" "$out/probe.apk"
