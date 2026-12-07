@@ -21,6 +21,21 @@ The Rust CLI observed exactly one renamed task in each copy; the other task-list
 
 The direct guest uses the default VFS of `ncruces/go-sqlite3 v0.38.2`; its `vfs/lock_other.go` does not implement locking for `wasip1` under the tested build tags. Do not use `nolock=1` to make this test pass. Node's SQLite is only a test host. One title-only write does not cover Undo, reconciliation, actual sync, concurrent processes, or a shipping ABI. The raw module sizes exclude the host and its SQLite and cannot be compared directly with an APK or DMG. Keep native Go for the web server; test filesystem/SQLite and network operations mediated by each app host before committing to a WASM ABI. [Go's WASI notes](https://go.dev/blog/wasi) also document the lack of a full socket API in WASI Preview 1.
 
+### Folder sync readback
+
+On Linux, two Rust `lists` clients converged on the Rust demo database using a temporary shared folder. The Go/WASM host renamed the existing task in device A offline. Device B's view was still unchanged before syncing. The Rust clients then pushed and pulled exactly one change, and their complete task-list projections matched the expected rename with all other rows unchanged. This is an interoperability check for the Go-produced register, not evidence of a Go sync transport, encryption, or CalDAV.
+
+Run after building the Rust examples as shown below:
+
+```sh
+bash docs/research/go-migration/sync-readback.sh \
+    "$CARGO_TARGET_DIR/debug/examples/lists" "$CARGO_TARGET_DIR/debug/examples/demo"
+```
+
+### System WebViews
+
+The branch-only workflow builds `core/cmd/wasm-probe` for `js/wasm` and embeds it in an offline page. The page calls the Go clock and tests a Unicode title, counter carry, invalid input and an empty title. It works in Node as a local control. [First platform run](https://github.com/juev/lists/actions/runs/47814138556): macOS WKWebView passed; Android failed before checkout because of an invalid action SHA, not a WebView failure. A separate APK and macOS window intentionally exercise the runtime only: neither verifies an actual Lists build, native database access, UI actions or the macOS App Group. The raw JS/WASM module measured 2,480,377 bytes on Linux with Go 1.27.0, excluding its loader and OS runtime.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
