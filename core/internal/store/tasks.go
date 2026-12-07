@@ -48,7 +48,19 @@ type taskField struct {
 	value any
 }
 
+type taskWrite struct {
+	id     string
+	fields []taskField
+}
+
 func writeTask(ctx context.Context, db *sql.DB, id string, now time.Time, prepare func(*sql.Tx) ([]taskField, error)) error {
+	return writeTasks(ctx, db, now, func(tx *sql.Tx) ([]taskWrite, error) {
+		fields, err := prepare(tx)
+		return []taskWrite{{id, fields}}, err
+	})
+}
+
+func writeTasks(ctx context.Context, db *sql.DB, now time.Time, prepare func(*sql.Tx) ([]taskWrite, error)) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -61,8 +73,8 @@ func writeTask(ctx context.Context, db *sql.DB, id string, now time.Time, prepar
 	if schema != "2" {
 		return errors.New("unsupported Lists database schema; expected version 2")
 	}
-	fields, err := prepare(tx)
-	if err != nil {
+	tasks, err := prepare(tx)
+	if err != nil || len(tasks) == 0 {
 		return err
 	}
 	var device string
@@ -74,23 +86,25 @@ func writeTask(ctx context.Context, db *sql.DB, id string, now time.Time, prepar
 		return errors.New("invalid stored clock")
 	}
 	clock := hlc.New(device, last.String)
-	for _, field := range fields {
-		value, err := json.Marshal(field.value)
-		if err != nil {
+	for _, task := range tasks {
+		for _, field := range task.fields {
+			value, err := json.Marshal(field.value)
+			if err != nil {
+				return err
+			}
+			changed, err := registers.Apply(ctx, tx, registers.Change{
+				Kind: "task", ID: task.id, Field: field.name, Value: value, Stamp: clock.Tick(uint64(max(0, now.UnixMilli()))),
+			}, true)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				return errors.New("task field stamp did not advance")
+			}
+		}
+		if err := materializeTask(ctx, tx, task.id); err != nil {
 			return err
 		}
-		changed, err := registers.Apply(ctx, tx, registers.Change{
-			Kind: "task", ID: id, Field: field.name, Value: value, Stamp: clock.Tick(uint64(max(0, now.UnixMilli()))),
-		}, true)
-		if err != nil {
-			return err
-		}
-		if !changed {
-			return errors.New("task field stamp did not advance")
-		}
-	}
-	if err := materializeTask(ctx, tx, id); err != nil {
-		return err
 	}
 	if err := rebuildTree(ctx, tx); err != nil {
 		return err

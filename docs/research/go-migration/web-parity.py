@@ -1,4 +1,4 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
@@ -112,3 +112,39 @@ with ExitStack() as stack:
     assert any(row['id'] == child['id'] and row['due'] == '2099-03-03' for row in rows)
     call('setKeepDone', value=0)
     assert [row['id'] for row in compare(scope, scope)] == [child['id']]
+
+    parent = call('quickAdd', text='Completion parity: parent', scope='inbox')
+    open_child = call('addSubtask', parent=parent['id'], title='Completion parity: open')
+    done_child = call('addSubtask', parent=parent['id'], title='Completion parity: already done')
+    call('complete', id=done_child['id'])
+
+    def task(task_id):
+        return json.loads(read(old, f'/api/task?id={task_id}')[2])['task']
+
+    previous = task(done_child['id'])
+    subprocess.run([go_cli, data, 'complete', parent['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
+    completed = task(parent['id'])
+    leaf = task(open_child['id'])
+    assert completed['done'] and completed['subtasksDone'] == 2 and not completed['wont']
+    assert completed['done'] == leaf['done'] and not leaf['wont']
+    assert task(done_child['id']) == previous
+    with closing(sqlite3.connect(data / 'lists.sqlite')) as db:
+        query = 'SELECT id,done_stamp FROM tasks WHERE id IN (?,?,?) ORDER BY id'
+        ids = parent['id'], open_child['id'], done_child['id']
+        before = db.execute(query, ids).fetchall()
+        assert len(before) == len(ids) and all(stamp for _, stamp in before)
+        subprocess.run([go_cli, data, 'complete', parent['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
+        assert db.execute(query, ids).fetchall() == before
+
+    repeating_row = task(child['id'])
+    result = subprocess.run([go_cli, data, 'complete', child['id']], capture_output=True,
+                            env={'TZ': 'UTC'}, timeout=5)
+    assert result.returncode != 0 and b'recurring tasks' in result.stderr
+    assert task(child['id']) == repeating_row
+
+    skipped = call('quickAdd', text='Completion parity: decline', scope='inbox')
+    subprocess.run([go_cli, data, 'wont-do', skipped['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
+    declined = task(skipped['id'])
+    assert declined['done'] and declined['wont']
+    assert skipped['id'] in {row['id'] for row in compare('wontdo', 'wontdo')}
+    print('PASS: Rust reads Go completion and decline, including subtree completion')

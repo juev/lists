@@ -63,6 +63,8 @@ The same live comparison covers `list-json wontdo`, `trash`, `upcoming`, and `pr
 
 `lists-go DATA_DIR add LIST_ID TITLE` appends a top-level task to an explicit list, with a UUIDv7 ID, shared fractional order, and the list's default priority and due date. The start preset is applied without exceeding the due date. Tests require Rust readback and no partial row or registers if projection fails. This is not the natural-language Quick Add parser or subtask creation.
 
+`complete ID` and `wont-do ID` close non-recurring tasks and their open descendants atomically. The live Rust API reads back both outcomes. The fixture checks that already-closed descendants are unchanged, completing again leaves stamps unchanged, and recurring tasks are refused without editing them until the Go recurrence writer is available.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
