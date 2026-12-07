@@ -14,11 +14,13 @@ A real host calls `ListsGoRename` through the Go-generated C header. The Go brid
 
 The hosts are deliberately not the Lists app processes. The Android probe runs from `adb shell`, not an APK. The macOS probe is a Swift executable, not a signed `.app`. There are no edits to the shipping UniFFI bindings, Swift/Kotlin clients, web server or release workflow. A production decision still needs real app/Store wiring, signing and Apple App Group/helper/share-extension checks, Android arm64 device execution, coexistence/locking, sync round trips, full parity, and matched signed APK/DMG/OCI sizes and cold/warm build times. Run the probe only on disposable data.
 
+Do not point both bundled SQLite copies at the same file from one Lists process. The Rust core also uses bundled SQLite (`core/Cargo.toml`); upstream SQLite documents how independent linked libraries can break its POSIX lock bookkeeping and corrupt a shared database.[8] The sequential Rust readback avoids this. For in-app testing, use a separate database or replace the old database access path entirely; do not assume that an experimental runtime flag alone prevents overlap.
+
 ## Observed results
 
 - Local Linux amd64, Go 1.27.0, GCC 14.2.0, Rust 1.100.0: C host verification passed, including all refusal and rollback assertions and independent Rust readback. The generated ELF shared library exported `ListsGoRename`; `go version -m` showed `c-shared`, `CGO_ENABLED=1` and the pinned SQLite driver. The stripped `.so` was **5,258,256 bytes**. This includes the Go runtime and bundled SQLite but not the host; it is not comparable to the WASM guest alone or a release package.
-- The retained Rust code passes `make test` and `make lint` on Linux. `go vet` ran in the staged probe source; `shellcheck` and `actionlint` checked the script and branch workflow.
-- The Swift and JNI checks are not part of the local result. See the native Go branch workflow for platform execution.
+- The retained Rust code passes `make test` and `make lint` on Linux (499 passed, 2 ignored). `go vet` ran in the staged probe source; `shellcheck` and `actionlint` checked the script and branch workflow. A no-op response control forwarded the refusals to the real bridge but returned success without writing on the final edit; the register assertion detected it.
+- The Swift and JNI checks are not part of the local result. [Branch workflow](https://github.com/juev/lists/actions/runs/47899523752) for `e3e9c57e084bd7c3f4f68d8e349d158be29f676b`.
 
 ## Reproduce
 
@@ -59,3 +61,4 @@ Use only an emulator you started for this test. The runner uses a temporary devi
 [5] https://developer.android.com/ndk/guides/other_build_systems
 [6] https://go.dev/wiki/Mobile
 [7] https://github.com/golang/mobile/tree/1141fba19917c1cb7abbe3fd785d0b301414fd4e/cmd/gomobile
+[8] https://www.sqlite.org/howtocorrupt.html
