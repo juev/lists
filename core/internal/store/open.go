@@ -57,11 +57,26 @@ func OpenTasks(ctx context.Context, db *sql.DB) ([]OpenTask, error) {
 	return taskRows(ctx, db, [4]string{})
 }
 
+func CompletedTasks(ctx context.Context, db *sql.DB) ([]OpenTask, error) {
+	return queryTasks(ctx, db, `WHERE t.eff_deleted=0 AND t.done IS NOT NULL AND (t.eff_parent IS NULL OR t.log_of IS NOT NULL)
+		ORDER BY t.done DESC, t.id`)
+}
+
 type taskQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
 func taskRows(ctx context.Context, db taskQuerier, window [4]string) ([]OpenTask, error) {
+	return queryTasks(ctx, db, `WHERE t.eff_deleted=0 AND t.eff_parent IS NULL AND t.project=0
+		AND t.eff_list NOT IN (SELECT id FROM lists WHERE archived=1)
+		AND ((t.done IS NULL AND t.log_of IS NULL) OR
+			(?1 != '' AND substr(t.done_stamp,1,12) BETWEEN ?1 AND ?2 AND t.done BETWEEN ?3 AND ?4
+			AND (t.log_of IS NULL OR NOT EXISTS (SELECT 1 FROM tasks o WHERE o.id=t.log_of AND o.eff_parent IS NOT NULL))))
+		ORDER BY t.eff_list != 'inbox', (SELECT pos FROM lists WHERE id=t.eff_list), t.eff_list, t.pos, t.id`, window[0], window[1], window[2], window[3])
+}
+
+func queryTasks(ctx context.Context, db taskQuerier, tail string, args ...any) ([]OpenTask, error) {
+	const due = `coalesce(t.due, p.due)`
 	rows, err := db.QueryContext(ctx, `SELECT t.id, t.eff_list, t.title, t.notes, t.start, t.due,
 		t.priority, t.repeat, t.remind, t.done, t.wont, t.deleted, t.log_of IS NOT NULL,
 		(SELECT count(*) FROM tasks c WHERE c.eff_parent=t.id AND c.deleted=0 AND c.purged=0 AND c.wont=0),
@@ -73,14 +88,12 @@ func taskRows(ctx context.Context, db taskQuerier, window [4]string) ([]OpenTask
 			WHERE f.kind='task' AND f.id=t.id AND f.field='undo' AND o.id=t.log_of AND o.purged=0 AND o.done IS NULL
 			AND CASE WHEN json_valid(f.value) AND json_type(f.value)='object'
 				THEN o.due IS json_extract(f.value,'$.next_due') AND o.start IS json_extract(f.value,'$.next_start')
-				ELSE 0 END) END
-		FROM tasks t
-		WHERE t.eff_deleted=0 AND t.eff_parent IS NULL AND t.project=0
-		AND t.eff_list NOT IN (SELECT id FROM lists WHERE archived=1)
-		AND ((t.done IS NULL AND t.log_of IS NULL) OR
-			(?1 != '' AND substr(t.done_stamp,1,12) BETWEEN ?1 AND ?2 AND t.done BETWEEN ?3 AND ?4
-			AND (t.log_of IS NULL OR NOT EXISTS (SELECT 1 FROM tasks o WHERE o.id=t.log_of AND o.eff_parent IS NOT NULL))))
-		ORDER BY t.eff_list != 'inbox', (SELECT pos FROM lists WHERE id=t.eff_list), t.eff_list, t.pos, t.id`, window[0], window[1], window[2], window[3])
+				ELSE 0 END) END,
+		t.eff_parent, parent.title, t.project, `+due+`,
+		CASE WHEN t.start IS NULL AND `+due+` IS NULL THEN NULL
+			ELSE max(coalesce(t.start,p.start), coalesce(p.start,t.start)) END
+		FROM tasks t LEFT JOIN tasks parent ON parent.id=t.eff_parent
+		LEFT JOIN tasks p ON p.id=t.eff_parent AND p.project=1 AND p.eff_parent IS NULL `+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -91,11 +104,11 @@ func taskRows(ctx context.Context, db taskQuerier, window [4]string) ([]OpenTask
 		var rule, tags sql.NullString
 		if err := rows.Scan(&task.ID, &task.ListID, &task.Title, &task.Notes, &task.Start, &task.Due,
 			&task.Priority, &rule, &task.Remind, &task.Done, &task.Wont, &task.Deleted, &task.Log,
-			&task.Subtasks, &task.SubtasksDone, &task.Attachments, &tags, &task.Undoable); err != nil {
+			&task.Subtasks, &task.SubtasksDone, &task.Attachments, &tags, &task.Undoable,
+			&task.ParentID, &task.ParentTitle, &task.Project, &task.EffectiveDue, &task.EffectiveStart); err != nil {
 			return nil, err
 		}
-		// These views exclude subtasks and projects, so no dates are inherited.
-		task.EffectiveStart, task.EffectiveDue = task.Start, task.Due
+
 		if task.Priority < 1 || task.Priority > 3 {
 			task.Priority = 0
 		}

@@ -55,6 +55,8 @@ The [Android Lists debug job](https://github.com/juev/lists/actions/runs/4785271
 
 `CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$scratch/lists-go" ./core/cmd/lists-go` builds an independent CLI. `lists-go DATA_DIR list` opens a Rust SQLite database read-only, does not create a missing database, and matches the Rust CLI's TSV order on the demo. `list-json` matches the live Rust `/api/tasks?scope=all` response for all 23 fields and 11 rows with the completed-task window disabled, including non-empty notes, recurrence rules, tags, and subtask and attachment counts. Separate tests cover archived lists, completed tasks with disabled/second/legacy minute settings, and the local end-of-day boundary on a DST transition. Other scopes, project-inherited dates, and the Go HTTP task API are not covered by this result. The earlier read-only Linux amd64 CLI was 8,224,928 bytes stripped, including the cgo-free SQLite driver; that is not a release-size comparison.
 
+`list-json completed` reads the Completed view. `web-parity.py` compares the ordered 23-field rows with the live Rust API after Rust produces an ordinary completion, a declined task, and a completed recurrence whose undo marker is still active. This checks readback of the marker, not execution of undo by Go.
+
 `lists-go DATA_DIR rename ID TITLE` updates the title and its sync register in one transaction. The Rust CLI reads the result back; the Go writer rejects other schema versions without changing the title. Use the experiment only on disposable data: this path does not implement general edits or undo.
 
 ## Rust artifact baseline

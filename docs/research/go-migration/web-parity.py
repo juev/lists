@@ -51,11 +51,32 @@ with ExitStack() as stack:
         assert a[:2] == b[:2], (path, a[:2], b[:2])
         assert (a[2].replace(b'0.8.10', b'go-experiment') if path == '/' else a[2]) == b[2], path
     print(f'PASS: status, selected headers and bytes match on {len(paths)} public routes')
-    expected = json.loads(read(old, '/api/tasks?scope=all')[2])
-    assert expected and all(len(row) == 23 for row in expected)
-    assert all(any(row[key] for row in expected) for key in ('notes', 'repeat', 'subtasks', 'attachments', 'tags'))
-    actual = json.loads(subprocess.check_output([go_cli, data, 'list-json'], timeout=5))
-    assert len(actual) == len(expected), (len(actual), len(expected))
-    for got, want in zip(actual, expected, strict=True):
-        assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True), (got, want)
-    print(f'PASS: Go matches all 23 Rust API fields in order on {len(expected)} tasks')
+
+    def compare(scope, *args):
+        expected = json.loads(read(old, f'/api/tasks?scope={scope}')[2])
+        assert expected and all(len(row) == 23 for row in expected)
+        actual = json.loads(subprocess.check_output([go_cli, data, 'list-json', *args], timeout=5))
+        assert len(actual) == len(expected), (scope, len(actual), len(expected))
+        for got, want in zip(actual, expected, strict=True):
+            assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True), (scope, got, want)
+        print(f'PASS: Go matches all 23 Rust API fields in order on {len(expected)} {scope} tasks')
+        return expected
+
+    rows = compare('all')
+    assert all(any(row[key] for row in rows) for key in ('notes', 'repeat', 'subtasks', 'attachments', 'tags'))
+
+    def call(op, **args):
+        req = urllib.request.Request(f'http://{old}/api/call', json.dumps(dict(op=op, **args)).encode(),
+                                     {'Content-Type': 'application/json', 'X-Lists': '1'})
+        with urllib.request.urlopen(req, timeout=3) as reply:
+            return json.load(reply)
+
+    repeating = next(row for row in rows if row['repeat'] and row['due'])
+    call('complete', id=repeating['id'])
+    skipped = call('quickAdd', text='Completed parity: declined', scope='inbox')
+    call('wontDo', id=skipped['id'])
+    rows = json.loads(read(old, '/api/tasks?scope=completed')[2])
+    assert any(row['log'] and row['undoable'] for row in rows), rows
+    assert any(row['id'] == skipped['id'] and row['wont'] for row in rows), rows
+    assert any(row['done'] and not row['log'] and not row['wont'] for row in rows), rows
+    compare('completed', 'completed')
