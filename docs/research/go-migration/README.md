@@ -79,7 +79,7 @@ A mixed-client test also creates and annotates a task through Go, uses the origi
 
 `export-json [LIST_ID]` and `export-markdown [LIST_ID]` emit the Lists v1 JSON interchange and human-readable Markdown formats. The Rust oracle compares all values, JSON types and array order (full store and Inbox) and Markdown body bytes (full store, Inbox and an absent list). Only the generation minute/date is normalized. This does not yet import JSON or render/edit Markdown notes.
 
-`list-json filter:ID` reads the saved specification and matches the Rust HTTP task projection for open and completed results, tag and list constraints, priority and Cyrillic terms split between title and notes. A deleted filter is rejected. This covers reading the result, not creating or editing filters; Unicode special-case folding beyond the fixture has not been compared.
+`list-json filter:ID` reads the saved specification and matches the Rust HTTP task projection for open and completed results, tag and list constraints, priority and Cyrillic terms split between title and notes. `filter-add`, `filter-edit` and `filter-delete` write the matching registers and projection. The live oracle reads Go-created and Go-deleted filters through Rust and checks that a no-op edit leaves the stamp unchanged. Unicode special-case folding beyond the fixture has not been compared.
 
 ## Rust artifact baseline
 

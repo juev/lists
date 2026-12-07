@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -123,32 +124,43 @@ type filterSpec struct {
 }
 
 func decodeFilter(raw string) filterSpec {
+	f, _ := parseFilter(raw)
+	return f
+}
+
+func parseFilter(raw string) (filterSpec, bool) {
 	defaults := filterSpec{Due: dueWindow{Kind: "any"}, MinPriority: "none", Status: "open"}
 	f := defaults
-	if json.Unmarshal([]byte(raw), &f) != nil {
-		return defaults
+	if !strings.HasPrefix(strings.TrimSpace(raw), "{") || json.Unmarshal([]byte(raw), &f) != nil {
+		return defaults, false
 	}
 	switch f.Due.Kind {
 	case "any", "overdue", "today", "nodate":
 		f.Due.Days = nil
 	case "next":
 		if f.Due.Days == nil {
-			return defaults
+			return defaults, false
 		}
 	default:
-		return defaults
+		return defaults, false
 	}
 	switch f.Status {
 	case "open", "done", "wont", "all":
 	default:
-		return defaults
+		return defaults, false
 	}
 	switch f.MinPriority {
 	case "none", "low", "medium", "high":
 	default:
-		return defaults
+		return defaults, false
 	}
-	return f
+	if len(f.ListIDs) == 0 {
+		f.ListIDs = nil
+	}
+	if len(f.Tags) == 0 {
+		f.Tags = nil
+	}
+	return f, true
 }
 
 func exportFilters(ctx context.Context, q taskQuerier) ([]map[string]any, error) {

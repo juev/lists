@@ -155,7 +155,10 @@ func materializeRestored(ctx context.Context, tx *sql.Tx, kind, id string) error
 		}
 		return materializeTask(ctx, tx, id)
 	}
-	if kind != "list" && kind != "filter" && kind != "attachment" {
+	if kind == "filter" {
+		return materializeFilter(ctx, tx, id)
+	}
+	if kind != "list" && kind != "attachment" {
 		return nil
 	}
 	f, err := loadFields(ctx, tx, kind, id)
@@ -171,13 +174,7 @@ func materializeRestored(ctx context.Context, tx *sql.Tx, kind, id string) error
 		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO lists (id,name,color,icon,sort,show_done,default_priority,default_due,pos,archived,deleted)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, f.text("name"), f.text("color"), f.text("icon"), sort, f.flag("show_done"), f.integer("default_priority"),
 			f.flag("default_due"), f.text("pos"), id != "inbox" && f.flag("archived"), id != "inbox" && f.flag("deleted"))
-	case "filter":
-		spec := f.object("spec")
-		if spec == "" {
-			spec = "{}"
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO filters(id,name,spec,pos,deleted) VALUES (?,?,?,?,?)`,
-			id, f.text("name"), spec, f.text("pos"), f.flag("deleted"))
+
 	case "attachment":
 		digest := f.text("sha256")
 		if _, err := blobPath(digest); err != nil {

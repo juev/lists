@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -213,3 +214,29 @@ with ExitStack() as stack:
     call('deleteFilter', id=ident)
     fail = subprocess.run([go_cli, data, 'list-json', scope], capture_output=True, env={'TZ': 'UTC'}, timeout=5)
     assert fail.returncode != 0 and not fail.stdout and b'not found' in fail.stderr
+
+    def go_mutation(*args):
+        return subprocess.check_output([go_cli, data, *args], env={'TZ': 'UTC'}, timeout=5).decode().strip()
+
+    malformed = subprocess.run([go_cli, data, 'filter-add', 'Invalid', '{"status":"invalid"}'],
+                               env={'TZ': 'UTC'}, capture_output=True, timeout=5)
+    assert malformed.returncode != 0 and b'invalid filter specification' in malformed.stderr
+    ident = go_mutation('filter-add', '  Go-created filter  ', json.dumps(dict(spec, status='done')))
+    uuid.UUID(ident)
+    actual = f'filter:{ident}'
+    assert [row['id'] for row in compare(actual, actual)] == [matching['id']]
+    go_mutation('filter-edit', ident, 'Go-edited filter', json.dumps(dict(spec, status='all')))
+    with closing(sqlite3.connect(data / 'lists.sqlite')) as db:
+        stamp, = db.execute("SELECT max(stamp) FROM fields WHERE kind='filter' AND id=?", (ident,)).fetchone()
+    go_mutation('filter-edit', ident, 'Go-edited filter', json.dumps(dict(spec, status='all')))
+    with closing(sqlite3.connect(data / 'lists.sqlite')) as db:
+        current, = db.execute("SELECT max(stamp) FROM fields WHERE kind='filter' AND id=?", (ident,)).fetchone()
+        assert current == stamp
+        name, = db.execute('SELECT name FROM filters WHERE id=?', (ident,)).fetchone()
+        assert name == 'Go-edited filter'
+    go_mutation('filter-delete', ident)
+    try:
+        read(old, f'/api/tasks?scope={actual}')
+        raise AssertionError('Rust still sees a Go-deleted filter')
+    except urllib.error.HTTPError as error:
+        assert error.code == 404, error.code

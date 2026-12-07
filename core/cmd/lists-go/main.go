@@ -65,6 +65,29 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 }
 
 func run(ctx context.Context, out io.Writer, args []string) error {
+	if (len(args) == 4 && args[1] == "filter-add") || (len(args) == 5 && args[1] == "filter-edit" && args[2] != "") ||
+		(len(args) == 3 && args[1] == "filter-delete") {
+		db, err := openDatabase(args[0], "rw")
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		now := time.Now()
+		switch args[1] {
+		case "filter-edit":
+			_, err = store.SaveFilter(ctx, db, args[2], args[3], args[4], now)
+			return err
+		case "filter-delete":
+			return store.DeleteFilter(ctx, db, args[2], now)
+		default:
+			id, err := store.SaveFilter(ctx, db, "", args[2], args[3], now)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(out, id)
+			return err
+		}
+	}
 	if (len(args) == 2 || len(args) == 3) && (args[1] == "export-json" || args[1] == "export-markdown") {
 		root, err := os.OpenRoot(args[0])
 		if err != nil {
@@ -157,7 +180,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID]")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {
