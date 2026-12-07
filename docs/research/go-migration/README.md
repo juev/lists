@@ -5,6 +5,7 @@ Tracker: [#505](https://github.com/juev/lists/issues/505). This is an experiment
 ## Current findings
 
 - **Clock port:** `core/internal/hlc` implements the Rust hybrid logical clock and its canonical string validation. The Go tests cover exact stamps, time moving backward, observing another device, the counter carry, and rejecting noncanonical wire values. The original four Rust clock tests also passed. Nothing calls the Go clock from a shipped client yet.
+- **Manual sorting:** `core/internal/ordering` generates the legacy fractional keys. Tests cover known exact keys and 1,000 repeated insertions in each direction. A malformed upper bound is treated as unbounded; this does not change valid keys. The original Rust ordering tests also passed.
 - **SQLite on Linux amd64:** the test with `github.com/ncruces/go-sqlite3 v0.38.2` ran under Go 1.27.0 with `CGO_ENABLED=0`. It opens a disposable copy of the real Rust demo database, checks schema and integrity, writes one probe key, verifies visibility and writer contention across two WAL connections, and reopens the database with the original Rust `lists list`. The task list is unchanged. This proves file-level interoperability for that write, not application-level task mutations, mixed-process locks, attachments or Android/macOS driver support.
 - **Android binding:** Go 1.27.0 rejects `GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -buildmode=c-shared` and rejects a native `android/amd64` executable for lack of external cgo linking. The default `android/arm64` executable probe failed in the linker, while an explicit `-buildmode=pie` produced an AArch64 PIE with `CGO_ENABLED=0` in its build info. A PIE is not a JNI shared library, and device execution/packaging was not tested. The macOS executable cross-links; `-buildmode=c-archive` emitted an archive with a missing `runtime/cgo` diagnostic, not a verified Swift-callable library. Do not infer a working app bridge from any of these linker probes.
 
@@ -53,6 +54,22 @@ APK and DMG are the actual files downloaded from the [non-publishing release reh
 | Linux amd64 `lists-web`, local glibc release build (not Docker) | 7,685,736 |
 
 No equivalent Go artifacts yet. Measure the native binary members separately from compressed packages. For Linux compare matching architecture, release/strip flags and runtime packaging; do not compare a host-glibc build with an image's static musl binary as if they were the same baseline. Capture build timings with matched runners and cold/warm caches; the existing GitHub CI timings describe historical runs, not a controlled comparison.
+
+### Go web precursor (not feature-equivalent)
+
+`web/src` now serves the existing embedded browser assets and `/healthz`, with a standalone `healthcheck` command. It listens only on loopback and does not expose unported API routes. On Linux amd64 the actual binary served the HTML and service worker with their expected headers, and the health command succeeded only while the server answered. The arm64 target was cross-built, not run. The Go binaries contain no SQLite, authentication, sync or data API yet; these sizes are a progress observation, not a Rust/Go comparison.
+
+| Go Linux target | Raw preview binary bytes |
+| --- | ---: |
+| amd64 | 6,529,184 |
+| arm64 | 6,095,008 |
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$scratch/lists-web-preview" ./web/src
+LISTS_WEB_LISTEN=127.0.0.1:8080 "$scratch/lists-web-preview"
+# In another shell:
+LISTS_WEB_LISTEN=127.0.0.1:8080 "$scratch/lists-web-preview" healthcheck
+```
 
 ## Reproduce the first checkpoint
 
@@ -127,9 +144,9 @@ PY
 | Existing contract | Current Go evidence | Remaining acceptance |
 | --- | --- | --- |
 | SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Schema 2 fixture, two connections, and one Go/WASM rename with Rust readback on Linux | Wider task writes, concurrent Rust/Go writers, downgrade, native filesystem/WAL, ZIP backup/restore |
-| Field clocks and conflict merge (`docs/specs/sync.md`) | Clock and stamp validation unit tests | Register merge, delete/tombstone semantics, undo, ordering and mixed-client convergence |
+| Field clocks and conflict merge (`docs/specs/sync.md`) | Clock, stamp validation and fractional ordering keys | Register merge, delete/tombstone semantics, undo, and mixed-client convergence |
 | Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Not ported | Preserve existing fixtures, UI behaviour and data/offset formats |
 | Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext JSONL/snapshot codec; Rust peer readback of a Go-encoded log | Port transport, cursors, conflict handling, snapshots and encryption; run old/new in both directions, including passphrase, attachments and CalDAV client edits |
-| Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | Linker probes and a Linux WASM host-backed SQLite round trip | Validate host boundary inside both apps; keep UI, platform integrations and offline operation; deliver native and container artifacts without Rust or cgo; verify auth, API, push and PWA |
+| Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | Runtime probes, Linux WASM host-backed SQLite round trip, Go web assets and health endpoint | Validate host boundary inside both apps; keep UI, platform integrations and offline operation; deliver native and container artifacts without Rust or cgo; verify auth, API, push and PWA behaviour |
 
 The next native gate is one end-to-end offline task edit in both real wrappers with a cgo-free bridge. Do not sacrifice an ABI, native app behaviour, or support for existing data to obtain a candidate that looks smaller.

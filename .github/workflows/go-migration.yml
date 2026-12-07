@@ -8,6 +8,7 @@ on:
       - core/cmd/wasm-probe/**
       - core/internal/**
       - docs/research/go-migration/**
+      - web/src/**
 permissions:
   contents: read
 env:
@@ -15,6 +16,27 @@ env:
   CGO_ENABLED: '0'
 
 jobs:
+  linux:
+    name: Linux Go and Rust interop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the Go port against Rust examples
+        run: |
+          rustup toolchain install
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          cargo build --locked --manifest-path core/Cargo.toml --example demo --example lists
+          export LISTS_RUST_READER="$CARGO_TARGET_DIR/debug/examples/lists"
+          export LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo"
+          go test -count=1 -v ./...
+          go vet ./...
   macos:
     name: macOS system WebKit
     runs-on: macos-latest
