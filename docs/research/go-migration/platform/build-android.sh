@@ -8,7 +8,7 @@ jar="$sdk/platforms/android-36/android.jar"
 mkdir -p "$out"/assets "$out"/classes "$out"/dex
 cp "$out/probe.html" "$out/assets/"
 "$tools/aapt2" link -I "$jar" --manifest "$platform/AndroidManifest.xml" -A "$out/assets" -o "$out/unsigned.apk"
-javac -encoding UTF-8 --release 17 -classpath "$jar" -d "$out/classes" "$platform/Probe.java"
+javac -encoding UTF-8 --release 17 -classpath "$jar" -d "$out/classes" "$platform/Probe.java" "$platform/Runner.java"
 "$tools/d8" --lib "$jar" --min-api 26 --output "$out/dex" "$out/classes"/org/evsyukov/lists/wasmprobe/*.class
 (cd "$out/dex" && zip -q "$out/unsigned.apk" classes.dex)
 "$tools/zipalign" -f 4 "$out/unsigned.apk" "$out/aligned.apk"

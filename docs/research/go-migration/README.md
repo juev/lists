@@ -25,16 +25,21 @@ The direct guest uses the default VFS of `ncruces/go-sqlite3 v0.38.2`; its `vfs/
 
 On Linux, two Rust `lists` clients converged on the Rust demo database using a temporary shared folder. The Go/WASM host renamed the existing task in device A offline. Device B's view was still unchanged before syncing. The Rust clients then pushed and pulled exactly one change, and their complete task-list projections matched the expected rename with all other rows unchanged. This is an interoperability check for the Go-produced register, not evidence of a Go sync transport, encryption, or CalDAV.
 
+The independent `core/internal/syncwire` port reads plaintext v1/v2 JSONL and gzip snapshots, and encodes plaintext JSONL. `TestRustFolderWire` consumes the actual Rust-generated export, writes a one-change v2 log with Go under a separate device identity, and verifies a Rust peer pulls it and displays only the new title. Tests also reject truncated gzip, missing newlines, unmatched counts, bad JSON and unknown versions. The test publishes into a disposable folder; the Go codec has no storage transport, cursor management, encryption, or automatic log publication.
+
 Run after building the Rust examples as shown below:
 
 ```sh
 bash docs/research/go-migration/sync-readback.sh \
     "$CARGO_TARGET_DIR/debug/examples/lists" "$CARGO_TARGET_DIR/debug/examples/demo"
+CGO_ENABLED=0 LISTS_RUST_READER="$CARGO_TARGET_DIR/debug/examples/lists" \
+  LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo" \
+  go test -count=1 -v ./core/internal/syncwire
 ```
 
 ### System WebViews
 
-The branch-only workflow builds `core/cmd/wasm-probe` for `js/wasm` and embeds it in an offline page. The page calls the Go clock and tests a Unicode title, counter carry, invalid input and an empty title. It works in Node as a local control. [First platform run](https://github.com/juev/lists/actions/runs/47814138556): macOS WKWebView passed; Android failed before checkout because of an invalid action SHA, not a WebView failure. A separate APK and macOS window intentionally exercise the runtime only: neither verifies an actual Lists build, native database access, UI actions or the macOS App Group. The raw JS/WASM module measured 2,480,377 bytes on Linux with Go 1.27.0, excluding its loader and OS runtime.
+The branch-only workflow builds `core/cmd/wasm-probe` for `js/wasm` and embeds it in an offline page. The page calls the Go clock and tests a Unicode title, counter carry, invalid input and an empty title. It works in Node as a local control. macOS WKWebView passed in the [first](https://github.com/juev/lists/actions/runs/47814138556) and [second](https://github.com/juev/lists/actions/runs/47814403049) runs. The first Android run failed before checkout because of an invalid action SHA; the second installed the APK but did not launch instrumentation because the shell interpreted a `$` in its class name. A separate APK and macOS window intentionally exercise the runtime only: neither verifies an actual Lists build, native database access, UI actions or the macOS App Group. The raw JS/WASM module measured 2,480,377 bytes on Linux with Go 1.27.0, excluding its loader and OS runtime.
 
 ## Rust artifact baseline
 
@@ -124,7 +129,7 @@ PY
 | SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Schema 2 fixture, two connections, and one Go/WASM rename with Rust readback on Linux | Wider task writes, concurrent Rust/Go writers, downgrade, native filesystem/WAL, ZIP backup/restore |
 | Field clocks and conflict merge (`docs/specs/sync.md`) | Clock and stamp validation unit tests | Register merge, delete/tombstone semantics, undo, ordering and mixed-client convergence |
 | Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Not ported | Preserve existing fixtures, UI behaviour and data/offset formats |
-| Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Not ported | Run old/new in both directions, including passphrase, attachments and CalDAV client edits |
+| Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext JSONL/snapshot codec; Rust peer readback of a Go-encoded log | Port transport, cursors, conflict handling, snapshots and encryption; run old/new in both directions, including passphrase, attachments and CalDAV client edits |
 | Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | Linker probes and a Linux WASM host-backed SQLite round trip | Validate host boundary inside both apps; keep UI, platform integrations and offline operation; deliver native and container artifacts without Rust or cgo; verify auth, API, push and PWA |
 
 The next native gate is one end-to-end offline task edit in both real wrappers with a cgo-free bridge. Do not sacrifice an ABI, native app behaviour, or support for existing data to obtain a candidate that looks smaller.

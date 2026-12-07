@@ -3,5 +3,5 @@
     <application android:label="Lists WASM experiment" android:debuggable="true">
         <activity android:name=".Probe" android:exported="false" />
     </application>
-    <instrumentation android:name=".Probe$Runner" android:targetPackage="org.evsyukov.lists.wasmprobe" />
+    <instrumentation android:name=".Runner" android:targetPackage="org.evsyukov.lists.wasmprobe" />
 </manifest>
