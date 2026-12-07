@@ -7,6 +7,7 @@ on:
       - go.mod
       - go.sum
       - core/cmd/**
+      - core/examples/**
       - core/internal/**
       - docs/research/go-migration/**
       - web/src/**
