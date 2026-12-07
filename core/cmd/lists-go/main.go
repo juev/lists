@@ -63,6 +63,9 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 }
 
 func run(ctx context.Context, out io.Writer, args []string) error {
+	if (len(args) == 3 && args[1] == "files-json") || (len(args) == 4 && args[1] == "file") {
+		return attachment(ctx, out, args)
+	}
 	if len(args) == 2 && (args[1] == "list" || args[1] == "list-json") {
 		return list(ctx, out, args[0], args[1])
 	}
@@ -116,7 +119,33 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID")
+}
+
+func attachment(ctx context.Context, out io.Writer, args []string) error {
+	root, err := os.OpenRoot(args[0])
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	db, err := openDatabase(root.Name(), "ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if args[1] == "files-json" {
+		files, err := store.Attachments(ctx, db, root, args[2])
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(files)
+	}
+	file, err := store.OpenAttachment(ctx, db, root, args[2], args[3])
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, file)
+	return errors.Join(err, file.Close())
 }
 
 func main() {

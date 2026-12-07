@@ -69,6 +69,8 @@ The same live comparison covers `list-json wontdo`, `trash`, `upcoming`, and `pr
 
 A mixed-client test also creates and annotates a task through Go, uses the original Rust folder transport to deliver it exactly once to a second database, and reads the second Rust device's reply in Go. This proves register and materialization compatibility through Rust sync, not a Go sync engine.
 
+`files-json TASK_ID` reads attachment metadata, including presence and type inference for extensionless files, and `file TASK_ID ATTACHMENT_ID` streams blob bytes from the local data directory. Tests use an original Rust attachment and a Rust-imported extensionless JPEG signature, and reject a mismatched task, invalid digest and symlink outside the blob tree. This does not add attachments or fetch missing content.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
