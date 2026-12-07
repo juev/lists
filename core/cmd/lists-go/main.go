@@ -45,6 +45,8 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 		tasks, err = store.UpcomingTasks(ctx, db, time.Now())
 	case "project":
 		tasks, err = store.ProjectTasks(ctx, db, time.Now(), id)
+	case "filter":
+		tasks, err = store.FilterTasks(ctx, db, time.Now(), id)
 	default:
 		tasks, err = store.AllTasks(ctx, db, time.Now())
 	}
@@ -110,7 +112,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		case "completed", "wontdo", "trash", "upcoming":
 			return list(ctx, out, args[0], args[2])
 		}
-		if id, ok := strings.CutPrefix(args[2], "project:"); ok && id != "" {
+		if prefix, id, ok := strings.Cut(args[2], ":"); ok && id != "" && (prefix == "project" || prefix == "filter") {
 			return list(ctx, out, args[0], args[2])
 		}
 	}
@@ -155,7 +157,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID]")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID]")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {

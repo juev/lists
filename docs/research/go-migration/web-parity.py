@@ -194,3 +194,22 @@ with ExitStack() as stack:
     assert declined['done'] and declined['wont']
     assert skipped['id'] in {row['id'] for row in compare('wontdo', 'wontdo')}
     print('PASS: Rust reads Go completion and decline, including subtree completion')
+
+    matching = call('quickAdd', text='Фильтр: Отчёт', scope='inbox')
+    other = call('quickAdd', text='Фильтр: Отчёт без тега', scope='inbox')
+    for item in (matching, other):
+        call('setNotes', id=item['id'], value='СВЕРКА')
+        call('setDue', id=item['id'], value='2099-03-01')
+        call('setPriority', id=item['id'], value=3)
+    call('addTag', id=matching['id'], value='проверка')
+    spec = {'status': 'open', 'list_ids': ['inbox'], 'tags': [' #ПРОВЕРКА '],
+            'min_priority': 'high', 'text': 'ОТЧЁТ сверка'}
+    ident = call('createFilter', name='Go parity criteria', spec=spec)['id']
+    scope = f'filter:{ident}'
+    assert [row['id'] for row in compare(scope, scope)] == [matching['id']]
+    call('complete', id=matching['id'])
+    call('updateFilter', id=ident, name='Go parity criteria', spec=dict(spec, status='done'))
+    assert [row['id'] for row in compare(scope, scope)] == [matching['id']]
+    call('deleteFilter', id=ident)
+    fail = subprocess.run([go_cli, data, 'list-json', scope], capture_output=True, env={'TZ': 'UTC'}, timeout=5)
+    assert fail.returncode != 0 and not fail.stdout and b'not found' in fail.stderr

@@ -36,13 +36,20 @@ func queryActiveTasks(ctx context.Context, db *sql.DB, now time.Time, tail strin
 		return nil, err
 	}
 	defer tx.Rollback()
-	var setting string
-	err = tx.QueryRowContext(ctx, `SELECT value FROM fields WHERE kind='settings' AND id='app' AND field='keep_done'`).Scan(&setting)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	window, err := taskCompletionWindow(ctx, tx, now)
+	if err != nil {
 		return nil, err
 	}
-	window := completionWindow(setting, now)
 	return queryTasks(ctx, tx, tail, append([]any{window[0], window[1], window[2], window[3]}, args...)...)
+}
+
+func taskCompletionWindow(ctx context.Context, tx *sql.Tx, now time.Time) ([4]string, error) {
+	var setting string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM fields WHERE kind='settings' AND id='app' AND field='keep_done'`).Scan(&setting)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return [4]string{}, err
+	}
+	return completionWindow(setting, now), nil
 }
 
 func completionWindow(setting string, now time.Time) [4]string {
