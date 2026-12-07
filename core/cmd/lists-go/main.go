@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,22 +75,34 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 			return list(ctx, out, args[0], args[2])
 		}
 	}
-	if len(args) == 3 && (args[1] == "complete" || args[1] == "wont-do" || args[1] == "undo-close") {
+	if len(args) == 3 && (args[1] == "complete" || args[1] == "wont-do" || args[1] == "undo-close" || args[1] == "delete" || args[1] == "restore") {
 		db, err := openDatabase(args[0], "rw")
 		if err != nil {
 			return err
 		}
-		if args[1] == "undo-close" {
+		switch args[1] {
+		case "undo-close":
 			return errors.Join(store.UndoCloseTask(ctx, db, args[2], time.Now()), db.Close())
+		case "delete", "restore":
+			return errors.Join(store.SetTaskDeleted(ctx, db, args[2], args[1] == "delete", time.Now()), db.Close())
 		}
 		return errors.Join(store.CompleteTask(ctx, db, args[2], args[1] == "wont-do", time.Now()), db.Close())
 	}
-	if len(args) == 4 && (args[1] == "rename" || args[1] == "note" || args[1] == "add") {
+	if len(args) == 4 && (args[1] == "rename" || args[1] == "note" || args[1] == "add" || args[1] == "start" || args[1] == "due" || args[1] == "priority") {
 		db, err := openDatabase(args[0], "rw")
 		if err != nil {
 			return err
 		}
-		if args[1] == "add" {
+		switch args[1] {
+		case "start", "due":
+			return errors.Join(store.SetTaskDate(ctx, db, args[2], args[1], args[3], time.Now()), db.Close())
+		case "priority":
+			priority, err := strconv.Atoi(args[3])
+			if err != nil {
+				return errors.Join(errors.New("invalid priority"), db.Close())
+			}
+			return errors.Join(store.SetTaskPriority(ctx, db, args[2], priority, time.Now()), db.Close())
+		case "add":
 			id, err := store.CreateTask(ctx, db, args[2], args[3], time.Now())
 			if err := errors.Join(err, db.Close()); err != nil {
 				return err
@@ -103,7 +116,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N")
 }
 
 func main() {

@@ -19,27 +19,56 @@ func RenameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time
 	if title == "" || !utf8.ValidString(title) {
 		return errors.New("invalid title")
 	}
-	return setTaskText(ctx, db, id, "title", title, now)
+	return setTaskField(ctx, db, id, "title", title, now)
 }
 
 func SetTaskNotes(ctx context.Context, db *sql.DB, id, notes string, now time.Time) error {
 	if !utf8.ValidString(notes) {
 		return errors.New("invalid notes")
 	}
-	return setTaskText(ctx, db, id, "notes", notes, now)
+	return setTaskField(ctx, db, id, "notes", notes, now)
 }
 
-func setTaskText(ctx context.Context, db *sql.DB, id, field, text string, now time.Time) error {
+func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, now time.Time) error {
+	return setTaskField(ctx, db, id, "deleted", deleted, now)
+}
+
+func SetTaskDate(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
+	if field != "start" && field != "due" {
+		return errors.New("invalid task date field")
+	}
+	if value == "" {
+		return setTaskField(ctx, db, id, field, nil, now)
+	}
+	layout := dateLayout
+	if len(value) > len(dateLayout) {
+		layout = "2006-01-02T15:04"
+	}
+	date, err := time.Parse(layout, value)
+	if err != nil || date.Format(layout) != value {
+		return errors.New("invalid task date")
+	}
+	return setTaskField(ctx, db, id, field, value, now)
+}
+
+func SetTaskPriority(ctx context.Context, db *sql.DB, id string, priority int, now time.Time) error {
+	if priority < 0 || priority > 3 {
+		return errors.New("invalid priority")
+	}
+	return setTaskField(ctx, db, id, "priority", priority, now)
+}
+
+func setTaskField(ctx context.Context, db *sql.DB, id, field string, value any, now time.Time) error {
 	return writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
 		var subtask bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
 			return nil, err
 		}
-		if field == "notes" && subtask {
+		if field != "title" && field != "deleted" && subtask {
 			return nil, errors.New("a subtask has a title only")
 		}
-		return []taskField{{field, text}}, nil
+		return []taskField{{field, value}}, nil
 	})
 }
 

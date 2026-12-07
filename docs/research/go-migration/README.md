@@ -65,6 +65,8 @@ The same live comparison covers `list-json wontdo`, `trash`, `upcoming`, and `pr
 
 `complete ID` and `wont-do ID` close tasks and their open descendants atomically when no next occurrence exists. The live Rust API reads back both outcomes; already-closed descendants and stamps on repeated ordinary completion stay unchanged. When a recurrence advances, Go updates the active task and writes the occurrence's deterministic UUIDv5 record and undo data in the same transaction. Either Rust or Go (`undo-close ID`) can undo the other implementation's counted daily completion, restoring the due date, remaining count and a previously declined subtask. The Go command also undoes ordinary completion without reopening an independently closed subtask, and does not overwrite a changed due date when asked to undo a stale occurrence. Go calendar tests cover day/week/month/year schedules, completion anchors, count and until limits, leap days, missing fifth weekdays and date overflow. This does not implement the general in-session action history.
 
+`delete ID` and `restore ID` toggle the task's synced deletion mark and rebuild effective visibility without purging data. `start ID DATE`, `due ID DATE`, and `priority ID N` write dates and priority; empty date arguments clear the field. The integration driver reads the changes through Rust, including rejection of invalid calendar values and out-of-range priority without changing the task.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.

@@ -86,11 +86,27 @@ with ExitStack() as stack:
     assert skipped['id'] in {row['id'] for row in declined} and all(row['wont'] for row in declined)
 
     trashed = [call('quickAdd', text=f'Trash parity: {title}', scope='inbox') for title in ('z', 'a')]
-    for row in trashed:
-        call('delete', id=row['id'])
+    call('delete', id=trashed[0]['id'])
+    subprocess.run([go_cli, data, 'delete', trashed[1]['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
     rows = compare('trash', 'trash')
     ids = [row['id'] for row in rows if row['id'] in {task['id'] for task in trashed}]
     assert ids == [task['id'] for task in reversed(trashed)] and all(row['deleted'] for row in rows)
+    subprocess.run([go_cli, data, 'restore', trashed[1]['id']], check=True, env={'TZ': 'UTC'}, timeout=5)
+    assert [row['id'] for row in compare('trash', 'trash')] == [trashed[0]['id']]
+    restored = [row for row in compare('all') if row['id'] == trashed[1]['id']]
+    assert len(restored) == 1 and not restored[0]['deleted']
+    restored_id = restored[0]['id']
+    for command, value in (('start', '2099-03-03'), ('due', '2099-03-04T09:15'), ('priority', '3')):
+        subprocess.run([go_cli, data, command, restored_id, value], check=True, env={'TZ': 'UTC'}, timeout=5)
+    updated = next(row for row in compare('all') if row['id'] == restored_id)
+    assert (updated['start'], updated['due'], updated['priority']) == ('2099-03-03', '2099-03-04T09:15', 3)
+    for command, bad in (('due', '2099-02-30'), ('start', '2099-03-03T24:00'), ('priority', '4')):
+        result = subprocess.run([go_cli, data, command, restored_id, bad], capture_output=True,
+                                env={'TZ': 'UTC'}, timeout=5)
+        assert result.returncode != 0 and b'invalid' in result.stderr
+    assert next(row for row in compare('all') if row['id'] == restored_id) == updated
+    subprocess.run([go_cli, data, 'due', restored_id, ''], check=True, env={'TZ': 'UTC'}, timeout=5)
+    assert next(row for row in compare('all') if row['id'] == restored_id)['due'] is None
 
     project = call('quickAdd', text='Upcoming parity: project', scope='inbox')
     call('setProject', id=project['id'], value=True)
