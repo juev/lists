@@ -9,6 +9,7 @@ on:
       - core/cmd/**
       - core/examples/**
       - core/internal/**
+      - core/src/db.rs
       - docs/research/go-migration/**
       - web/src/**
       - apple/**

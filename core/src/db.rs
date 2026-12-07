@@ -63,78 +63,7 @@ impl Change {
 /// Entities whose derived rows must be rebuilt before the transaction commits.
 pub type Touched = BTreeSet<(String, String)>;
 
-const DERIVED_SCHEMA: &str = "
-        CREATE TABLE IF NOT EXISTS lists (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL DEFAULT '',
-            color TEXT NOT NULL DEFAULT '',
-            icon TEXT NOT NULL DEFAULT '',
-            sort TEXT NOT NULL DEFAULT 'manual',
-            show_done INTEGER NOT NULL DEFAULT 0,
-            default_priority INTEGER NOT NULL DEFAULT 0,
-            default_due INTEGER NOT NULL DEFAULT 0,
-            pos TEXT NOT NULL DEFAULT '',
-            archived INTEGER NOT NULL DEFAULT 0,
-            deleted INTEGER NOT NULL DEFAULT 0
-        ) WITHOUT ROWID;
-
-        CREATE TABLE IF NOT EXISTS tasks (
-            id TEXT PRIMARY KEY,
-            list_id TEXT NOT NULL DEFAULT 'inbox',
-            parent_id TEXT,
-            parent_stamp TEXT NOT NULL DEFAULT '',
-            title TEXT NOT NULL DEFAULT '',
-            notes TEXT NOT NULL DEFAULT '',
-            start TEXT,
-            due TEXT,
-            priority INTEGER NOT NULL DEFAULT 0,
-            repeat TEXT,
-            remind TEXT,
-            pos TEXT NOT NULL DEFAULT '',
-            done TEXT,
-            -- when `done` was written: the first twelve digits are milliseconds (R68)
-            done_stamp TEXT NOT NULL DEFAULT '',
-            -- closed without being done: the `wont` register equals `done` (S33)
-            wont INTEGER NOT NULL DEFAULT 0,
-            deleted INTEGER NOT NULL DEFAULT 0,
-            purged INTEGER NOT NULL DEFAULT 0,
-            log_of TEXT,
-            project INTEGER NOT NULL DEFAULT 0,
-            -- derived by rebuild_tree
-            eff_parent TEXT,
-            eff_list TEXT NOT NULL DEFAULT 'inbox',
-            eff_deleted INTEGER NOT NULL DEFAULT 0
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS tasks_parent ON tasks (eff_parent);
-        CREATE INDEX IF NOT EXISTS tasks_list ON tasks (eff_list);
-
-        CREATE TABLE IF NOT EXISTS task_tags (
-            task_id TEXT NOT NULL,
-            tag TEXT NOT NULL,
-            PRIMARY KEY (task_id, tag)
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS task_tags_tag ON task_tags (tag);
-
-        CREATE TABLE IF NOT EXISTS attachments (
-            id TEXT PRIMARY KEY,
-            task_id TEXT NOT NULL DEFAULT '',
-            name TEXT NOT NULL DEFAULT '',
-            mime TEXT NOT NULL DEFAULT '',
-            size INTEGER NOT NULL DEFAULT 0,
-            sha256 TEXT NOT NULL DEFAULT '',
-            deleted INTEGER NOT NULL DEFAULT 0
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS attachments_task ON attachments (task_id);
-
-        CREATE TABLE IF NOT EXISTS filters (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL DEFAULT '',
-            spec TEXT NOT NULL DEFAULT '{}',
-            pos TEXT NOT NULL DEFAULT '',
-            deleted INTEGER NOT NULL DEFAULT 0
-        ) WITHOUT ROWID;
-
-";
+const DERIVED_SCHEMA: &str = include_str!("../internal/store/schema_derived.sql");
 
 /// Adds a column to a table created by an earlier version.
 fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -150,52 +79,8 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Resul
 }
 
 pub fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA busy_timeout = 5000;
-
-        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-
-        CREATE TABLE IF NOT EXISTS fields (
-            kind  TEXT NOT NULL,
-            id    TEXT NOT NULL,
-            field TEXT NOT NULL,
-            value TEXT NOT NULL,
-            stamp TEXT NOT NULL,
-            dirty INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (kind, id, field)
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS fields_dirty ON fields (dirty) WHERE dirty = 1;
-
-        -- sync bookkeeping
-        CREATE TABLE IF NOT EXISTS peers (device TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY, body BLOB NOT NULL, changes INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS blobs_uploaded (sha256 TEXT PRIMARY KEY) WITHOUT ROWID;
-
-        -- S38: what this device held when it was told to put its data over the storage's
-        CREATE TABLE IF NOT EXISTS kept (
-            kind  TEXT NOT NULL,
-            id    TEXT NOT NULL,
-            field TEXT NOT NULL,
-            value TEXT NOT NULL,
-            PRIMARY KEY (kind, id, field)
-        ) WITHOUT ROWID;
-
-        -- CalDAV bookkeeping: what the server held when it was last read
-        CREATE TABLE IF NOT EXISTS caldav_calendars (href TEXT PRIMARY KEY, list_id TEXT NOT NULL, sent TEXT) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS caldav_items (
-            href TEXT PRIMARY KEY,
-            calendar TEXT NOT NULL,
-            uid TEXT NOT NULL,
-            etag TEXT NOT NULL,
-            raw TEXT NOT NULL
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS caldav_items_uid ON caldav_items (uid);
-
-        ",
-    )?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch(include_str!("../internal/store/schema_base.sql"))?;
     // The task's registers as they were when the object was last found to say the same (C17).
     add_column(conn, "caldav_items", "synced", "TEXT")?;
     // Why the object could not be read; such a row may have no task (C23).

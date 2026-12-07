@@ -85,6 +85,8 @@ Import and offline restore normalize legacy subtasks with stamped writes (R112):
 
 `list-json filter:ID` reads the saved specification and matches the Rust HTTP task projection for open and completed results, tag and list constraints, priority and Cyrillic terms split between title and notes. `filter-add`, `filter-edit` and `filter-delete` write the matching registers and projection. The live oracle reads Go-created and Go-deleted filters through Rust and checks that a no-op edit leaves the stamp unchanged. Unicode special-case folding beyond the fixture has not been compared.
 
+`init` creates an empty private store, Inbox and device identity with WAL enabled, without a Rust helper or overwriting an existing database. Both implementations use the shared SQL definitions. The initializer's Linux test compares 84 SQLite column/index declarations before Rust opens the database and verifies that Rust can read the Go-created task and keeps the device ID. This is fresh-store initialization, not a schema migration for older databases.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
