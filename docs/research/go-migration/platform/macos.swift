@@ -1,22 +1,43 @@
+#if DEBUG
 import AppKit
 import SQLite3
 import WebKit
 
-let page = URL(fileURLWithPath: CommandLine.arguments[1])
-let app = NSApplication.shared
-let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 240),
-                      styleMask: [.titled], backing: .buffered, defer: false)
-let config = WKWebViewConfiguration()
-config.websiteDataStore = .nonPersistent()
-let web = WKWebView(frame: window.contentView!.bounds, configuration: config)
-window.contentView = web
-web.loadFileURL(page, allowingReadAccessTo: page)
+@MainActor enum WasmMigrationProbe {
+    private struct ProbeError: Error { let reason: String }
 
-struct ProbeError: Error { let reason: String }
+    static func runIfAsked() {
+        guard let source = ProcessInfo.processInfo.environment["LISTS_DEBUG_WASM_PAGE"],
+              let folder = Storage.debugDirectory else { return }
+        let page = URL(fileURLWithPath: source)
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.loadFileURL(page, allowingReadAccessTo: page)
+        Timer.scheduledTimer(withTimeInterval: 45, repeats: false) { _ in
+            print("FAIL: Lists app did not finish the Go/WASM probe")
+            exit(1)
+        }
+        Task { @MainActor in
+            do {
+                while web.title != "PASS" {
+                    if let title = web.title, title.hasPrefix("FAIL:") { throw ProbeError(reason: title) }
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                let (id, title) = try await rename(web, path: folder.appendingPathComponent("lists.sqlite").path)
+                let store = try Storage.openStore()
+                guard try store.task(id: id).title == title else { throw ProbeError(reason: "Lists store missed the edit") }
+                print("PASS: macOS Lists store read the Go/WASM rename")
+                exit(0)
+            } catch {
+                print("FAIL: \(error)")
+                exit(1)
+            }
+        }
+    }
 
-@MainActor func rename() async throws {
+    private static func rename(_ web: WKWebView, path: String) async throws -> (String, String) {
     var db: OpaquePointer?
-    let path = CommandLine.arguments[2]
     let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
     defer { sqlite3_close(db) }
     guard rc == SQLITE_OK else { throw ProbeError(reason: "Cannot open fixture") }
@@ -64,30 +85,7 @@ struct ProbeError: Error { let reason: String }
     }
     try exec("COMMIT")
     try check(sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil) == SQLITE_OK)
-}
-
-let timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { timer in
-    guard let title = web.title else { return }
-    if title == "PASS" {
-        timer.invalidate()
-        Task { @MainActor in
-            do {
-                try await rename()
-                print("PASS: Go/WASM rename committed by macOS SQLite")
-                exit(0)
-            } catch {
-                print("FAIL: \(error)")
-                exit(1)
-            }
-        }
-    }
-    if title.hasPrefix("FAIL:") {
-        print(title)
-        exit(1)
+    return (id, values[0])
     }
 }
-let deadline = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { _ in
-    print("FAIL: WKWebView did not finish the probe")
-    exit(1)
-}
-withExtendedLifetime((timer, deadline, window, web)) { app.run() }
+#endif
