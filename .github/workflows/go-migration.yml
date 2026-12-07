@@ -6,7 +6,7 @@ on:
       - .github/workflows/go-migration.yml
       - go.mod
       - go.sum
-      - core/cmd/wasm-probe/**
+      - core/cmd/**
       - core/internal/**
       - docs/research/go-migration/**
       - web/src/**
