@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"os"
 	"os/exec"
@@ -9,6 +10,61 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestCLIInitializesFolderForRustWithoutReplacingVault(t *testing.T) {
+	reader := os.Getenv("LISTS_RUST_READER")
+	if reader == "" {
+		t.Skip("set LISTS_RUST_READER to the compiled Rust example")
+	}
+	ctx := t.Context()
+	legacy, candidate, remote := t.TempDir(), filepath.Join(t.TempDir(), "fresh"), t.TempDir()
+	goCLI := func(args ...string) {
+		t.Helper()
+		if err := run(ctx, io.Discard, args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	goCLI("folder-init", remote)
+	read := func(rel string) []byte {
+		t.Helper()
+		body, err := os.ReadFile(filepath.Join(remote, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	current := read("lists/vault.json")
+	moved := read("lists/v1/vault.json")
+	var v, m struct {
+		Format int    `json:"format"`
+		Vault  string `json:"vault"`
+	}
+	if json.Unmarshal(current, &v) != nil || json.Unmarshal(moved, &m) != nil || v.Format != 2 || m.Format != 3 || v.Vault == "" || m.Vault != v.Vault {
+		t.Fatalf("unexpected vault metadata: %+v / %+v", v, m)
+	}
+	goCLI(candidate, "init")
+	goCLI(candidate, "add", "inbox", "Started in Go")
+	goCLI(candidate, "folder-exchange", remote)
+	rust := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command(reader, append([]string{legacy}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("Rust %s: %v\n%s", args[0], err, out)
+		}
+		return string(out)
+	}
+	rust("folder", remote)
+	rust("sync")
+	if got := rust("list"); got != "inbox		Started in Go\n" {
+		t.Fatalf("Rust could not join Go storage: %s", got)
+	}
+	if err := run(ctx, io.Discard, []string{"folder-init", remote}); err == nil {
+		t.Fatal("folder-init accepted an existing vault")
+	}
+	if !bytes.Equal(current, read("lists/vault.json")) || !bytes.Equal(moved, read("lists/v1/vault.json")) {
+		t.Fatal("the existing vault was changed")
+	}
+}
 
 func TestCLIFolderExchangesRegistersWithRustAndRetriesFrozenLog(t *testing.T) {
 	reader := os.Getenv("LISTS_RUST_READER")

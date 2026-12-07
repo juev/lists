@@ -19,6 +19,33 @@ import (
 
 type ExchangeReport struct{ Pulled, Pushed int }
 
+// InitializeFolder creates a v2 vault without touching an existing Lists directory.
+func InitializeFolder(remote folder.Store, now time.Time) error {
+	if err := remote.Root.Mkdir("lists", 0700); err != nil {
+		return fmt.Errorf("create Lists vault: %w", err)
+	}
+	id := newTaskID(now)
+	for _, file := range []struct {
+		name   string
+		format int
+	}{{"lists/vault.json", 2}, {"lists/v1/vault.json", 3}} {
+		body := fmt.Appendf(nil, `{"format":%d,"vault":%q}`, file.format, id)
+		if err := remote.Publish(file.name, body); err != nil {
+			return err
+		}
+	}
+	for _, name := range []string{"lists", "."} {
+		dir, err := remote.Root.Open(name)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ExchangeFolder performs the register pass on an existing plaintext v2 folder.
 func ExchangeFolder(ctx context.Context, db *sql.DB, remote folder.Store, now time.Time) (ExchangeReport, error) {
 	vault, err := folderVault(remote)
