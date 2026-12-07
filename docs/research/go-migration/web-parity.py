@@ -27,7 +27,7 @@ with ExitStack() as stack:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             addr = f'127.0.0.1:{sock.getsockname()[1]}'
-        env = {'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
+        env = {'TZ': 'UTC', 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL)
 
         def stop():
@@ -55,7 +55,8 @@ with ExitStack() as stack:
     def compare(scope, *args):
         expected = json.loads(read(old, f'/api/tasks?scope={scope}')[2])
         assert expected and all(len(row) == 23 for row in expected)
-        actual = json.loads(subprocess.check_output([go_cli, data, 'list-json', *args], timeout=5))
+        actual = json.loads(subprocess.check_output([go_cli, data, 'list-json', *args],
+                                                    env={'TZ': 'UTC'}, timeout=5))
         assert len(actual) == len(expected), (scope, len(actual), len(expected))
         for got, want in zip(actual, expected, strict=True):
             assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True), (scope, got, want)
@@ -80,3 +81,34 @@ with ExitStack() as stack:
     assert any(row['id'] == skipped['id'] and row['wont'] for row in rows), rows
     assert any(row['done'] and not row['log'] and not row['wont'] for row in rows), rows
     compare('completed', 'completed')
+    declined = compare('wontdo', 'wontdo')
+    assert skipped['id'] in {row['id'] for row in declined} and all(row['wont'] for row in declined)
+
+    trashed = [call('quickAdd', text=f'Trash parity: {title}', scope='inbox') for title in ('z', 'a')]
+    for row in trashed:
+        call('delete', id=row['id'])
+    rows = compare('trash', 'trash')
+    ids = [row['id'] for row in rows if row['id'] in {task['id'] for task in trashed}]
+    assert ids == [task['id'] for task in reversed(trashed)] and all(row['deleted'] for row in rows)
+
+    project = call('quickAdd', text='Upcoming parity: project', scope='inbox')
+    call('setProject', id=project['id'], value=True)
+    call('setStart', id=project['id'], value='2099-03-01')
+    call('setDue', id=project['id'], value='2099-03-05')
+    child = call('addSubtask', parent=project['id'], title='Upcoming parity: child')
+    upcoming = compare('upcoming', 'upcoming')
+    row = next(row for row in upcoming if row['id'] == child['id'])
+    assert row['parentTitle'] == project['title'] and row['start'] is None and row['due'] is None
+    assert (row['effectiveStart'], row['effectiveDue']) == ('2099-03-01', '2099-03-05')
+    assert all(row['id'] != project['id'] for row in upcoming)
+
+    call('setKeepDone', value=300)
+    call('setDue', id=child['id'], value='2099-03-02')
+    call('setRepeat', id=child['id'], value={'freq': 'daily', 'interval': 1})
+    call('complete', id=child['id'])
+    scope = f"project:{project['id']}"
+    rows = compare(scope, scope)
+    assert any(row['log'] and row['undoable'] for row in rows)
+    assert any(row['id'] == child['id'] and row['due'] == '2099-03-03' for row in rows)
+    call('setKeepDone', value=0)
+    assert [row['id'] for row in compare(scope, scope)] == [child['id']]

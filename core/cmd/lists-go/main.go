@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/juev/lists/core/internal/store"
@@ -32,10 +33,18 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 		return err
 	}
 	defer db.Close()
+	mode, id, _ := strings.Cut(mode, ":")
 	var tasks []store.OpenTask
-	if mode == "completed" {
-		tasks, err = store.CompletedTasks(ctx, db)
-	} else {
+	switch mode {
+	case "completed", "wontdo":
+		tasks, err = store.CompletedTasks(ctx, db, mode == "wontdo")
+	case "trash":
+		tasks, err = store.TrashTasks(ctx, db)
+	case "upcoming":
+		tasks, err = store.UpcomingTasks(ctx, db, time.Now())
+	case "project":
+		tasks, err = store.ProjectTasks(ctx, db, time.Now(), id)
+	default:
 		tasks, err = store.AllTasks(ctx, db, time.Now())
 	}
 	if err != nil {
@@ -56,8 +65,14 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 	if len(args) == 2 && (args[1] == "list" || args[1] == "list-json") {
 		return list(ctx, out, args[0], args[1])
 	}
-	if len(args) == 3 && args[1] == "list-json" && args[2] == "completed" {
-		return list(ctx, out, args[0], args[2])
+	if len(args) == 3 && args[1] == "list-json" {
+		switch args[2] {
+		case "completed", "wontdo", "trash", "upcoming":
+			return list(ctx, out, args[0], args[2])
+		}
+		if id, ok := strings.CutPrefix(args[2], "project:"); ok && id != "" {
+			return list(ctx, out, args[0], args[2])
+		}
 	}
 	if len(args) == 4 && args[1] == "rename" {
 		db, err := openDatabase(args[0], "rw")
@@ -66,7 +81,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(store.RenameTask(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR list | list-json [completed] | rename ID TITLE")
+	return errors.New("usage: lists-go DATA_DIR list | list-json [completed|wontdo|trash|upcoming|project:ID] | rename ID TITLE")
 }
 
 func main() {

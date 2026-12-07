@@ -13,6 +13,24 @@ import (
 
 // AllTasks returns the task rows of the All scope at the supplied local time.
 func AllTasks(ctx context.Context, db *sql.DB, now time.Time) ([]OpenTask, error) {
+	return queryActiveTasks(ctx, db, now, allTaskTail)
+}
+
+func UpcomingTasks(ctx context.Context, db *sql.DB, now time.Time) ([]OpenTask, error) {
+	return queryActiveTasks(ctx, db, now, `WHERE t.eff_deleted=0 AND `+notArchived+`
+		AND NOT (t.project=1 AND t.eff_parent IS NULL)
+		AND ((t.done IS NULL AND t.log_of IS NULL) OR `+recentCompletion+`)
+		AND (substr(`+effectiveDate+`, 1, 10)>?5 OR substr(`+effectiveStart+`, 1, 10)>?5)
+		ORDER BY `+effectiveDate+`, t.priority DESC, t.pos, t.id`, now.Format("2006-01-02"))
+}
+
+func ProjectTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]OpenTask, error) {
+	return queryActiveTasks(ctx, db, now, `WHERE (t.eff_parent=?5 AND t.deleted=0 AND t.purged=0)
+		OR (t.eff_deleted=0 AND `+recentCompletion+` AND t.log_of IN (SELECT id FROM tasks WHERE eff_parent=?5))
+		ORDER BY (t.done IS NOT NULL AND NOT `+recentCompletion+`), t.pos, t.id`, id)
+}
+
+func queryActiveTasks(ctx context.Context, db *sql.DB, now time.Time, tail string, args ...any) ([]OpenTask, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -23,7 +41,8 @@ func AllTasks(ctx context.Context, db *sql.DB, now time.Time) ([]OpenTask, error
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	return taskRows(ctx, tx, completionWindow(setting, now))
+	window := completionWindow(setting, now)
+	return queryTasks(ctx, tx, tail, append([]any{window[0], window[1], window[2], window[3]}, args...)...)
 }
 
 func completionWindow(setting string, now time.Time) [4]string {

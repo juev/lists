@@ -57,6 +57,8 @@ The [Android Lists debug job](https://github.com/juev/lists/actions/runs/4785271
 
 `list-json completed` reads the Completed view. `web-parity.py` compares the ordered 23-field rows with the live Rust API after Rust produces an ordinary completion, a declined task, and a completed recurrence whose undo marker is still active. This checks readback of the marker, not execution of undo by Go.
 
+The same live comparison covers `list-json wontdo`, `trash`, `upcoming`, and `project:ID`. It exercises real Rust mutations on a disposable database: declined tasks, title ordering in Trash, dates inherited from a project in Upcoming, and visibility of a completed recurrence in Project with and without the keep-completed window. The oracle and Go CLI both use UTC because completion date values are local civil time. This does not expose these scopes over Go HTTP or move the mutations to Go.
+
 `lists-go DATA_DIR rename ID TITLE` updates the title and its sync register in one transaction. The Rust CLI reads the result back; the Go writer rejects other schema versions without changing the title. Use the experiment only on disposable data: this path does not implement general edits or undo.
 
 ## Rust artifact baseline

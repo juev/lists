@@ -40,7 +40,7 @@ jobs:
           export LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo"
           go test -count=1 -v ./...
           go vet ./...
-      - name: Compare public HTTP routes and the All task projection
+      - name: Compare public HTTP routes and task projections
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
           cargo build --release --locked --manifest-path web/Cargo.toml
