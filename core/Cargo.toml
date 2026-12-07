@@ -25,7 +25,7 @@ base64 = "0.23"
 chacha20poly1305 = "0.11"
 flate2 = "1"
 hmac = "0.13"
-icu_collator = "~2.3.0"
+icu_collator = "~2.4.1"
 jiff = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 roxmltree = "0.21"
