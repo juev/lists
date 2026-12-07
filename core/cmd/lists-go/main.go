@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/juev/lists/core/internal/folder"
 	"github.com/juev/lists/core/internal/store"
 	_ "github.com/ncruces/go-sqlite3/driver"
 )
@@ -65,6 +66,24 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 }
 
 func run(ctx context.Context, out io.Writer, args []string) error {
+	if len(args) == 3 && args[1] == "folder-exchange" {
+		remote, err := os.OpenRoot(args[2])
+		if err != nil {
+			return err
+		}
+		defer remote.Close()
+		db, err := openDatabase(args[0], "rw")
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		report, err := store.ExchangeFolder(ctx, db, folder.Store{Root: remote}, time.Now())
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "pulled: %d, pushed: %d\n", report.Pulled, report.Pushed)
+		return err
+	}
 	if len(args) == 2 && args[1] == "init" {
 		return store.Initialize(ctx, args[0], time.Now())
 	}
@@ -207,7 +226,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH")
+	return errors.New("usage: lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | folder-exchange PATH")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {

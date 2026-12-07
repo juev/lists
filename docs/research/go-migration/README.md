@@ -27,7 +27,9 @@ The direct guest uses the default VFS of `ncruces/go-sqlite3 v0.38.2`; its `vfs/
 
 On Linux, two Rust `lists` clients converged on the Rust demo database using a temporary shared folder. The Go/WASM host renamed the existing task in device A offline. Device B's view was still unchanged before syncing. The Rust clients then pushed and pulled exactly one change, and their complete task-list projections matched the expected rename with all other rows unchanged. This is an interoperability check for the Go-produced register, not evidence of a Go sync transport, encryption, or CalDAV.
 
-The independent `core/internal/syncwire` port reads plaintext v1/v2 JSONL and gzip snapshots, and encodes plaintext JSONL. `TestRustFolderWire` uses Go's folder transport to read the actual Rust-generated export, publish a one-change v2 log under a separate device identity, and verify a Rust peer displays only the new title. Tests reject truncated gzip, missing newlines, unmatched counts, bad JSON and unknown versions. The transport confines paths with `os.Root`, writes alongside the target, and publishes immutable logs with a no-replace hard link: exact retries are accepted, different bytes are not. It is only tested on a local filesystem with hard links. A Go sync scheduler, cursor management, attachments and encryption are not yet wired.
+The independent `core/internal/syncwire` port reads plaintext v1/v2 JSONL and gzip snapshots, and encodes plaintext JSONL. `TestRustFolderWire` uses Go's folder transport to read the actual Rust-generated export, publish a one-change v2 log under a separate device identity, and verify a Rust peer displays only the new title. Tests reject truncated gzip, missing newlines, unmatched counts, bad JSON and unknown versions. The transport confines paths with `os.Root`, writes alongside the target, and publishes immutable logs with a no-replace hard link: exact retries are accepted, different bytes are not. It is only tested on a local filesystem with hard links.
+
+`lists-go DATA_DIR folder-exchange PATH` runs one register pass against an existing plaintext v2 vault. It applies Rust's snapshot and peer registers, advances peer cursors with the transaction, then freezes and publishes dirty Go registers. `TestCLIFolderExchangesRegistersWithRustAndRetriesFrozenLog` starts with a fresh Go store, reads a Rust-created task, sends a Go rename to Rust, and forces an outbox delete failure after publication. The retry does not change the file or add another log. The command refuses an encrypted vault and offline restore refuses a bound store. There is no storage setup/switching, scheduler, compaction, attachment content pass or encryption on this path yet. Use a separate disposable Go data directory, not the same SQLite file being synced by Rust.
 
 Run after building the Rust examples as shown below:
 
@@ -36,7 +38,7 @@ bash docs/research/go-migration/sync-readback.sh \
     "$CARGO_TARGET_DIR/debug/examples/lists" "$CARGO_TARGET_DIR/debug/examples/demo"
 CGO_ENABLED=0 LISTS_RUST_READER="$CARGO_TARGET_DIR/debug/examples/lists" \
   LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo" \
-  go test -count=1 -v ./core/internal/syncwire ./core/internal/store
+  go test -count=1 -v ./core/internal/syncwire ./core/internal/store ./core/cmd/lists-go
 ```
 
 ### System WebViews
@@ -192,10 +194,10 @@ PY
 
 | Existing contract | Current Go evidence | Remaining acceptance |
 | --- | --- | --- |
-| SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Schema 2 fixture, two connections, and one Go/WASM rename with Rust readback on Linux | Wider task writes, concurrent Rust/Go writers, downgrade, native filesystem/WAL, ZIP backup/restore |
-| Field clocks and conflict merge (`docs/specs/sync.md`) | Clock, stamp validation, SQLite last-writer-wins UPSERT, and fractional ordering keys | Materialize merged changes, delete/tombstone semantics, undo, and mixed-client convergence |
-| Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Not ported | Preserve existing fixtures, UI behaviour and data/offset formats |
-| Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext JSONL/snapshot codec and local folder operations; Rust peer readback of a Go-published log | Port WebDAV, folder orchestration, cursors, conflict handling, snapshots and encryption; run old/new in both directions, including passphrase, attachments and CalDAV client edits |
-| Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | System WebView/SQLite round trips in isolated hosts, Go web assets and health endpoint | Validate the same boundary inside both actual apps; keep UI, platform integrations and offline operation; deliver native and container artifacts without Rust or cgo; verify auth, API, push and PWA behaviour |
+| SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Shared fresh schema, Linux WAL and lock checks, interoperable offline ZIP backup/restore | Older schema migration, concurrent Rust/Go processes, signed App Group and synced restore |
+| Field clocks and conflict merge (`docs/specs/sync.md`) | Clock, stamp validation, transactional last-writer-wins UPSERT, fractional keys and a mixed Rust/Go register pass | Broader mixed-client fixtures for concurrent edits, tombstones, and recovery |
+| Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Task CLI reads and selected mutations, saved filters, close/recurrence undo, local attachments, Lists JSON import/export and Markdown export | Full editing and action history, Quick Add, Markdown UTF-16 editing, remaining formats and application integration |
+| Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext JSONL, gzip snapshot readback, mixed-client folder pass with cursor and immutable outbox retry | Folder setup/scheduling, attachment transfer, compaction, WebDAV, encryption, CalDAV and mixed-client recovery |
+| Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | In-process debug app WAL edit with Rust-backed readback; Go web assets and health endpoint | Remove Rust from both apps, verify arm64 and signed helper/extension, and verify Go API, auth, push, PWA and release containers |
 
-The next native gate is one end-to-end offline task edit in both real wrappers with a cgo-free bridge. Do not sacrifice an ABI, native app behaviour, or support for existing data to obtain a candidate that looks smaller.
+The debug app probes still retain Rust. Do not sacrifice an ABI, native app behaviour, or support for existing data to obtain a candidate that looks smaller.

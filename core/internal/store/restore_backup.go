@@ -74,7 +74,7 @@ func RestoreBackup(ctx context.Context, db *sql.DB, root *os.Root, source string
 			return err
 		}
 		var synced, hasFields bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key='sync'), EXISTS(SELECT 1 FROM fields)`).Scan(&synced, &hasFields); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('sync','go_folder_vault')), EXISTS(SELECT 1 FROM fields)`).Scan(&synced, &hasFields); err != nil {
 			return err
 		}
 		// shortcut: offline restore only, until Go can coordinate a restore with running sync.
@@ -164,6 +164,10 @@ func materializeEntity(ctx context.Context, tx *sql.Tx, kind, id string) error {
 	}
 	if kind == "filter" {
 		return materializeFilter(ctx, tx, id)
+	}
+	if kind == "blob" {
+		_, err := tx.ExecContext(ctx, `DELETE FROM blobs_uploaded WHERE sha256=?`, id)
+		return err
 	}
 	if kind != "list" && kind != "attachment" {
 		return nil

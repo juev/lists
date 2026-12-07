@@ -71,21 +71,30 @@ func (s Store) put(name string, data []byte, immutable bool) error {
 	}
 	defer s.Root.Remove(tmp)
 	_, writeErr := f.Write(data)
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
 	if immutable {
 		// shortcut: atomic no-replace publication needs hard links; test other filesystems before generalizing.
 		err := s.Root.Link(tmp, name)
-		if !errors.Is(err, fs.ErrExist) {
-			return err
+		if err != nil {
+			if !errors.Is(err, fs.ErrExist) {
+				return err
+			}
+			existing, readErr := s.Get(name)
+			if readErr != nil || existing == nil || !bytes.Equal(existing, data) {
+				return errors.Join(err, readErr)
+			}
 		}
-		existing, readErr := s.Get(name)
-		if readErr == nil && existing != nil && bytes.Equal(existing, data) {
-			return nil
-		}
-		return errors.Join(err, readErr)
+	} else if err := s.Root.Rename(tmp, name); err != nil {
+		return err
 	}
-	// Keep the old complete object visible until the replacement is complete.
-	return s.Root.Rename(tmp, name)
+	parent, err := s.Root.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(parent.Sync(), parent.Close())
 }
