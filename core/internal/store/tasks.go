@@ -24,6 +24,13 @@ func RenameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time
 		return err
 	}
 	defer tx.Rollback()
+	var schema string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='schema_version'`).Scan(&schema); err != nil {
+		return err
+	}
+	if schema != "2" {
+		return errors.New("unsupported Lists database schema; expected version 2")
+	}
 	var device, last string
 	if err := tx.QueryRowContext(ctx, `SELECT value, (SELECT max(stamp) FROM fields) FROM meta WHERE key='device'`).Scan(&device, &last); err != nil {
 		return err

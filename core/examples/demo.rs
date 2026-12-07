@@ -100,10 +100,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &[],
     )?;
     store.complete_task(figures.id)?;
-    let plan = std::env::temp_dir().join("план.txt");
-    std::fs::write(&plan, "1. Выручка\n2. Расходы\n3. Прогноз\n")?;
-    store.add_attachment(report.id.clone(), plan.to_string_lossy().into_owned(), None)?;
-    let _ = std::fs::remove_file(&plan);
+    {
+        let tmp = tempfile::tempdir()?;
+        let plan = tmp.path().join("план.txt");
+        std::fs::write(&plan, "1. Выручка\n2. Расходы\n3. Прогноз\n")?;
+        store.add_attachment(report.id.clone(), plan.to_string_lossy().into_owned(), None)?;
+    }
 
     let meeting = add(
         "Планёрка",

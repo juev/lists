@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,13 +16,17 @@ import (
 	_ "github.com/ncruces/go-sqlite3/driver"
 )
 
-func list(ctx context.Context, out io.Writer, dir string) error {
+func openDatabase(dir, mode string) (*sql.DB, error) {
 	path, err := filepath.Abs(filepath.Join(dir, "lists.sqlite"))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
-	db, err := sql.Open("sqlite3", dsn.String())
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=" + mode}
+	return sql.Open("sqlite3", dsn.String())
+}
+
+func list(ctx context.Context, out io.Writer, dir string) error {
+	db, err := openDatabase(dir, "ro")
 	if err != nil {
 		return err
 	}
@@ -38,11 +43,22 @@ func list(ctx context.Context, out io.Writer, dir string) error {
 	return nil
 }
 
-func main() {
-	if len(os.Args) != 3 || os.Args[2] != "list" {
-		log.Fatal("usage: lists-go DATA_DIR list")
+func run(ctx context.Context, out io.Writer, args []string) error {
+	if len(args) == 2 && args[1] == "list" {
+		return list(ctx, out, args[0])
 	}
-	if err := list(context.Background(), os.Stdout, os.Args[1]); err != nil {
+	if len(args) == 4 && args[1] == "rename" {
+		db, err := openDatabase(args[0], "rw")
+		if err != nil {
+			return err
+		}
+		return errors.Join(store.RenameTask(ctx, db, args[2], args[3], time.Now()), db.Close())
+	}
+	return errors.New("usage: lists-go DATA_DIR list | rename ID TITLE")
+}
+
+func main() {
+	if err := run(context.Background(), os.Stdout, os.Args[1:]); err != nil {
 		log.Fatal(err)
 	}
 }

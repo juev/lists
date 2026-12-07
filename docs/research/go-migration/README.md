@@ -51,9 +51,11 @@ The [third run](https://github.com/juev/lists/actions/runs/47815113896) emitted 
 
 The [Android Lists debug job](https://github.com/juev/lists/actions/runs/47852710754/job/146745345248), commit `9c427a5`, assembled the actual Lists debug APK with a CI-only instrumentation activity and a local Go/WASM page. The emulator was seeded with the closed Rust database before app startup. The probe ran inside the Lists process: OS SQLite wrote the change, the existing Lists `Store` read the new title, and the original Rust CLI observed exactly one changed task after export. The emulator was x86_64. The instrumented debug APK was 30,189,776 bytes; because it retains the Rust core and uses debug packaging, it is not comparable with the baseline release APK. The Android x86_64 and ad-hoc-signed macOS Lists.app debug probes passed together on [`92c7239`](https://github.com/juev/lists/actions/runs/47853096030). The macOS log confirms the in-process `Store` saw the edited title and independent Rust CLI readback saw exactly one change. The signed App Group, helper and share extension are outside that probe's scope.
 
-### Native Go read-only CLI
+### Native Go CLI
 
 `CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$scratch/lists-go" ./core/cmd/lists-go` builds an independent `lists-go DATA_DIR list` command. It opens a Rust SQLite database read-only, does not create a missing database, and matches the Rust CLI's basic `All` projection and order on the demo. Tests cover archived lists, completed tasks with disabled/second/legacy minute settings, and the local end-of-day boundary on a DST transition. The stripped Linux amd64 CLI was 8,224,928 bytes including the cgo-free SQLite driver; this is not a web binary or a release-size comparison. The full task model and HTTP API are not exposed by this CLI.
+
+`lists-go DATA_DIR rename ID TITLE` updates the title and its sync register in one transaction. The Rust CLI reads the result back; the Go writer rejects other schema versions without changing the title. Use the experiment only on disposable data: this path does not implement general edits or undo.
 
 ## Rust artifact baseline
 
