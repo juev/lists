@@ -1,0 +1,108 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestTitleEditsUndoPerSession(t *testing.T) {
+	db, _, dir, id := taskStore(t)
+	ctx, base := rustTaskServer(t, dir)
+	goWeb := webRoutes("test", db, dir, "fixture-only", false)
+	login := func() *http.Cookie {
+		t.Helper()
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"fixture-only"}`)))
+		res := w.Result()
+		defer res.Body.Close()
+		if cookies := res.Cookies(); w.Code == 200 && len(cookies) == 1 {
+			return cookies[0]
+		}
+		t.Fatalf("fixture login: HTTP %d", w.Code)
+		return nil
+	}
+	a, b := login(), login()
+	post := func(cookie *http.Cookie, op, value string, guarded bool, status int) map[string]any {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"op": op, "id": id, "value": value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", strings.NewReader(string(body)))
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		if guarded {
+			r.Header.Set("X-Lists", "1")
+		}
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("Go %s: HTTP %d, want %d", op, w.Code, status)
+		}
+		var result map[string]any
+		if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	title := func(want string) {
+		t.Helper()
+		r, err := http.NewRequestWithContext(ctx, "GET", base+"/api/task?id="+url.QueryEscape(id), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var got struct{ Task struct{ Title string } }
+		if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != 200 || got.Task.Title != want {
+			t.Fatalf("Rust readback = %d %q, want %q", res.StatusCode, got.Task.Title, want)
+		}
+	}
+	set := func(cookie *http.Cookie, value string) {
+		t.Helper()
+		if got := post(cookie, "setTitle", value, true, 200)["ok"]; got != true {
+			t.Fatalf("setTitle ok = %v", got)
+		}
+	}
+	undo := func(cookie *http.Cookie, want float64) {
+		t.Helper()
+		if got := post(cookie, "undo", "", true, 200)["changed"]; got != want {
+			t.Fatalf("undo changed = %v, want %v", got, want)
+		}
+	}
+	post(nil, "setTitle", "not authorized", true, 401)
+	post(a, "setTitle", "no header", false, 400)
+	title("Original title")
+	set(a, " first ")
+	title("first")
+	set(a, "second")
+	undo(b, 0)
+	title("second")
+	set(b, "third")
+	undo(a, 0)
+	title("third")
+	undo(b, 1)
+	title("second")
+	set(a, "fourth")
+	set(a, "fifth")
+	undo(a, 1)
+	title("second")
+	undo(a, 0)
+	set(a, "earlier edit")
+	set(b, "later edit")
+	undo(b, 1)
+	title("earlier edit")
+	undo(a, 1)
+	title("second")
+}

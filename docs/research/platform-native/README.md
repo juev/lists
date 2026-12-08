@@ -124,6 +124,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   UTF-16 ranges rather than HTML. Download matches Rust for a local PDF,
   sandboxed range preview, HEAD, and unsatisfiable ranges. Go upload and
   retrieval from sync storage are not ported here.
+- The protected Go call endpoint can rename a task and undo title edits within
+  the same session. Rust independently reads the persisted title after each
+  action. The fixture covers consecutive edits, two sessions and a stale undo
+  that must leave a newer write untouched. Other mutations are not ported here.
 
 From the repository root, after building the Rust example as above:
 

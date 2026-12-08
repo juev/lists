@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/juev/lists/web/internal/store"
 )
@@ -27,6 +28,7 @@ const (
 	loginLimit    = 5
 	loginClients  = 10000
 	loginMaxBody  = 4096
+	callMaxBody   = 64 * 1024 * 1024
 )
 
 func apiJSON(w http.ResponseWriter, status int, value any) {
@@ -46,6 +48,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
+	titleHistory := make(map[string][]titleEdit)
 	attempts := make(map[string][]time.Time)
 	expected := sha256.Sum256([]byte(password))
 
@@ -121,6 +124,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 		for key, until := range sessions {
 			if !now.Before(until) {
 				delete(sessions, key)
+				delete(titleHistory, key)
 			}
 		}
 		sessions[token] = now.Add(sessionTTL)
@@ -145,6 +149,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 		valid := time.Now().Before(sessions[cookie.Value])
 		if !valid {
 			delete(sessions, cookie.Value)
+			delete(titleHistory, cookie.Value)
 		}
 		mu.Unlock()
 		if !valid {
@@ -254,9 +259,90 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				return
 			}
 			apiJSON(w, 200, rows)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/call":
+			if db == nil {
+				apiError(w, 503, "task store unavailable")
+				return
+			}
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, callMaxBody))
+			if err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					apiError(w, 413, "too large")
+				} else {
+					apiError(w, 400, "unreadable body")
+				}
+				return
+			}
+			var fields map[string]json.RawMessage
+			var op string
+			if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil || json.Unmarshal(fields["op"], &op) != nil || op == "" {
+				apiError(w, 400, "invalid operation")
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !time.Now().Before(sessions[cookie.Value]) {
+				apiError(w, 401, "login required")
+				return
+			}
+			stack := titleHistory[cookie.Value]
+			switch op {
+			case "setTitle":
+				var id, title string
+				if json.Unmarshal(fields["id"], &id) != nil || json.Unmarshal(fields["value"], &title) != nil {
+					apiError(w, 400, errInvalidTitle.Error())
+					return
+				}
+				edit, err := editTitle(r.Context(), db, id, title, time.Now())
+				switch {
+				case errors.Is(err, errInvalidTitle):
+					apiError(w, 400, err.Error())
+				case errors.Is(err, sql.ErrNoRows):
+					apiError(w, 404, "task "+id)
+				case err != nil:
+					apiError(w, 500, "could not write task")
+				default:
+					if len(stack) != 0 && stack[len(stack)-1].id == id {
+						stack[len(stack)-1].written = edit.written
+					} else {
+						if len(stack) == 100 {
+							stack = slices.Delete(stack, 0, 1)
+						}
+						stack = append(stack, edit)
+					}
+					titleHistory[cookie.Value] = stack
+					apiJSON(w, 200, map[string]bool{"ok": true})
+				}
+			case "undo":
+				changed := 0
+				if len(stack) != 0 {
+					step := stack[len(stack)-1]
+					edit, err := writeTitle(r.Context(), db, step.id, step.before, step.written, time.Now())
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						apiError(w, 500, "could not undo task edit")
+						return
+					}
+					titleHistory[cookie.Value] = slices.Delete(stack, len(stack)-1, len(stack))
+					if err == nil && edit.written != "" {
+						changed = 1
+						for _, steps := range titleHistory {
+							for i := range steps {
+								if steps[i].id == step.id && steps[i].written == step.previousStamp {
+									steps[i].written = edit.written
+								}
+							}
+						}
+					}
+				}
+				apiJSON(w, 200, map[string]int{"changed": changed})
+			default:
+				apiError(w, 501, "operation is not available in the Go server")
+			}
 		case r.Method == http.MethodPost && r.URL.Path == "/api/logout":
 			mu.Lock()
 			delete(sessions, cookie.Value)
+			delete(titleHistory, cookie.Value)
 			mu.Unlock()
 			apiJSON(w, 200, map[string]bool{"ok": true})
 		default:
