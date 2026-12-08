@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -49,52 +50,70 @@ func (s Store) Get(name string) ([]byte, error) {
 }
 
 func (s Store) Publish(name string, data []byte) error {
-	return s.put(name, data, true)
+	published, err := s.PublishStream(name, int64(len(data)), func() io.Reader { return bytes.NewReader(data) }, nil)
+	if err != nil || published {
+		return err
+	}
+	existing, err := s.Get(name)
+	if err == nil && existing != nil && bytes.Equal(existing, data) {
+		return nil
+	}
+	return errors.Join(fs.ErrExist, err)
 }
 
 func (s Store) Put(name string, data []byte) error {
-	return s.put(name, data, false)
+	_, err := s.put(name, int64(len(data)), bytes.NewReader(data), nil, false)
+	return err
 }
 
-func (s Store) put(name string, data []byte, immutable bool) error {
-	if !valid(name) {
-		return fs.ErrInvalid
+func (s Store) PublishStream(name string, size int64, body func() io.Reader, beforeLink func(string) error) (bool, error) {
+	return s.put(name, size, body(), beforeLink, true)
+}
+
+func (s Store) put(name string, size int64, body io.Reader, beforeLink func(string) error, immutable bool) (bool, error) {
+	if !valid(name) || size < 0 {
+		return false, fs.ErrInvalid
 	}
 	dir := path.Dir(name)
 	if err := s.Root.MkdirAll(dir, 0700); err != nil {
-		return err
+		return false, err
 	}
 	tmp := path.Join(dir, ".lists-"+rand.Text()+".part")
 	f, err := s.Root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer s.Root.Remove(tmp)
-	_, writeErr := f.Write(data)
+	n, writeErr := io.Copy(f, body)
+	if writeErr == nil && n != size {
+		writeErr = errors.New("folder object size changed during publication")
+	}
 	if writeErr == nil {
 		writeErr = f.Sync()
 	}
 	if err := errors.Join(writeErr, f.Close()); err != nil {
-		return err
+		return false, err
 	}
+	if beforeLink != nil {
+		if err := beforeLink(tmp); err != nil {
+			return false, err
+		}
+	}
+	published := true
 	if immutable {
 		// shortcut: atomic no-replace publication needs hard links; test other filesystems before generalizing.
-		err := s.Root.Link(tmp, name)
-		if err != nil {
+		if err := s.Root.Link(tmp, name); err != nil {
 			if !errors.Is(err, fs.ErrExist) {
-				return err
+				return false, err
 			}
-			existing, readErr := s.Get(name)
-			if readErr != nil || existing == nil || !bytes.Equal(existing, data) {
-				return errors.Join(err, readErr)
-			}
+			published = false
 		}
 	} else if err := s.Root.Rename(tmp, name); err != nil {
-		return err
+		return false, err
 	}
 	parent, err := s.Root.Open(dir)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return errors.Join(parent.Sync(), parent.Close())
+	return published, errors.Join(parent.Sync(), parent.Close())
 }

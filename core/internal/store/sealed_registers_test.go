@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"io"
 	"testing"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -15,7 +16,10 @@ func TestSealedRegistersAuthenticateChunksAndPath(t *testing.T) {
 	const path = "lists/log/device-0000000001.jsonl"
 	for _, n := range []int{0, 1, sealChunk - 1, sealChunk, sealChunk + 1, 2 * sealChunk} {
 		want := bytes.Repeat([]byte{0xab}, n)
-		body := sealRegisterObject(key, path, want)
+		body, err := io.ReadAll(newSealStream(key, path, bytes.NewReader(want), false))
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got, err := openRegisterObject(key, path, body); err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("size %d: decrypted length %d (%v)", n, len(got), err)
 		}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/cipher"
@@ -11,6 +12,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -24,22 +27,34 @@ const (
 	sealPrefix    = 19
 	sealChunk     = 64 << 10
 	sealHeader    = len(sealMagic) + sealPrefix
+	sealTag       = chacha20poly1305.Overhead
 )
+
+var errSealAuthentication = errors.New("sealed object failed authentication")
 
 type sealedRegisters struct {
 	registerRemote
-	vault  string
-	header []byte
-	key    cipher.AEAD
+	vault   string
+	header  []byte
+	key     cipher.AEAD
+	blobKey []byte
 }
 
 func ExchangeSealedRegisters(ctx context.Context, db *sql.DB, remote registerRemote, passphrase string, now time.Time) (ExchangeReport, error) {
+	s, err := openSealedVault(remote, passphrase)
+	if err != nil {
+		return ExchangeReport{}, err
+	}
+	return ExchangeRegisters(ctx, db, s, now)
+}
+
+func openSealedVault(remote registerRemote, passphrase string) (*sealedRegisters, error) {
 	if passphrase == "" {
-		return ExchangeReport{}, errors.New("the sealed vault requires a passphrase")
+		return nil, errors.New("the sealed vault requires a passphrase")
 	}
 	header, err := remote.Get("lists/vault.json")
 	if err != nil {
-		return ExchangeReport{}, err
+		return nil, err
 	}
 	var vault struct {
 		Format           uint32
@@ -47,27 +62,31 @@ func ExchangeSealedRegisters(ctx context.Context, db *sql.DB, remote registerRem
 		Salt, Nonce, Key []byte
 	}
 	if len(header) > 4096 || json.Unmarshal(header, &vault) != nil || vault.Format != 4 || vault.Vault == "" ||
-		len(vault.Salt) < 8 || len(vault.Nonce) != chacha20poly1305.NonceSizeX || len(vault.Key) != chacha20poly1305.KeySize+chacha20poly1305.Overhead {
-		return ExchangeReport{}, errors.New("expected a readable format-4 vault")
+		len(vault.Salt) < 8 || len(vault.Nonce) != chacha20poly1305.NonceSizeX || len(vault.Key) != chacha20poly1305.KeySize+sealTag {
+		return nil, errors.New("expected a readable format-4 vault")
 	}
 	kek := argon2.IDKey([]byte(passphrase), vault.Salt, 3, 64*1024, 1, chacha20poly1305.KeySize)
 	wrapper, err := chacha20poly1305.NewX(kek)
 	clear(kek)
 	if err != nil {
-		return ExchangeReport{}, err
+		return nil, err
 	}
 	dataKey, err := wrapper.Open(nil, vault.Nonce, vault.Key, []byte("lists vault "+vault.Vault))
 	if err != nil {
-		return ExchangeReport{}, errors.New("the passphrase does not open the vault")
+		return nil, errors.New("the passphrase does not open the vault")
 	}
-	mac := hmac.New(sha256.New, dataKey)
-	clear(dataKey)
-	mac.Write([]byte("lists file"))
-	key, err := chacha20poly1305.NewX(mac.Sum(nil))
+	defer clear(dataKey)
+	key, err := chacha20poly1305.NewX(sealedMAC(dataKey, "lists file"))
 	if err != nil {
-		return ExchangeReport{}, err
+		return nil, err
 	}
-	return ExchangeRegisters(ctx, db, &sealedRegisters{remote, vault.Vault, header, key}, now)
+	return &sealedRegisters{remote, vault.Vault, header, key, sealedMAC(dataKey, "lists blob name")}, nil
+}
+
+func sealedMAC(key []byte, text string) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(text))
+	return mac.Sum(nil)
 }
 
 func (s *sealedRegisters) vaultIdentity() (string, error) {
@@ -106,7 +125,10 @@ func (s *sealedRegisters) Publish(name string, data []byte) error {
 	}
 	body := data
 	if !sealedMarker(name) {
-		body = sealRegisterObject(s.key, name, data)
+		body, err = io.ReadAll(newSealStream(s.key, name, bytes.NewReader(data), false))
+		if err != nil {
+			return err
+		}
 	}
 	publishErr := s.registerRemote.Publish(name, body)
 	// A lost acknowledgement is safe only if the stored plaintext matches.
@@ -117,47 +139,91 @@ func (s *sealedRegisters) Publish(name string, data []byte) error {
 	return errors.Join(errors.New("could not verify sealed publication"), publishErr, readErr)
 }
 
-func sealRegisterObject(key cipher.AEAD, path string, plain []byte) []byte {
-	var nonce [chacha20poly1305.NonceSizeX]byte
-	rand.Read(nonce[:sealPrefix])
-	out := append([]byte(sealMagic), nonce[:sealPrefix]...)
-	aad := []byte(path)
-	for chunk := uint32(0); ; chunk++ {
-		binary.BigEndian.PutUint32(nonce[sealPrefix:], chunk)
-		if len(plain) <= sealChunk {
-			nonce[len(nonce)-1] = 1
-			return key.Seal(out, nonce[:], plain, aad)
-		}
-		out = key.Seal(out, nonce[:], plain[:sealChunk], aad)
-		plain = plain[sealChunk:]
+func openRegisterObject(key cipher.AEAD, path string, sealed []byte) ([]byte, error) {
+	plain, err := io.ReadAll(newSealStream(key, path, bytes.NewReader(sealed), true))
+	if err != nil {
+		return nil, err
 	}
+	return plain, nil
 }
 
-func openRegisterObject(key cipher.AEAD, path string, sealed []byte) ([]byte, error) {
-	bad := errors.New("sealed register object failed authentication")
-	if len(sealed) < sealHeader+key.Overhead() || string(sealed[:len(sealMagic)]) != sealMagic {
-		return nil, bad
+type sealStream struct {
+	key              cipher.AEAD
+	src              *bufio.Reader
+	aad              []byte
+	nonce            [chacha20poly1305.NonceSizeX]byte
+	block, pending   []byte
+	chunk            uint32
+	opening, started bool
+	end              error
+}
+
+func newSealStream(key cipher.AEAD, path string, src io.Reader, opening bool) *sealStream {
+	return &sealStream{key: key, src: bufio.NewReaderSize(src, sealChunk+sealTag+1), aad: []byte(path), opening: opening}
+}
+
+func (s *sealStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	var nonce [chacha20poly1305.NonceSizeX]byte
-	copy(nonce[:sealPrefix], sealed[len(sealMagic):sealHeader])
-	sealed = sealed[sealHeader:]
-	out := make([]byte, 0, len(sealed)-key.Overhead())
-	aad := []byte(path)
-	for chunk := uint32(0); ; chunk++ {
-		binary.BigEndian.PutUint32(nonce[sealPrefix:], chunk)
-		length := min(len(sealed), sealChunk+key.Overhead())
-		last := len(sealed) == length
-		if last {
-			nonce[len(nonce)-1] = 1
+	for len(s.pending) == 0 {
+		if s.end != nil {
+			return 0, s.end
 		}
-		var err error
-		out, err = key.Open(out, nonce[:], sealed[:length], aad)
+		if err := s.next(); err != nil {
+			s.end = err
+			return 0, err
+		}
+	}
+	n := copy(p, s.pending)
+	s.pending = s.pending[n:]
+	return n, nil
+}
+
+func (s *sealStream) next() error {
+	if !s.started {
+		s.started = true
+		if !s.opening {
+			rand.Read(s.nonce[:sealPrefix])
+			s.pending = append([]byte(sealMagic), s.nonce[:sealPrefix]...)
+			return nil
+		}
+		var header [sealHeader]byte
+		if _, err := io.ReadFull(s.src, header[:]); err != nil || string(header[:len(sealMagic)]) != sealMagic {
+			return errors.Join(errSealAuthentication, err)
+		}
+		copy(s.nonce[:sealPrefix], header[len(sealMagic):])
+	}
+	length := sealChunk
+	if s.opening {
+		length += sealTag
+	}
+	// One byte of lookahead distinguishes an exact-size final chunk from a continuation.
+	input, err := s.src.Peek(length + 1)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	last := err == io.EOF
+	if s.chunk == math.MaxUint32 {
+		return errors.New("sealed object has too many chunks")
+	}
+	binary.BigEndian.PutUint32(s.nonce[sealPrefix:], s.chunk)
+	s.chunk++
+	if last {
+		s.nonce[len(s.nonce)-1] = 1
+		s.end = io.EOF
+	} else {
+		input = input[:length]
+	}
+	if s.opening {
+		s.block, err = s.key.Open(s.block[:0], s.nonce[:], input, s.aad)
 		if err != nil {
-			return nil, bad
+			return errSealAuthentication
 		}
-		if last {
-			return out, nil
-		}
-		sealed = sealed[length:]
+	} else {
+		s.block = s.key.Seal(s.block[:0], s.nonce[:], input, s.aad)
 	}
+	s.src.Discard(len(input))
+	s.pending = s.block
+	return nil
 }
