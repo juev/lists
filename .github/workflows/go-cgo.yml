@@ -51,9 +51,11 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: Build the Rust fixture tools and Go bridge
         run: |
+          git rev-parse HEAD
           uname -sm
           go version
           rustup toolchain install
+          rustc --version
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
           cargo build --locked --manifest-path core/Cargo.toml --example demo --example lists
           bash docs/research/go-cgo/build.sh "$TARGET" "$RUNNER_TEMP/probe"
