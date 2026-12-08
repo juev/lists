@@ -172,6 +172,11 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Go `addSubtask` appends a UUIDv7 child in the parent's list and rejects an
   empty title or a nested subtask. Rust reads the new child after the existing
   sibling, then sees only the existing child after Go's session undo.
+- Go `quickAdd` matches the Rust response apart from the new ID in five
+  HTTP cases: an explicit list, a named list, an unknown list name in a tag
+  view, a project, and a literal subtask. The checks also cover first position
+  in a list and session undo to Trash. Separate date vectors cover weekdays,
+  relative dates, time-only text and numeric dates.
 
 From the repository root, after building the Rust example as above:
 

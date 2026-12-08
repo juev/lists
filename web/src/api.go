@@ -303,24 +303,37 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
-			case "addSubtask":
-				var parent, title string
-				if json.Unmarshal(fields["parent"], &parent) != nil || parent == "" || len(parent) > 200 {
-					apiError(w, 400, errInvalidTaskID.Error())
-					return
+			case "addSubtask", "quickAdd":
+				var target, text string
+				var task store.OpenTask
+				var edits []taskEdit
+				var err error
+				now := requestTime(r)
+				if op == "addSubtask" {
+					if json.Unmarshal(fields["parent"], &target) != nil || target == "" || len(target) > 200 {
+						apiError(w, 400, errInvalidTaskID.Error())
+						return
+					}
+					if json.Unmarshal(fields["title"], &text) != nil {
+						apiError(w, 400, errInvalidTitle.Error())
+						return
+					}
+					task, edits, err = createSubtask(r.Context(), db, target, text, now)
+				} else {
+					if json.Unmarshal(fields["text"], &text) != nil {
+						apiError(w, 400, "missing text")
+						return
+					}
+					_ = json.Unmarshal(fields["scope"], &target)
+					task, edits, err = quickAdd(r.Context(), db, text, target, now)
 				}
-				if json.Unmarshal(fields["title"], &title) != nil {
-					apiError(w, 400, errInvalidTitle.Error())
-					return
-				}
-				task, edits, err := createSubtask(r.Context(), db, parent, title, requestTime(r))
 				switch {
-				case errors.Is(err, errInvalidTitle), errors.Is(err, errNestedSubtask):
+				case errors.Is(err, errInvalidTitle), errors.Is(err, errNestedSubtask), errors.Is(err, errQuickTag):
 					apiError(w, 400, err.Error())
 				case errors.Is(err, sql.ErrNoRows):
-					apiError(w, 404, "task "+parent)
+					apiError(w, 404, "creation target not found")
 				case err != nil:
-					apiError(w, 500, "could not create subtask")
+					apiError(w, 500, "could not create task")
 				default:
 					pushEdit(cookie.Value, edits)
 					apiJSON(w, 200, task)

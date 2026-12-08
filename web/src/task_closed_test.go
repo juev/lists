@@ -706,6 +706,86 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Fatalf("Rust must see only the original child after undo: %+v", found)
 		}
 	})
+	t.Run("quick-add-parses-and-places-like-rust", func(t *testing.T) {
+		input := map[string]any{"op": "quickAdd", "scope": "list:" + list, "text": "Отчёт на 13.09.2098 в 9:05 !! #Квартал"}
+		want := callRust(input)
+		if want["title"] != "Отчёт" || want["due"] != "2098-09-13T09:05" || want["priority"] != float64(2) || !reflect.DeepEqual(want["tags"], []any{"квартал"}) || want["list"] != list {
+			t.Fatalf("unexpected Rust fixture: %+v", want)
+		}
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("Go quickAdd: HTTP %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var got map[string]any
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got["id"] == nil || got["id"] == want["id"] {
+			t.Fatal("quickAdd must create a distinct task")
+		}
+		var first string
+		if err := db.QueryRowContext(t.Context(), `SELECT id FROM tasks WHERE eff_list=? AND eff_parent IS NULL AND eff_deleted=0 ORDER BY pos,id LIMIT 1`, list).Scan(&first); err != nil || first != got["id"] {
+			t.Fatalf("quickAdd must prepend to the list: %v", err)
+		}
+		delete(want, "id")
+		delete(got, "id")
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("quickAdd JSON: Go %+v, Rust %+v", got, want)
+		}
+	})
+	t.Run("quick-add-project-and-named-list", func(t *testing.T) {
+		for _, input := range []map[string]any{
+			{"op": "quickAdd", "scope": "project:" + project, "text": "报告 21.02.2098 !!! #工作 @Fixture"},
+			{"op": "quickAdd", "scope": "inbox", "text": "Новый шаг @fIXTURE"},
+			{"op": "quickAdd", "scope": "tag:тег", "text": "Version 1.2.3.4 @Missing_List"},
+			{"op": "quickAdd", "scope": "project:" + future, "text": "Keep 12.05.2098 #literal"},
+		} {
+			want := callRust(input)
+			body, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			var got map[string]any
+			if err := json.NewDecoder(w.Body).Decode(&got); err != nil || w.Code != 200 {
+				t.Fatalf("Go quickAdd %v: HTTP %d: %v (%v)", input, w.Code, got, err)
+			}
+			id, ok := got["id"].(string)
+			if !ok || len(id) != 36 || id[14] != '7' || id == want["id"] {
+				t.Fatal("quickAdd must assign a fresh UUIDv7")
+			}
+			delete(got, "id")
+			delete(want, "id")
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("quickAdd JSON: Go %+v, Rust %+v", got, want)
+			}
+			r = httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"undo"}`))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w = httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			var undone struct{ Changed int }
+			if err := json.NewDecoder(w.Body).Decode(&undone); err != nil || w.Code != 200 || undone.Changed != 1 {
+				t.Fatalf("quickAdd undo: HTTP %d, %+v, %v", w.Code, undone, err)
+			}
+			var deleted bool
+			if err := db.QueryRowContext(t.Context(), `SELECT deleted FROM tasks WHERE id=?`, id).Scan(&deleted); err != nil || !deleted {
+				t.Fatalf("quickAdd undo did not trash the task: %v", err)
+			}
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)

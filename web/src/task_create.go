@@ -16,20 +16,37 @@ import (
 
 var errNestedSubtask = errors.New("a subtask has no subtasks")
 
+type newTaskField struct {
+	key   string
+	value any
+}
+
 func formatTaskID(id []byte) string {
 	s := hex.EncodeToString(id)
 	return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:]
 }
 
-func appendTaskPosition(last string) string {
+func taskPosition(lo, hi string) string {
 	const digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	for i := range len(last) {
-		a := max(0, strings.IndexByte(digits, last[i]))
-		if a < len(digits)-1 {
-			return last[:i] + string(digits[(a+len(digits))/2])
+	open := hi <= lo
+	var key strings.Builder
+	for i := 0; ; i++ {
+		a, b := 0, len(digits)
+		if i < len(lo) {
+			a = max(0, strings.IndexByte(digits, lo[i]))
 		}
+		// An imported key consisting only of zeroes has no valid predecessor.
+		open = open || i >= len(hi)
+		if !open {
+			b = max(0, strings.IndexByte(digits, hi[i]))
+		}
+		if b > a+1 {
+			key.WriteByte(digits[(a+b)/2])
+			return key.String()
+		}
+		key.WriteByte(digits[a])
+		open = open || b == a+1
 	}
-	return last + "V"
 }
 
 func createSubtask(ctx context.Context, db *sql.DB, parent, title string, now time.Time) (store.OpenTask, []taskEdit, error) {
@@ -42,6 +59,10 @@ func createSubtask(ctx context.Context, db *sql.DB, parent, title string, now ti
 		return store.OpenTask{}, nil, err
 	}
 	defer tx.Rollback()
+	return createSubtaskTx(ctx, tx, parent, title, now)
+}
+
+func createSubtaskTx(ctx context.Context, tx *sql.Tx, parent, title string, now time.Time) (store.OpenTask, []taskEdit, error) {
 	var list, last string
 	var nested bool
 	if err := tx.QueryRowContext(ctx, `SELECT p.eff_list,
@@ -52,6 +73,13 @@ func createSubtask(ctx context.Context, db *sql.DB, parent, title string, now ti
 	}
 	if nested {
 		return store.OpenTask{}, nil, errNestedSubtask
+	}
+	return insertTask(ctx, tx, title, list, taskPosition(last, ""), parent, nil, now)
+}
+
+func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string, extra []newTaskField, now time.Time) (store.OpenTask, []taskEdit, error) {
+	if title == "" {
+		return store.OpenTask{}, nil, errInvalidTitle
 	}
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -66,9 +94,16 @@ func createSubtask(ctx context.Context, db *sql.DB, parent, title string, now ti
 	if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(id) VALUES(?)`, id); err != nil {
 		return store.OpenTask{}, nil, err
 	}
-	var edits []taskEdit
-	for _, field := range []struct{ key, text string }{{"title", title}, {"list", list}, {"pos", appendTaskPosition(last)}, {"parent", parent}} {
-		value, _ := json.Marshal(field.text)
+	fields := append([]newTaskField{{"title", title}, {"list", list}, {"pos", pos}}, extra...)
+	if parent != "" {
+		fields = append(fields, newTaskField{"parent", parent})
+	}
+	edits := make([]taskEdit, 0, len(fields))
+	for _, field := range fields {
+		value, err := json.Marshal(field.value)
+		if err != nil {
+			return store.OpenTask{}, nil, err
+		}
 		edit, err := writeTaskFieldTx(ctx, tx, id, field.key, string(value), "", now)
 		if err != nil {
 			return store.OpenTask{}, nil, err
