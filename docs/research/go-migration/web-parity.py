@@ -26,13 +26,15 @@ with ExitStack() as stack:
                    ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value''')
     db.close()
 
-    def serve(binary, folder=None):
+    def serve(binary, folder=None, password=None):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             addr = f'127.0.0.1:{sock.getsockname()[1]}'
         env = {'TZ': 'UTC', 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
         if folder is not None:
             env.update(LISTS_SYNC='folder', LISTS_SYNC_PATH=str(folder))
+        if password is not None:
+            env.update(LISTS_WEB_PASSWORD=password, LISTS_WEB_URL='https://lists.example.org')
         if binary == go:
             env['LISTS_GO_PREVIEW_DATA'] = str(data)
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL)
@@ -53,7 +55,7 @@ with ExitStack() as stack:
             return reply.status, [reply.headers.get_all(key) for key in headers], reply.read()
 
     old, stop_old = serve(rust)
-    new, _ = serve(go)
+    new, stop_new = serve(go)
     for path in paths:
         a, b = read(old, path), read(new, path)
         assert a[:2] == b[:2], (path, a[:2], b[:2])
@@ -414,7 +416,7 @@ with ExitStack() as stack:
     vault = folder / 'lists' / 'vault.json'
     original = vault.read_bytes()
     vault.write_text('{"format":99}')
-    old, _ = serve(rust, folder)
+    old, stop_old = serve(rust, folder)
     path = '/api/overview'
 
     def sync_status(addr):
@@ -439,3 +441,44 @@ with ExitStack() as stack:
     recovered = observe_sync(lambda status: not status['pending'] and not status['attachmentsWaiting'] and status['lastOk'])
     assert recovered['lastError'] is None and sync_status(new) == recovered
     print('PASS: Go reports Rust worker backlog, attachment wait, failure and recovery from the shared store')
+
+    stop_old()
+    stop_new()
+    login_phrase = 'local auth fixture'
+    old, _ = serve(rust, password=login_phrase)
+    new, _ = serve(go, password=login_phrase)
+
+    def auth_request(addr, path, body=None, **headers):
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request(f'http://{addr}{path}', data=body, headers=headers)
+        try:
+            reply = urllib.request.urlopen(req, timeout=3)
+        except urllib.error.HTTPError as error:
+            reply = error
+        with reply:
+            return reply.status, reply.headers, json.load(reply) if reply.headers.get_content_type() == 'application/json' else reply.read()
+
+    login = json.dumps({'password': login_phrase}).encode()
+    invalid = b'{"password":"different fixture value"}'
+    for addr in (old, new):
+        status, _, methods = auth_request(addr, '/auth/methods')
+        assert (status, methods) == (200, {'password': True, 'oidc': False}), (status, methods)
+        assert auth_request(addr, '/healthz')[0] == 200
+        assert auth_request(addr, '/api/overview')[::2] == (401, {'error': 'login required'})
+        assert auth_request(addr, '/api/login', b'x'*4097)[::2] == (413, {'error': 'too large'})
+        assert auth_request(addr, '/api/login', invalid)[::2] == (401, {'error': 'wrong password'})
+        status, h, result = auth_request(addr, '/api/login', login)
+        assert (status, result) == (200, {'ok': True})
+        cookie, *attrs = h['Set-Cookie'].split('; ')
+        assert cookie.startswith('lists_session=') and len(cookie.removeprefix('lists_session=')) == 64
+        assert set(attrs) == {'Path=/', 'HttpOnly', 'SameSite=Strict', 'Max-Age=2592000', 'Secure'}
+        assert auth_request(addr, '/api/overview', Cookie=cookie)[0] == 200
+        assert auth_request(addr, '/api/logout', b'', Cookie=cookie)[::2] == (400, {'error': 'missing X-Lists header'})
+        assert auth_request(addr, '/api/logout', b'', **{'Cookie': cookie, 'X-Lists': '1'})[::2] == (200, {'ok': True})
+        assert auth_request(addr, '/api/overview', Cookie=cookie)[::2] == (401, {'error': 'login required'})
+        for _ in range(5):
+            assert auth_request(addr, '/api/login', invalid)[0] == 401
+        status, h, result = auth_request(addr, '/api/login', login)
+        assert (status, result) == (429, {'error': 'too many failed logins'}) and 1 <= int(h['Retry-After']) <= 61
+    print('PASS: Rust and Go agree on password login, session cookies, logout, body limit and throttling')

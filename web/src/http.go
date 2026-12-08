@@ -23,7 +23,7 @@ var assets embed.FS
 
 var version = "go-experiment"
 
-func publicRoutes(db *sql.DB, root *os.Root) http.Handler {
+func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth) http.Handler {
 	routes := http.NewServeMux()
 	asset := func(path, name, contentType string) {
 		body, err := assets.ReadFile(name)
@@ -58,7 +58,7 @@ func publicRoutes(db *sql.DB, root *os.Root) http.Handler {
 		_, _ = io.WriteString(w, "ok")
 	})
 	if db != nil {
-		routes.HandleFunc("GET /api/tasks", localPreview(func(w http.ResponseWriter, r *http.Request) {
+		routes.HandleFunc("GET /api/tasks", func(w http.ResponseWriter, r *http.Request) {
 			now := time.Now()
 			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
 				now = now.In(time.FixedZone("browser", zone*60))
@@ -83,9 +83,9 @@ func publicRoutes(db *sql.DB, root *os.Root) http.Handler {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(tasks)
-		}))
+		})
 		if root != nil {
-			routes.HandleFunc("GET /api/overview", localPreview(func(w http.ResponseWriter, r *http.Request) {
+			routes.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
 				overview, err := core.ReadOverview(r.Context(), db, root, time.Now())
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				if err != nil {
@@ -94,19 +94,24 @@ func publicRoutes(db *sql.DB, root *os.Root) http.Handler {
 					return
 				}
 				_ = json.NewEncoder(w).Encode(overview)
-			}))
-			routes.HandleFunc("GET /api/task", localPreview(func(w http.ResponseWriter, r *http.Request) {
+			})
+			routes.HandleFunc("GET /api/task", func(w http.ResponseWriter, r *http.Request) {
 				serveTaskDetail(w, r, db, root)
-			}))
-			routes.HandleFunc("GET /api/file", localPreview(func(w http.ResponseWriter, r *http.Request) {
+			})
+			routes.HandleFunc("GET /api/file", func(w http.ResponseWriter, r *http.Request) {
 				serveAttachment(w, r, db, root)
-			}))
+			})
 		}
 	}
+	protected := localPreview(auth.guard(routes))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/auth/") {
+			protected.ServeHTTP(w, r)
+			return
+		}
 		routes.ServeHTTP(w, r)
 	})
 }
@@ -162,6 +167,9 @@ func serve(addr string) error {
 	if !net.ParseIP(host).IsLoopback() {
 		return fmt.Errorf("the Go preview can only listen on loopback: %q", addr)
 	}
+	if os.Getenv("LISTS_OIDC_ISSUER") != "" {
+		return errors.New("the Go preview does not support OIDC")
+	}
 	var db *sql.DB
 	var root *os.Root
 	if dir := os.Getenv("LISTS_GO_PREVIEW_DATA"); dir != "" {
@@ -179,7 +187,8 @@ func serve(addr string) error {
 			return err
 		}
 	}
-	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(db, root), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	auth := newPreviewAuth(os.Getenv("LISTS_WEB_PASSWORD"), strings.HasPrefix(strings.ToLower(os.Getenv("LISTS_WEB_URL")), "https://"))
+	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(db, root, auth), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	return s.ListenAndServe()
 }
 

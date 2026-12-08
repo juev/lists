@@ -12,7 +12,7 @@ import (
 )
 
 func TestPublicRoutes(t *testing.T) {
-	h := publicRoutes(nil, nil)
+	h := publicRoutes(nil, nil, newPreviewAuth("", false))
 	for _, c := range []struct{ path, contentType string }{
 		{"/", "text/html; charset=utf-8"}, {"/healthz", "text/plain; charset=utf-8"},
 		{"/manifest.json", "application/manifest+json"}, {"/sw.js", "text/javascript; charset=utf-8"},
@@ -35,7 +35,7 @@ func TestPublicRoutes(t *testing.T) {
 	}
 	for _, path := range []string{"/api/tasks", "/api/task", "/api/file", "/api/overview"} {
 		res := httptest.NewRecorder()
-		h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+		h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil))
 		if res.Code != 404 {
 			t.Fatalf("%s exposed data without an opt-in: status %d", path, res.Code)
 		}
@@ -54,7 +54,7 @@ func TestTaskPreviewRefusesNonLocalHostsAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	h := publicRoutes(db, root)
+	h := publicRoutes(db, root, newPreviewAuth("", false))
 	for _, c := range []struct {
 		method, host, path string
 		status             int
@@ -90,7 +90,7 @@ func TestHealthChecksOnlyExpectedStatus(t *testing.T) {
 	if err := checkHealth(server.Listener.Addr().String()); err == nil || !strings.Contains(err.Error(), "302") {
 		t.Fatalf("redirect: %v", err)
 	}
-	ready := httptest.NewServer(publicRoutes(nil, nil))
+	ready := httptest.NewServer(publicRoutes(nil, nil, newPreviewAuth("", false)))
 	defer ready.Close()
 	if err := checkHealth(ready.Listener.Addr().String()); err != nil {
 		t.Fatal(err)
