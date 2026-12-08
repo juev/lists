@@ -12,15 +12,18 @@ import (
 	"github.com/juev/lists/core/internal/ordering"
 )
 
+var ErrFilterName = errors.New("invalid filter name")
+var ErrFilterSpec = errors.New("invalid filter specification")
+
 // SaveFilter creates a filter when id is empty, otherwise updates its name and criteria.
 func SaveFilter(ctx context.Context, db *sql.DB, id, name, raw string, now time.Time) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || !utf8.ValidString(name) {
-		return "", errors.New("invalid filter name")
+		return "", ErrFilterName
 	}
 	spec, ok := parseFilter(raw)
 	if !ok || !utf8.ValidString(raw) {
-		return "", errors.New("invalid filter specification")
+		return "", ErrFilterSpec
 	}
 	create := id == ""
 	if create {

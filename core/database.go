@@ -42,6 +42,8 @@ var ErrTaskDepth = store.ErrTaskDepth
 var ErrMove = store.ErrMove
 var ErrListName = store.ErrListName
 var ErrDeleteInbox = store.ErrDeleteInbox
+var ErrFilterName = store.ErrFilterName
+var ErrFilterSpec = store.ErrFilterSpec
 var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
@@ -57,6 +59,14 @@ func SetListField(ctx context.Context, db *sql.DB, id, field, value string, now 
 
 func DeleteList(ctx context.Context, db *sql.DB, id string, now time.Time) error {
 	return store.DeleteList(ctx, db, id, now)
+}
+
+func SaveFilter(ctx context.Context, db *sql.DB, id, name, spec string, now time.Time) (string, error) {
+	return store.SaveFilter(ctx, db, id, name, spec, now)
+}
+
+func DeleteFilter(ctx context.Context, db *sql.DB, id string, now time.Time) error {
+	return store.DeleteFilter(ctx, db, id, now)
 }
 
 func CreateChild(ctx context.Context, db *sql.DB, parent, title string, now time.Time) (store.OpenTask, error) {

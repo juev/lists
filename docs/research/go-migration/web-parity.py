@@ -802,3 +802,20 @@ with ExitStack() as stack:
     assert rust_scope('completed') == [] and rust_scope('trash') == []
     assert rust_task(live)['title'] == 'Keep this live task'
     print('PASS: Go clearCompleted validates the cutoff, preserves the boundary day, and bypasses trash')
+
+    matching = go_mutation('add', 'inbox', 'Go HTTP saved filter task')
+    assert edit('addTag', matching, value='FilterFixture')[0] == 200
+    spec = {'tags': ['filterfixture'], 'status': 'open'}
+    status, _, saved = edit('createFilter', name='Go HTTP filter', spec=spec)
+    assert status == 200 and isinstance(saved, dict), 'createFilter'
+    id_ = saved['id']
+    assert [row['id'] for row in rust_scope(f'filter:{id_}')] == [matching]
+    assert edit('updateFilter', id_, name='Invalid', spec={'status': 'invalid'})[0] == 400
+    assert [row['id'] for row in rust_scope(f'filter:{id_}')] == [matching]
+    assert edit('updateFilter', id_, name='Edited filter', spec={'tags': ['unmatched']})[::2] == (200, {'ok': True})
+    assert rust_scope(f'filter:{id_}') == []
+    overview = auth_request(old, '/api/overview', Cookie=rust_cookie)[2]
+    assert isinstance(overview, dict) and any(f['id'] == id_ and f['name'] == 'Edited filter' for f in overview['filters'])
+    assert edit('deleteFilter', id_)[::2] == (200, {'ok': True})
+    assert auth_request(old, f'/api/tasks?scope=filter:{id_}', Cookie=rust_cookie)[0] == 404
+    print('PASS: Go saved filter creation, update and delete are visible in Rust, with malformed edits refused')

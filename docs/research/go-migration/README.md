@@ -174,6 +174,8 @@ The `reopen` fixture checks that reopening an ordinary parent leaves its childre
 
 On the disposable fixture, `emptyTrash` purges exactly the entries in the Rust trash view. `clearCompleted` shares the Completed query's selection, purges rather than moving to trash, and leaves completions on the cutoff day intact. Go rejects malformed cutoffs, including non-string JSON values, rather than widening the purge. Neither purge is a session-undo action.
 
+`createFilter`, `updateFilter` and `deleteFilter` use the Go saved-filter writer. Rust verifies the matching task set, an empty result after a valid edit, unchanged results after a refused edit, and a 404 after deletion.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

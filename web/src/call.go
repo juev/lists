@@ -38,7 +38,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		var call struct {
 			Op, ID, Parent, Title, Text, Scope *string
 			List, Project, Name, Before        *string
-			Value                              json.RawMessage
+			Value, Spec                        json.RawMessage
 		}
 		if !utf8.Valid(body) || json.Unmarshal(body, &call) != nil || call.Op == nil {
 			authError(w, http.StatusBadRequest, "invalid: missing or invalid op")
@@ -89,7 +89,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 				call.ID = &list
 			}
 		}
-		if call.ID == nil && op != "createList" && op != "emptyTrash" && op != "clearCompleted" {
+		if call.ID == nil && op != "createList" && op != "emptyTrash" && op != "clearCompleted" && op != "createFilter" {
 			authError(w, http.StatusBadRequest, "invalid: missing id")
 			return
 		}
@@ -191,6 +191,22 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		case "deleteList":
 			kind = "list"
 			err = core.DeleteList(ctx, db, id, now)
+		case "createFilter", "updateFilter":
+			kind = "filter"
+			if op == "createFilter" {
+				id = ""
+			} else if id == "" {
+				authError(w, http.StatusNotFound, "not found: filter ")
+				return
+			}
+			var saved string
+			saved, err = core.SaveFilter(ctx, db, id, stringValue(call.Name), string(call.Spec), now)
+			if op == "createFilter" {
+				reply = map[string]string{"id": saved}
+			}
+		case "deleteFilter":
+			kind = "filter"
+			err = core.DeleteFilter(ctx, db, id, now)
 		default:
 			authError(w, http.StatusBadRequest, "invalid: unknown operation "+op)
 			return
@@ -203,7 +219,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField), errors.Is(err, core.ErrTaskTag),
 			errors.Is(err, core.ErrTaskRepeat), errors.Is(err, core.ErrOccurrenceCannotReopen),
 			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth), errors.Is(err, core.ErrMove),
-			errors.Is(err, core.ErrListName), errors.Is(err, core.ErrDeleteInbox):
+			errors.Is(err, core.ErrListName), errors.Is(err, core.ErrDeleteInbox), errors.Is(err, core.ErrFilterName), errors.Is(err, core.ErrFilterSpec):
 			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
 		default:
 			authError(w, http.StatusInternalServerError, "could not edit task")
