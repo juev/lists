@@ -1,6 +1,7 @@
 from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import hashlib
 import json
 import shutil
 import socket
@@ -833,3 +834,16 @@ with ExitStack() as stack:
     assert edit('setKeepDone', value=-1)[0] == 400
     assert web_settings(old, rust_cookie) == ('priority', 'day')
     print('PASS: Rust and Go read the same Today sort and completion retention after Go writes and refused inputs')
+
+    attachment = digits.rsplit('=', 1)[1]
+    detail = auth_request(old, card, Cookie=rust_cookie)[2]
+    assert isinstance(detail, dict) and any(f['id'] == attachment for f in detail['attachments'])
+    assert edit('removeAttachment', attachment)[::2] == (200, {'ok': True}), 'removeAttachment'
+    for addr, cookie in ((old, rust_cookie), (new, editor)):
+        assert auth_request(addr, digits, Cookie=cookie)[0] == 404
+    assert (data / 'blobs' / hashlib.sha256(b'0123456789').hexdigest()).read_bytes() == b'0123456789'
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    for addr, cookie in ((old, rust_cookie), (new, editor)):
+        assert auth_request(addr, digits, Cookie=cookie)[::2] == (200, b'0123456789')
+    assert auth_request(old, card, Cookie=rust_cookie)[2] == detail
+    print('PASS: removing an attachment hides its download in both servers, and undo restores metadata and bytes')

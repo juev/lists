@@ -18,6 +18,19 @@ import (
 
 var errFileLimit = errors.New("attachment exceeds file limit")
 
+func RemoveAttachment(ctx context.Context, db *sql.DB, id string, now time.Time) error {
+	return writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
+		clock, err := loadWriteClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := writeNotedFields(ctx, tx, clock, now, "attachment", id, []taskField{{"deleted", true}}, step); err != nil {
+			return err
+		}
+		return materializeEntity(ctx, tx, "attachment", id)
+	})
+}
+
 func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source, name string, now time.Time) (string, error) {
 	info, err := os.Stat(source)
 	if err != nil || !info.Mode().IsRegular() {

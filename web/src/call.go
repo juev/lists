@@ -211,6 +211,9 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		case "deleteFilter":
 			kind = "filter"
 			err = core.DeleteFilter(ctx, db, id, now)
+		case "removeAttachment":
+			kind = "attachment"
+			err = core.RemoveAttachment(ctx, db, id, now)
 		case "setTodaySort":
 			err = core.SetTodaySort(ctx, db, stringValue(text), now)
 		case "setKeepDone":

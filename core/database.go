@@ -70,6 +70,10 @@ func SetKeepDone(ctx context.Context, db *sql.DB, seconds uint64, day bool, now 
 	return store.SetKeepDone(ctx, db, seconds, day, now)
 }
 
+func RemoveAttachment(ctx context.Context, db *sql.DB, id string, now time.Time) error {
+	return store.RemoveAttachment(ctx, db, id, now)
+}
+
 func SaveFilter(ctx context.Context, db *sql.DB, id, name, spec string, now time.Time) (string, error) {
 	return store.SaveFilter(ctx, db, id, name, spec, now)
 }
