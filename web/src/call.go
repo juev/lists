@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,7 @@ import (
 	"github.com/juev/lists/core"
 )
 
-func writableCalls(db *sql.DB) http.HandlerFunc {
+func writableCalls(db *sql.DB, syncFolder func(context.Context) (core.SyncReport, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if missingWriteMarker(r) {
 			authError(w, http.StatusBadRequest, "missing X-Lists header")
@@ -39,6 +40,18 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		now := browserNow(r)
 		ctx := history.ForActor(r.Context(), "")
 		op := *call.Op
+		if op == "sync" {
+			var report core.SyncReport
+			if syncFolder != nil {
+				var err error
+				if report, err = syncFolder(r.Context()); err != nil {
+					authError(w, http.StatusBadGateway, "folder synchronization failed")
+					return
+				}
+			}
+			jsonReply(w, http.StatusOK, map[string]int{"pulled": report.Pulled, "pushed": report.Pushed})
+			return
+		}
 		if op == "undo" {
 			count, err := history.Undo(r.Context(), "", now)
 			if err != nil {

@@ -192,7 +192,7 @@ The writable Go server checks for due notifications every 30 seconds. The Rust `
 
 Before listening, the authenticated writable preview initializes an empty private data directory or runs the same migration as `lists-go migrate` on an existing database. The live fixture starts on an empty volume, checks WAL and Inbox with Rust, and upgrades a legacy fixture with missing projections. When backing up the old schema is blocked, startup fails before serving and leaves the old schema intact. A repeated startup creates no new backup, and Rust reads the same task projection from the migrated database and the restored archive. The read-only preview does not initialize or migrate.
 
-Set `LISTS_SYNC=folder` and `LISTS_SYNC_PATH` to an existing plaintext v2 vault to enable a background register and attachment pass in the authenticated writable preview. The test uses separate databases for a live Rust peer and Go: edits reach both peers, Rust downloads the Go blob, and vault metadata corruption and repair update the Go overview without republishing logs. The preview scans every two seconds, refuses sealed and externally configured local sync state, and does not select/create a vault, switch vaults, compact automatically or expose the manual sync API.
+Set `LISTS_SYNC=folder` and `LISTS_SYNC_PATH` to an existing plaintext v2 vault to enable a background register and attachment pass in the authenticated writable preview. The test uses separate databases for a live Rust peer and Go: edits reach both peers, Rust downloads the Go blob, and vault metadata corruption and repair update the Go overview without republishing logs. The authenticated `sync` call runs the same pass serially with the worker, returns Rust-shaped counts (zero when off), and reports a failure without leaking the local vault path. The preview scans every two seconds, refuses sealed and externally configured local sync state, and does not select/create a vault, switch vaults or compact automatically.
 
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
@@ -213,6 +213,8 @@ python3 docs/research/go-migration/web-parity.py /path/to/rust/lists-web "$scrat
 ```
 
 To build and smoke-test the Linux Go artifact without publishing it, run `bash docs/research/go-migration/check-go-image.sh "$scratch/lists-web-preview"` on a Docker host of the matching architecture. It starts a nonroot scratch image with a read-only root, creates a fresh volume, uploads an attachment after password login, and checks the task and bytes after replacing the container with a new one on the same volume. It uses Docker's init and host networking with the existing loopback listener; this is not a replacement for the Rust Compose deployment, and the root `Dockerfile` remains unchanged. The migration workflow runs this check without a registry push.
+
+The [Linux CI smoke at `1e12a38`](https://github.com/juev/lists/actions/runs/48072672946/job/147499372224) passed with `linux/amd64`, UID/GID `10001:10001`, and reported `17,580,712` bytes from `docker image inspect .Size`. This is neither a compressed registry transfer size nor a comparison with a feature-equivalent Rust image.
 
 ## Reproduce the first checkpoint
 

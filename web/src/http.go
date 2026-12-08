@@ -65,7 +65,7 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 	if db != nil {
 		if write && auth.requiresSession() {
 			auth.writeDB = db
-			routes.HandleFunc("POST /api/call", writableCalls(db))
+			routes.HandleFunc("POST /api/call", writableCalls(db, auth.syncFolder))
 			if auth.tokens != nil {
 				routes.HandleFunc("GET /api/tokens", auth.tokens.manage)
 				routes.HandleFunc("POST /api/tokens", auth.tokens.manage)
@@ -351,18 +351,28 @@ func serve(addr string) error {
 		workers.Go(func() { auth.push.run(ctx, db) })
 	}
 	if folderPath != "" {
-		workers.Go(func() { runFolderSync(ctx, db, root, folderPath) })
+		gate := make(chan struct{}, 1)
+		auth.syncFolder = func(ctx context.Context) (core.SyncReport, error) {
+			select {
+			case gate <- struct{}{}:
+				defer func() { <-gate }()
+			case <-ctx.Done():
+				return core.SyncReport{}, ctx.Err()
+			}
+			return core.SyncFolder(ctx, db, root, folderPath, time.Now())
+		}
+		workers.Go(func() { runFolderSync(ctx, auth.syncFolder) })
 	}
 	s := http.Server{Handler: publicRoutes(db, root, auth, write), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	return s.Serve(listener)
 }
 
-func runFolderSync(ctx context.Context, db *sql.DB, local *os.Root, path string) {
+func runFolderSync(ctx context.Context, pass func(context.Context) (core.SyncReport, error)) {
 	// shortcut: scan on every tick, add change detection before using large vaults.
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		_ = core.SyncFolder(ctx, db, local, path, time.Now()) // The overview reads the saved status.
+		_, _ = pass(ctx) // The overview reads the saved status.
 		select {
 		case <-ctx.Done():
 			return

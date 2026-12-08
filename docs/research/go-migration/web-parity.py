@@ -1189,8 +1189,15 @@ with ExitStack() as stack:
 
     replace_vault(b'{"format":99}')
     wait_go_sync(lambda state: state['lastError'] == 'folder synchronization failed')
+    manual = encode({'op': 'sync'})
+    assert auth_request(peer_new, peer_call, manual)[0] == 401
+    assert auth_request(peer_new, peer_call, manual, Cookie=peer_auth['Cookie'])[0] == 400
+    assert auth_request(peer_new, peer_call, manual, **peer_auth)[::2] == (502, {'error': 'folder synchronization failed'}), 'manual sync must report a refused vault'
     replace_vault(original)
     wait_go_sync(lambda state: state['lastError'] is None and state['pending'] == state['attachmentsWaiting'] == 0)
+    for _ in range(2):
+        assert auth_request(peer_new, peer_call, manual, **peer_auth)[::2] == (200, {'pulled': 0, 'pushed': 0})
+    assert auth_request(new, peer_call, manual, **writes)[::2] == (200, {'pulled': 0, 'pushed': 0})
     assert {p.name: p.read_bytes() for p in (peer_folder / 'lists' / 'log').glob('*.jsonl')} == published
     stop_peer_new()
-    print('PASS: Go folder worker exchanges tasks with a live Rust peer, transfers blob bytes, and recovers without replaying logs')
+    print('PASS: Go folder worker and authenticated manual sync exchange tasks and blobs with Rust, refuse a bad vault, and recover without replay')
