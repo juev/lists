@@ -33,7 +33,7 @@ func TestPublicRoutes(t *testing.T) {
 			t.Error("index missing version substitution or frame policy")
 		}
 	}
-	for _, path := range []string{"/api/tasks", "/api/file"} {
+	for _, path := range []string{"/api/tasks", "/api/task", "/api/file"} {
 		res := httptest.NewRecorder()
 		h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
 		if res.Code != 404 {
@@ -63,6 +63,7 @@ func TestTaskPreviewRefusesNonLocalHostsAndWrites(t *testing.T) {
 		{http.MethodPost, "localhost:8080", "/api/tasks?scope=all", http.StatusMethodNotAllowed},
 		{http.MethodGet, "[::1]:8080", "/api/tasks?scope=invalid", http.StatusBadRequest},
 		{http.MethodGet, "example.com", "/api/file", http.StatusForbidden},
+		{http.MethodGet, "example.com", "/api/task", http.StatusForbidden},
 		{http.MethodPost, "localhost:8080", "/api/file", http.StatusMethodNotAllowed},
 	} {
 		req := httptest.NewRequest(c.method, c.path, nil)

@@ -29,6 +29,10 @@ func OpenDatabase(dir, mode string) (*sql.DB, error) {
 
 var ErrBadScope = errors.New("bad scope")
 
+func ReadTaskDetail(ctx context.Context, db *sql.DB, root *os.Root, id string) (store.TaskDetail, error) {
+	return store.ReadTaskDetail(ctx, db, root, id)
+}
+
 func OpenAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, id string) (store.Attachment, *os.File, error) {
 	return store.OpenAttachment(ctx, db, root, task, id)
 }

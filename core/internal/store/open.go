@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"os"
 	"strings"
 )
 
@@ -65,6 +66,35 @@ func CompletedTasks(ctx context.Context, db *sql.DB, wontOnly bool) ([]OpenTask,
 
 func TrashTasks(ctx context.Context, db *sql.DB) ([]OpenTask, error) {
 	return queryTasks(ctx, db, `WHERE t.deleted=1 AND t.purged=0 ORDER BY t.title, t.id`)
+}
+
+type TaskDetail struct {
+	Task        OpenTask
+	Subtasks    []OpenTask
+	Attachments []Attachment
+}
+
+func ReadTaskDetail(ctx context.Context, db *sql.DB, root *os.Root, id string) (TaskDetail, error) {
+	var detail TaskDetail
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return detail, err
+	}
+	defer tx.Rollback()
+	rows, err := queryTasks(ctx, tx, `WHERE t.id=? AND t.purged=0`, id)
+	if err != nil {
+		return detail, err
+	}
+	if len(rows) == 0 {
+		return detail, sql.ErrNoRows
+	}
+	detail.Task = rows[0]
+	detail.Subtasks, err = queryTasks(ctx, tx, `WHERE t.eff_parent=? AND t.deleted=0 AND t.purged=0 ORDER BY t.pos, t.id`, id)
+	if err != nil {
+		return detail, err
+	}
+	detail.Attachments, err = Attachments(ctx, tx, root, id)
+	return detail, err
 }
 
 type taskQuerier interface {

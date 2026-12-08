@@ -79,6 +79,9 @@ func publicRoutes(db *sql.DB, root *os.Root) http.Handler {
 			_ = json.NewEncoder(w).Encode(tasks)
 		}))
 		if root != nil {
+			routes.HandleFunc("GET /api/task", localPreview(func(w http.ResponseWriter, r *http.Request) {
+				serveTaskDetail(w, r, db, root)
+			}))
 			routes.HandleFunc("GET /api/file", localPreview(func(w http.ResponseWriter, r *http.Request) {
 				serveAttachment(w, r, db, root)
 			}))

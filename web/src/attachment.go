@@ -51,12 +51,9 @@ func serveAttachment(w http.ResponseWriter, r *http.Request, db *sql.DB, root *o
 		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
 	}
 	kind, disposition := "application/octet-stream", "attachment"
-	if q.Has("view") {
-		switch a.MIME {
-		case "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf":
-			kind, disposition = a.MIME, "inline"
-			h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-		}
+	if q.Has("view") && attachmentPreview(a.MIME) != nil {
+		kind, disposition = a.MIME, "inline"
+		h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	}
 	h.Set("Content-Type", kind)
 	h.Set("Content-Disposition", disposition+"; filename*=UTF-8''"+encodeAttachmentName(a.Name))

@@ -302,3 +302,25 @@ with ExitStack() as stack:
         got = file_reply(new, path, method, range_)
         assert got == want, (path, method, range_, got, want)
     print(f'PASS: Rust and Go match {len(cases)} local attachment HTTP cases: download, preview, HEAD and ranges')
+
+    note = '# План 😀\n\n**важно** и *срочно*, см. [сайт](https://example.org)\n\n| а | б |\n|---|---|\n| **1** | 2 |'
+    call('setNotes', id=item, value=note)
+    children = [call('addSubtask', parent=item, title=f'Detail: {title}')['id'] for title in ('z', 'a')]
+    call('complete', id=children[0])
+    for detail_id in (item, *children, trashed[0]['id']):
+        path = f'/api/task?id={detail_id}'
+        want = read(old, path)
+        data = json.loads(want[2])
+        if detail_id == item:
+            assert data['task']['notes'] == note and data['tables'] and data['markdown']
+            assert [row['id'] for row in data['subtasks']] == children and data['subtasks'][0]['done']
+            assert len(data['attachments']) == 4 and all(a['present'] for a in data['attachments'])
+            assert {a['preview'] for a in data['attachments']} == {None, 'image'}
+        assert data['task']['id'] == detail_id
+        got = read(new, path)
+        assert got[:2] == want[:2], (path, got[:2], want[:2])
+        assert json.dumps(json.loads(got[2]), sort_keys=True) == json.dumps(data, sort_keys=True), (path, json.loads(got[2]), data)
+    path = '/api/task?id=not-present'
+    want = file_reply(old, path, 'GET', '')
+    assert want[0] == 404 and file_reply(new, path, 'GET', '') == want
+    print('PASS: Go task detail matches live Rust for child order, attachments, UTF-16 notes, trash and missing IDs')
