@@ -26,11 +26,13 @@ with ExitStack() as stack:
                    ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value''')
     db.close()
 
-    def serve(binary):
+    def serve(binary, folder=None):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             addr = f'127.0.0.1:{sock.getsockname()[1]}'
         env = {'TZ': 'UTC', 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
+        if folder is not None:
+            env.update(LISTS_SYNC='folder', LISTS_SYNC_PATH=str(folder))
         if binary == go:
             env['LISTS_GO_PREVIEW_DATA'] = str(data)
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL)
@@ -42,7 +44,7 @@ with ExitStack() as stack:
         stack.callback(stop)
         for _ in range(25):
             if subprocess.run([binary, 'healthcheck'], env=env, capture_output=True).returncode == 0:
-                return addr
+                return addr, stop
             time.sleep(.1)
         raise RuntimeError(f'{binary.name} did not become ready')
 
@@ -50,7 +52,8 @@ with ExitStack() as stack:
         with urllib.request.urlopen(f'http://{addr}{path}', timeout=3) as reply:
             return reply.status, [reply.headers.get_all(key) for key in headers], reply.read()
 
-    old, new = serve(rust), serve(go)
+    old, stop_old = serve(rust)
+    new, _ = serve(go)
     for path in paths:
         a, b = read(old, path), read(new, path)
         assert a[:2] == b[:2], (path, a[:2], b[:2])
@@ -403,3 +406,36 @@ with ExitStack() as stack:
     want = file_reply(old, path, 'GET', '')
     assert want[0] == 404 and file_reply(new, path, 'GET', '') == want
     print('PASS: Go matches Rust for saved manual Today order and missing lists')
+
+    stop_old()
+    folder = data.parent / 'remote'
+    folder.mkdir()
+    subprocess.run([go_cli, 'folder-init', folder], check=True, env={'TZ': 'UTC'}, timeout=5)
+    vault = folder / 'lists' / 'vault.json'
+    original = vault.read_bytes()
+    vault.write_text('{"format":99}')
+    old, _ = serve(rust, folder)
+    path = '/api/overview'
+
+    def sync_status(addr):
+        return json.loads(read(addr, path)[2])['sync']
+
+    def observe_sync(condition):
+        deadline = time.monotonic() + 8
+        while True:
+            status = sync_status(old)
+            if condition(status):
+                return status
+            assert time.monotonic() < deadline, status
+            time.sleep(.05)
+
+    stuck = observe_sync(lambda status: status['lastError'])
+    assert stuck['configured'] and stuck['pending'] > 0 and stuck['attachmentsWaiting'] > 0 and stuck['lastOk'] is None
+    assert sync_status(new) == stuck
+    repaired = vault.with_suffix('.tmp')
+    repaired.write_bytes(original)
+    repaired.replace(vault)
+    call('sync')
+    recovered = observe_sync(lambda status: not status['pending'] and not status['attachmentsWaiting'] and status['lastOk'])
+    assert recovered['lastError'] is None and sync_status(new) == recovered
+    print('PASS: Go reports Rust worker backlog, attachment wait, failure and recovery from the shared store')
