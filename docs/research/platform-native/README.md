@@ -72,11 +72,17 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   against the source assets, redirect/status refusal and the database operations.
   Normal Go server startup is deliberately unavailable until the protected API
   can be served. The shipping Dockerfile still builds Rust.
+- The Go `All` query reuses the SQLite projection from the Go research branch
+  (`aee6601fdffdb459ac131308639951d59e6ea276`). The ordered JSON rows match the
+  live Rust `/api/tasks?scope=all` response on a three-task fixture with Unicode
+  notes and a tag. This tests the projection, not a Go HTTP or auth route.
 
 From the repository root, after building the Rust example as above:
 
 ```sh
-LISTS_RUST_READER="$scratch/target/debug/examples/lists" CGO_ENABLED=0 go test -count=1 ./...
+CARGO_TARGET_DIR="$scratch/target" cargo build --locked --manifest-path web/Cargo.toml
+LISTS_RUST_READER="$scratch/target/debug/examples/lists" \
+  LISTS_RUST_WEB="$scratch/target/debug/lists-web" CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=0 go vet ./...
 rustc --edition 2021 --test docs/research/platform-native/check-hlc-rust.rs -o "$scratch/clock-rust"
 "$scratch/clock-rust"
