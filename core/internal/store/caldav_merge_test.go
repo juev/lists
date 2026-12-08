@@ -51,10 +51,11 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if remote == nil || remote.State == nil {
 		t.Fatal("Rust object has no Lists state")
 	}
-	if err := writeTransaction(ctx, db, func(tx *sql.Tx) error {
-		return mergeCalDAVTaskFields(ctx, tx, "inbox", remote, now)
-	}); err != nil {
-		t.Fatal(err)
+	if applied, err := mergeCalDAVObject(ctx, db, "inbox", inbox, objects[0].Href, etag, body, now); err != nil || !applied {
+		t.Fatalf("first Rust object pull: %v (%v)", applied, err)
+	}
+	if applied, err := mergeCalDAVObject(ctx, db, "inbox", inbox, objects[0].Href, etag, body, now); err != nil || applied {
+		t.Fatalf("same Rust object replay: %v (%v)", applied, err)
 	}
 	got, err := ReadTask(ctx, db, remote.UID)
 	if err != nil || got.Title != "Rust CalDAV fixture" || got.DueText() != "2099-01-31T18:30" ||
