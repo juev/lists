@@ -1,0 +1,27 @@
+[
+  {
+    "name": "dated and cancelled",
+    "body": "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID: item-1 \r\nSUMMARY: Купить\\, хлеб \\; сыр \r\nDESCRIPTION:one\\Ntwo\\\\three\\\r\nDTSTART;TZID=Asia/Tokyo:20261208T231530\r\nDUE;VALUE=DATE:20261209\r\nCOMPLETED:20261208T235959Z\r\nSTATUS: cancelled \r\nPRIORITY: 4 \r\nCATEGORIES: Work  Items,Comma\\,Tag,,École\r\nCATEGORIES:WORK ITEMS,ΟΣ,İ\r\nRELATED-TO;RELTYPE=CHILD:ignored\r\nRELATED-TO;RELTYPE=\"parent\": project-1 \r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+    "want": {"uid":"item-1","title":"Купить, хлеб ; сыр","notes":"one\ntwo\\three","start":"2026-12-08T23:15","due":"2026-12-09","completed":"2026-12-09T00:59","priority":3,"tags":["comma,tag","i̇","work-items","école","ος"],"done":true,"wont":true,"parent":"project-1"}
+  },
+  {
+    "name": "completion by timestamp",
+    "body": "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:id\\,raw\nDTSTART:20260230\nDUE:20261025T013000Z\nCOMPLETED:20261025T055920\nSTATUS:NEEDS-ACTION\nPRIORITY:+5\nRELATED-TO: \nRELATED-TO:do-not-fall-through\nEND:VTODO\nEND:VCALENDAR\n",
+    "want": {"uid":"id\\,raw","title":"","notes":"","start":null,"due":"2026-10-25T02:30","completed":"2026-10-25T05:59","priority":2,"tags":[],"done":true,"wont":false,"parent":null}
+  },
+  {
+    "name": "status without valid completion",
+    "body": "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:status-only\nCOMPLETED:bad\nSTATUS:completed\nPRIORITY:9\nEND:VTODO\nEND:VCALENDAR\n",
+    "want": {"uid":"status-only","title":"","notes":"","start":null,"due":null,"completed":null,"priority":1,"tags":[],"done":true,"wont":false,"parent":null}
+  },
+  {
+    "name": "no UID in first VTODO",
+    "body": "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID: \nEND:VTODO\nBEGIN:VTODO\nUID:later\nEND:VTODO\nEND:VCALENDAR\n",
+    "want": null
+  },
+  {
+    "name": "foreign event",
+    "body": "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:event\nEND:VEVENT\nEND:VCALENDAR\n",
+    "want": null
+  }
+]

@@ -11,6 +11,7 @@ on:
       - core/examples/**
       - core/internal/**
       - core/src/db.rs
+      - core/src/caldav/map.rs
       - docs/research/go-migration/**
       - web/src/**
       - apple/**
@@ -39,6 +40,7 @@ jobs:
           rustup toolchain install
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
           cargo build --locked --manifest-path core/Cargo.toml --example demo --example lists --example markdown_newline
+          cargo test --locked --manifest-path core/Cargo.toml --lib caldav::map::tests::go_mapping_reference -- --exact
           export LISTS_RUST_READER="$CARGO_TARGET_DIR/debug/examples/lists"
           export LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo"
           export LISTS_RUST_MARKDOWN="$CARGO_TARGET_DIR/debug/examples/markdown_newline"

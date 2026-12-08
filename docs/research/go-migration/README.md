@@ -171,6 +171,8 @@ The read-only discovery code accepts an empty home, then finds the VTODO calenda
 
 The same Radicale fixture also checks the object read path. A depth-one `PROPFIND` lists object paths with ETags; `GET` returns the corresponding ETag and UTF-8 iCalendar body. The fixture reads and parses both VTODO and VEVENT, preserves an escaped object name and distinguishes HTTP 404 from an empty body. The unit suite rejects an incomplete listing instead of silently treating a refused entry as deleted, and checks the 32 MiB object limit and invalid UTF-8. Parsing retains unknown properties, raw parameter values and nested components, and rejects mismatched ends, over 32 nested components, or over 65,536 lines plus parameters. No task materialization or write-back is wired to these reads.
 
+Go and Rust also assert the same [`standard.json`](../../../core/internal/caldav/testdata/standard.json) VTODO projections. The fixture covers floating and TZID wall clocks, UTC conversion across Berlin's DST boundary, date-only and invalid dates, completion, cancellation, priority, escaped notes, normalized Unicode categories and parent relations. Run `go test ./core/internal/caldav -run '^TestReadTaskMatchesRustReference$'` and `cargo test --locked --manifest-path core/Cargo.toml --lib caldav::map::tests::go_mapping_reference -- --exact`. This projection does not yet decode recurrence or the private Lists state.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.

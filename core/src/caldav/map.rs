@@ -550,6 +550,37 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn go_mapping_reference() {
+        if std::env::var_os("LISTS_CALDAV_MAPPING_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "caldav::map::tests::go_mapping_reference"])
+                .env("TZ", "Europe/Berlin")
+                .env("LISTS_CALDAV_MAPPING_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../internal/caldav/testdata/standard.json")).unwrap();
+        let zone = jiff::tz::TimeZone::get("Europe/Berlin").unwrap();
+        assert_eq!(
+            store::system_time_zone().iana_name(),
+            zone.iana_name(),
+            "run with TZ=Europe/Berlin"
+        );
+        for case in cases {
+            let got = ical::parse(case["body"].as_str().unwrap()).and_then(|cal| read(&cal)).map_or(Value::Null, |task| {
+                let s = task.standard;
+                json!({"uid": task.uid, "title": s.title, "notes": s.notes, "start": s.start, "due": s.due,
+                    "completed": task.completed, "priority": s.priority, "tags": s.tags, "done": s.done, "wont": s.wont, "parent": s.parent})
+            });
+            assert_eq!(got, case["want"], "{}", case["name"]);
+        }
+    }
+
     fn stamp(n: u64) -> String {
         format!("{n:012x}-0000-aaaaaaaaaaaa")
     }
