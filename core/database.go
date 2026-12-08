@@ -180,6 +180,10 @@ func ExportMarkdown(ctx context.Context, db *sql.DB, out io.Writer, list string,
 	return store.ExportMarkdown(ctx, db, out, list, now)
 }
 
+func DueNotifications(ctx context.Context, db *sql.DB, since, until time.Time, leads []uint, allDay, summary *string) ([]store.Notification, error) {
+	return store.DueNotifications(ctx, db, since, until, leads, allDay, summary)
+}
+
 func Tasks(ctx context.Context, db *sql.DB, scope string, now time.Time) ([]store.OpenTask, error) {
 	switch scope {
 	case "inbox":

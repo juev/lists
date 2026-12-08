@@ -81,16 +81,7 @@ func (p *pushRegistry) testDelivery(w http.ResponseWriter, r *http.Request, endp
 	case err == nil && status >= 200 && status < 300:
 		jsonReply(w, http.StatusOK, map[string]bool{"ok": true})
 	case status == http.StatusNotFound || status == http.StatusGone:
-		p.mu.Lock()
-		// A retry must not remove a subscription renewed during the delivery.
-		rows := slices.DeleteFunc(slices.Clone(p.browsers), func(row pushBrowser) bool {
-			return row.Endpoint == b.Endpoint && row.P256DH == b.P256DH && row.Auth == b.Auth
-		})
-		if len(rows) != len(p.browsers) {
-			err = p.save(rows)
-		}
-		p.mu.Unlock()
-		if err != nil {
+		if err := p.dropGone(b); err != nil {
 			authError(w, http.StatusInternalServerError, "could not save push subscriptions")
 		} else {
 			authError(w, http.StatusGone, "the browser no longer has this subscription")
@@ -98,4 +89,17 @@ func (p *pushRegistry) testDelivery(w http.ResponseWriter, r *http.Request, endp
 	default:
 		authError(w, http.StatusBadGateway, "the push service refused the notification or could not be reached")
 	}
+}
+
+func (p *pushRegistry) dropGone(b pushBrowser) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// A failed delivery must not remove a replacement with new keys.
+	rows := slices.DeleteFunc(slices.Clone(p.browsers), func(row pushBrowser) bool {
+		return row.Endpoint == b.Endpoint && row.P256DH == b.P256DH && row.Auth == b.Auth
+	})
+	if len(rows) == len(p.browsers) {
+		return nil
+	}
+	return p.save(rows)
 }

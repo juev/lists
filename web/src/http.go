@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -311,6 +312,15 @@ func serve(addr string) error {
 		if err := db.Ping(); err != nil {
 			return err
 		}
+	}
+	if auth.push != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			auth.push.run(ctx, db)
+		}()
+		defer func() { cancel(); <-done }()
 	}
 	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(db, root, auth, write), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	return s.ListenAndServe()

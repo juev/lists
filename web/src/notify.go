@@ -43,6 +43,7 @@ type pushRegistry struct {
 	subject  string
 	mu       sync.Mutex
 	browsers []pushBrowser
+	last     time.Time // Owned by the notification worker.
 }
 
 func openPush(root *os.Root) (*pushRegistry, error) {

@@ -8,7 +8,8 @@
 //! cargo run --example lists -- <data folder> webdav <url> <user>
 //! LISTS_PASSWORD=… cargo run --example lists -- <data folder> sync
 //! cargo run --example lists -- <data folder> sync-off
-//! cargo run --example lists -- <data folder> import <backup.2dodb | todoist.csv | ticktick-backup.csv | omnifocus.csv | main.sqlite | trello.json | todo.json>
+//! cargo run --example lists -- <data folder> import <backup.2dodb | todoist.csv | ticktick-backup.csv | trello.json | todo.json>
+//! cargo run --example lists -- <data folder> due-notifications <since> <until> 09:00 08:00 0,15
 //! ```
 //!
 //! Close the app before pointing this at its folder.
@@ -30,6 +31,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         ("add", [text]) => println!("{}", store.quick_add(text.clone(), None, false, None)?.id),
+        ("due-notifications", [since, until, all_day, summary, leads]) => {
+            use lists_core::{NotificationKind, NotifySettings};
+            let settings = NotifySettings {
+                enabled: true,
+                lead_minutes: leads
+                    .split(',')
+                    .filter(|lead| !lead.is_empty())
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()?,
+                all_day_at: (!all_day.is_empty()).then(|| all_day.clone()),
+                summary_at: (!summary.is_empty()).then(|| summary.clone()),
+            };
+            for n in store.due_notifications(settings, since, until)? {
+                let kind = match n.kind {
+                    NotificationKind::Reminder => "reminder",
+                    NotificationKind::Due => "due",
+                    NotificationKind::Summary => "summary",
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({ "at": n.at, "key": n.key, "kind": kind, "task": n.task_id, "title": n.title, "due": n.due, "count": n.count })
+                );
+            }
+        }
         ("note", [id, text]) => store.set_notes(id.clone(), text.clone())?,
         // Debug form, so that every character of the note is told from its neighbours.
         ("note", [id]) => println!("{:?}", store.task(id.clone())?.notes),
