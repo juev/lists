@@ -168,6 +168,8 @@ The HTTP differential also covers Inbox, list and tag scopes, search with matchi
 
 On a disposable store only, `LISTS_GO_PREVIEW_WRITE=1` enables selected `POST /api/call` mutations: title, notes, dates, priority, tags, repeat rules, completion, decline, undo, undo-close, soft delete/restore, `addSubtask` and `quickAdd`. It requires `LISTS_WEB_PASSWORD`, a valid session and the `X-Lists` header. Rust reads back edits, ordinary and recurring completion, undo and trash transitions; Go also restores an occurrence closed by Rust. The creation fixtures verify sibling order, task fields and undo, and compare list and project quick-entry replies with Rust. Session undo cannot undo another session's edits. Default read-only mode, unauthenticated calls, missing headers and the tested invalid inputs leave the data unchanged. Other mutations are not enabled.
 
+`moveToList` and `moveToProject` append to the destination. The HTTP fixture checks both positions, rejection of a non-project destination and Rust readback after undo. Moving a task to its existing project does not create an undo entry.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

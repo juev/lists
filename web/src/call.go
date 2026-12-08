@@ -37,6 +37,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		}
 		var call struct {
 			Op, ID, Parent, Title, Text, Scope *string
+			List, Project                      *string
 			Value                              json.RawMessage
 		}
 		if !utf8.Valid(body) || json.Unmarshal(body, &call) != nil || call.Op == nil {
@@ -141,6 +142,18 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			err = core.UndoCloseTask(ctx, db, id, now)
 		case "delete", "restore":
 			err = core.SetTaskDeleted(ctx, db, id, op == "delete", now)
+		case "moveToList", "moveToProject":
+			var list, parent string
+			if op == "moveToList" {
+				list = stringValue(call.List)
+			} else {
+				parent = stringValue(call.Project)
+			}
+			if list == "" && parent == "" {
+				authError(w, http.StatusBadRequest, "invalid: missing destination")
+				return
+			}
+			err = core.MoveTaskToEnd(ctx, db, id, list, parent, now)
 		default:
 			authError(w, http.StatusBadRequest, "invalid: unknown operation "+op)
 			return
@@ -156,7 +169,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			authError(w, http.StatusNotFound, "not found: "+kind+" "+id)
 		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField), errors.Is(err, core.ErrTaskTag),
 			errors.Is(err, core.ErrTaskRepeat), errors.Is(err, core.ErrOccurrenceCannotReopen),
-			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth):
+			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth), errors.Is(err, core.ErrMove):
 			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
 		default:
 			authError(w, http.StatusInternalServerError, "could not edit task")

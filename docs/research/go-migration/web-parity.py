@@ -679,3 +679,23 @@ with ExitStack() as stack:
                                         Cookie=rust_cookie, **{'X-Lists': '1'})
     assert status == 200 and isinstance(rust_added, dict) and dict(added, id=rust_added['id']) == rust_added
     print('PASS: Go project quick entry keeps the project list and fields, inserts first and supports undo')
+
+    moved = go_mutation('add', 'inbox', 'Go HTTP move fixture')
+    baseline = rust_task(moved)
+    assert edit('moveToProject', moved, project=project)[::2] == (200, {'ok': True}), 'moveToProject'
+    projected = rust_task(moved)
+    assert projected['list'] == list_ and projected['parent'] == project
+    entries = auth_request(old, path, Cookie=rust_cookie)[2]
+    assert isinstance(entries, list) and entries[-1]['id'] == moved
+    assert edit('moveToProject', moved, project=project)[0] == 200
+    assert edit('moveToProject', moved, project=first_child)[0] == 400
+    assert rust_task(moved) == projected
+    assert edit('moveToList', moved, list=list_)[::2] == (200, {'ok': True})
+    assert rust_task(moved)['parent'] is None
+    entries = auth_request(old, f'/api/tasks?scope=list:{list_}', Cookie=rust_cookie)[2]
+    assert isinstance(entries, list) and entries[-1]['id'] == moved
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(moved) == projected
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(moved) == baseline
+    print('PASS: Go HTTP moves append in both destinations, reject a non-project, and undo restores Rust projections')

@@ -39,6 +39,7 @@ var ErrTaskTag = store.ErrTaskTag
 var ErrTaskRepeat = store.ErrTaskRepeat
 var ErrTaskTitle = store.ErrTaskTitle
 var ErrTaskDepth = store.ErrTaskDepth
+var ErrMove = store.ErrMove
 var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
@@ -83,6 +84,10 @@ func SetTaskRepeat(ctx context.Context, db *sql.DB, id, raw string, now time.Tim
 
 func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, now time.Time) error {
 	return store.SetTaskDeleted(ctx, db, id, deleted, now)
+}
+
+func MoveTaskToEnd(ctx context.Context, db *sql.DB, id, list, parent string, now time.Time) error {
+	return store.MoveTaskToEnd(ctx, db, id, list, parent, now)
 }
 
 func CompleteTask(ctx context.Context, db *sql.DB, id string, wont bool, now time.Time) (store.OpenTask, error) {
