@@ -22,6 +22,29 @@ func ImportCSV(ctx context.Context, db *sql.DB, name string, data []byte, now ti
 	source := strings.TrimLeft(string(data), "\ufeff")
 	r := csv.NewReader(strings.NewReader(source))
 	r.FieldsPerRecord = -1
+	for range 16 {
+		start := r.InputOffset()
+		row, err := r.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return ImportReport{}, err
+		}
+		columns := csvColumns(row, strings.TrimSpace)
+		if columns["Folder Name"] != 0 && columns["List Name"] != 0 && columns["Title"] != 0 {
+			doc, notes, err := tickTickImport(r, columns, len(row), now)
+			if err != nil {
+				return ImportReport{}, err
+			}
+			return writeImport(ctx, db, "TickTick", doc, notes, now)
+		}
+		if start == 0 && (columns["CONTENT"] != 0 || columns["Task ID"] != 0) {
+			break
+		}
+	}
+	r = csv.NewReader(strings.NewReader(source))
+	r.FieldsPerRecord = -1
 	header, err := r.Read()
 	if err != nil {
 		return ImportReport{}, err
