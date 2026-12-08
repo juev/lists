@@ -51,7 +51,7 @@ func parseTaskMoment(text string) (time.Time, bool) {
 
 type taskEdit struct {
 	id, field, before, previousStamp, written string
-	keepOnUndo                                bool
+	keepOnUndo, deleteOnUndo                  bool
 }
 
 func renameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time) error {
@@ -126,6 +126,11 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		projection = `UPDATE tasks SET list_id=coalesce(?1,'inbox'),eff_list=coalesce((SELECT id FROM lists WHERE id=?1 AND deleted=0),'inbox') WHERE id=?2 AND purged=0`
 	case "pos":
 		projection = `UPDATE tasks SET pos=coalesce(?,'') WHERE id=? AND purged=0`
+	case "parent":
+		projection = `UPDATE tasks SET parent_id=?1,eff_parent=?1,
+			parent_stamp=(SELECT stamp FROM fields WHERE kind='task' AND id=?2 AND field='parent'),
+			eff_list=(SELECT eff_list FROM tasks WHERE id=?1),eff_deleted=(SELECT eff_deleted FROM tasks WHERE id=?1)
+			WHERE id=?2 AND purged=0`
 	case "log_of":
 		projection = `UPDATE tasks SET log_of=? WHERE id=? AND purged=0`
 	case "undo": // Occurrence metadata has no projected column.

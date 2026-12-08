@@ -169,6 +169,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   created by Go. Go reopens that Rust-written record and takes back a skipped
   occurrence via `undoClose` on the original task, without overwriting a due
   date that no longer matches the occurrence's saved next date.
+- Go `addSubtask` appends a UUIDv7 child in the parent's list and rejects an
+  empty title or a nested subtask. Rust reads the new child after the existing
+  sibling, then sees only the existing child after Go's session undo.
 
 From the repository root, after building the Rust example as above:
 

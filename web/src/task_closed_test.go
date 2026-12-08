@@ -649,6 +649,63 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Fatal("undoClose on the original task must undo its latest occurrence")
 		}
 	})
+	t.Run("add-subtask-is-readable-by-rust-and-undoable", func(t *testing.T) {
+		older := callRust(map[string]any{"op": "addSubtask", "parent": future, "title": "Existing sibling"})["id"]
+		callGo := func(action map[string]any, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(action)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != status {
+				t.Fatalf("Go %s: HTTP %d, want %d: %s", action["op"], w.Code, status, w.Body.String())
+			}
+			return w
+		}
+		r := callGo(map[string]any{"op": "addSubtask", "parent": future, "title": "  Собрать цифры  "}, 200)
+		var created map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
+			t.Fatal(err)
+		}
+		id, ok := created["id"].(string)
+		if !ok || len(id) != 36 || id[14] != '7' || created["title"] != "Собрать цифры" || created["parent"] != future || created["list"] != list {
+			t.Fatalf("unexpected created subtask: %+v", created)
+		}
+		callGo(map[string]any{"op": "addSubtask", "parent": id, "title": "nested too deep"}, 400)
+		callGo(map[string]any{"op": "addSubtask", "parent": future, "title": "  "}, 400)
+		readRust := func() []map[string]any {
+			t.Helper()
+			request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/task?id="+url.QueryEscape(future), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var card struct{ Subtasks []map[string]any }
+			if err := json.NewDecoder(res.Body).Decode(&card); err != nil || res.StatusCode != 200 {
+				t.Fatalf("Rust task readback: HTTP %d: %v", res.StatusCode, err)
+			}
+			return card.Subtasks
+		}
+		if found := readRust(); len(found) != 2 || found[0]["id"] != older || found[1]["id"] != id || found[1]["title"] != created["title"] {
+			t.Fatalf("Rust did not see the Go-created child: %+v", found)
+		}
+		var undone struct{ Changed int }
+		if err := json.NewDecoder(callGo(map[string]any{"op": "undo"}, 200).Body).Decode(&undone); err != nil || undone.Changed != 1 {
+			t.Fatalf("Go undo: %+v, %v", undone, err)
+		}
+		if found := readRust(); len(found) != 1 || found[0]["id"] != older {
+			t.Fatalf("Rust must see only the original child after undo: %+v", found)
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)

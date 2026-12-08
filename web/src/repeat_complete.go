@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"database/sql"
-	"encoding/hex"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,8 +45,7 @@ func occurrenceID(id string, date time.Time) string {
 	sum := sha1.Sum(append(namespace, id+"|"+date.Format(time.DateOnly)...))
 	sum[6] = sum[6]&0x0f | 0x50
 	sum[8] = sum[8]&0x3f | 0x80
-	s := hex.EncodeToString(sum[:16])
-	return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:]
+	return formatTaskID(sum[:16])
 }
 
 func advanceOccurrence(ctx context.Context, tx *sql.Tx, task store.OpenTask, from, next time.Time, wont bool, now time.Time) ([]taskEdit, error) {

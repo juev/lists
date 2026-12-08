@@ -303,6 +303,28 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
+			case "addSubtask":
+				var parent, title string
+				if json.Unmarshal(fields["parent"], &parent) != nil || parent == "" || len(parent) > 200 {
+					apiError(w, 400, errInvalidTaskID.Error())
+					return
+				}
+				if json.Unmarshal(fields["title"], &title) != nil {
+					apiError(w, 400, errInvalidTitle.Error())
+					return
+				}
+				task, edits, err := createSubtask(r.Context(), db, parent, title, requestTime(r))
+				switch {
+				case errors.Is(err, errInvalidTitle), errors.Is(err, errNestedSubtask):
+					apiError(w, 400, err.Error())
+				case errors.Is(err, sql.ErrNoRows):
+					apiError(w, 404, "task "+parent)
+				case err != nil:
+					apiError(w, 500, "could not create subtask")
+				default:
+					pushEdit(cookie.Value, edits)
+					apiJSON(w, 200, task)
+				}
 			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind", "setRepeat", "addTag", "removeTag", "delete", "restore":
 				field := strings.ToLower(strings.TrimPrefix(op, "set"))
 				var id string
