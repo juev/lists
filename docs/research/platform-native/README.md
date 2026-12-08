@@ -224,6 +224,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Go removes an attachment via a stamped deletion flag without removing its
   content. Rust refuses the download after deletion and serves the original
   bytes again after Go Undo.
+- Go duplicates a task and its visible children and attachment metadata in
+  one transaction. The Rust server reads the copy with the same manual
+  position and task fields as a Rust-created copy. One Go Undo hides the
+  new tree and its copied attachment without changing the original file.
 
 From the repository root, after building the Rust example as above:
 

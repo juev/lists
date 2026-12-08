@@ -138,6 +138,14 @@ func newID(now time.Time) (string, error) {
 }
 
 func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string, extra []newTaskField, now time.Time) (store.OpenTask, []taskEdit, error) {
+	task, edits, err := insertTaskTx(ctx, tx, title, list, pos, parent, extra, now)
+	if err != nil {
+		return task, nil, err
+	}
+	return task, edits, tx.Commit()
+}
+
+func insertTaskTx(ctx context.Context, tx *sql.Tx, title, list, pos, parent string, extra []newTaskField, now time.Time) (store.OpenTask, []taskEdit, error) {
 	if title == "" {
 		return store.OpenTask{}, nil, errInvalidTitle
 	}
@@ -167,8 +175,5 @@ func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string
 		edits = append(edits, edit)
 	}
 	task, err := store.Task(ctx, tx, id)
-	if err != nil {
-		return task, nil, err
-	}
-	return task, edits, tx.Commit()
+	return task, edits, err
 }

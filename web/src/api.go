@@ -461,13 +461,20 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				default:
 					apiJSON(w, 200, list)
 				}
-			case "addSubtask", "quickAdd", "createProject":
+			case "addSubtask", "quickAdd", "createProject", "duplicate":
 				var target, text string
 				var task store.OpenTask
 				var edits []taskEdit
 				var err error
 				now := requestTime(r)
 				switch op {
+				case "duplicate":
+					var id string
+					if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
+						apiError(w, 400, errInvalidTaskID.Error())
+						return
+					}
+					task, edits, err = duplicateTask(r.Context(), db, id, now)
 				case "addSubtask":
 					if json.Unmarshal(fields["parent"], &target) != nil || target == "" || len(target) > 200 {
 						apiError(w, 400, errInvalidTaskID.Error())

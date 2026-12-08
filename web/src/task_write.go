@@ -139,10 +139,16 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 			return edit, errors.New("unsupported filter field")
 		}
 	} else if kind == "attachment" {
-		if field != "deleted" {
+		switch field {
+		case "deleted":
+			projection = `INSERT INTO attachments(deleted,id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted`
+		case "task":
+			projection = `UPDATE attachments SET task_id=? WHERE id=?`
+		case "name", "mime", "sha256", "size":
+			projection = `UPDATE attachments SET ` + field + `=? WHERE id=?`
+		default:
 			return edit, errors.New("unsupported attachment field")
 		}
-		projection = `INSERT INTO attachments(deleted,id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted`
 	} else if kind == "settings" {
 		if field != "keep_done" {
 			return edit, errors.New("unsupported setting")
@@ -279,12 +285,15 @@ func projectField(ctx context.Context, tx *sql.Tx, kind, field, projection, id, 
 		if value != "null" {
 			projected = value
 		}
-	} else if field == "priority" {
+	} else if field == "priority" || field == "size" {
 		var n int64
 		if err := json.Unmarshal([]byte(value), &n); err != nil {
 			return err
 		}
-		projected = min(3, max(0, n))
+		projected = max(0, n)
+		if field == "priority" {
+			projected = min(3, max(0, n))
+		}
 	} else if value != "null" || field == "title" || field == "notes" {
 		var text string
 		if err := json.Unmarshal([]byte(value), &text); err != nil {

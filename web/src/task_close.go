@@ -157,11 +157,11 @@ func undoTaskEdits(ctx context.Context, db *sql.DB, edits []taskEdit, now time.T
 		step := edits[i]
 		if step.keepOnUndo {
 			var current bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fields WHERE kind='task' AND id=? AND field=? AND stamp=?)`, step.id, step.field, step.written).Scan(&current); err != nil || !current {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fields WHERE kind=? AND id=? AND field=? AND stamp=?)`, step.kind, step.id, step.field, step.written).Scan(&current); err != nil || !current {
 				return nil, err
 			}
 			if step.deleteOnUndo {
-				if _, err := writeFieldTx(ctx, tx, "task", step.id, "deleted", "true", "", now); err != nil {
+				if _, err := writeFieldTx(ctx, tx, step.kind, step.id, "deleted", "true", "", now); err != nil {
 					return nil, err
 				}
 			}

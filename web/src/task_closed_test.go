@@ -434,6 +434,73 @@ func TestTaskScopesMatchRust(t *testing.T) {
 				}
 			}
 		})
+		t.Run("duplicate-copies-children-and-attachment", func(t *testing.T) {
+			action := map[string]any{"op": "duplicate", "id": original}
+			want := callRustAt(t, base, action)
+			var wantPos string
+			if err := db.QueryRowContext(t.Context(), `SELECT pos FROM tasks WHERE id=?`, want["id"]).Scan(&wantPos); err != nil {
+				t.Fatal(err)
+			}
+			callRustAt(t, base, map[string]any{"op": "undo"})
+			body, err := json.Marshal(action)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := func(body []byte) map[string]any {
+				t.Helper()
+				r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+				r.AddCookie(cookies[0])
+				r.Header.Set("X-Lists", "1")
+				w := httptest.NewRecorder()
+				goWeb.ServeHTTP(w, r)
+				var value map[string]any
+				if w.Code != 200 {
+					t.Fatalf("Go %s: HTTP %d: %s", body, w.Code, w.Body.String())
+				}
+				if err := json.NewDecoder(w.Body).Decode(&value); err != nil {
+					t.Fatal(err)
+				}
+				return value
+			}
+			got := call(body)
+			id, ok := got["id"].(string)
+			if !ok || id == original || id == want["id"] {
+				t.Fatalf("bad copy id: %v", got["id"])
+			}
+			delete(want, "id")
+			delete(got, "id")
+			if !reflect.DeepEqual(want, got) {
+				t.Fatalf("copy differs: Rust=%v, Go=%v", want, got)
+			}
+			var gotPos string
+			if err := db.QueryRowContext(t.Context(), `SELECT pos FROM tasks WHERE id=?`, id).Scan(&gotPos); err != nil || wantPos != gotPos {
+				t.Fatalf("copy position: Rust=%q, Go=%q: %v", wantPos, gotPos, err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), "GET", base+"/api/task?id="+url.QueryEscape(id), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var detail struct {
+				Subtasks    []struct{ Title string }
+				Attachments []struct{ ID, Name string }
+			}
+			if err := json.NewDecoder(res.Body).Decode(&detail); err != nil || res.StatusCode != 200 || len(detail.Subtasks) != 2 || detail.Subtasks[0].Title != "МОЛОКО" || detail.Subtasks[1].Title != "ХЛЕБ" || len(detail.Attachments) != 1 || detail.Attachments[0].ID == attachment || detail.Attachments[0].Name != "fixture.pdf" {
+				t.Fatalf("Rust copy details: HTTP %d, %+v, %v", res.StatusCode, detail, err)
+			}
+			if call([]byte(`{"op":"undo"}`))["changed"] != float64(1) {
+				t.Fatal("copy did not undo as one action")
+			}
+			var gone, fileGone, originalFileGone bool
+			if err := db.QueryRowContext(t.Context(), `SELECT (SELECT eff_deleted FROM tasks WHERE id=?),
+				(SELECT deleted FROM attachments WHERE id=?),(SELECT deleted FROM attachments WHERE id=?)`, id, detail.Attachments[0].ID, attachment).Scan(&gone, &fileGone, &originalFileGone); err != nil || !gone || !fileGone || originalFileGone {
+				t.Fatalf("after undo: copy deleted=%v, copied file deleted=%v, original file deleted=%v: %v", gone, fileGone, originalFileGone, err)
+			}
+		})
 	})
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
 	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404, "filter:missing": 404} {
