@@ -11,6 +11,8 @@ import (
 
 	"github.com/juev/lists/core/internal/hlc"
 	"github.com/juev/lists/core/internal/registers"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // RenameTask changes a title and its sync register in the same transaction.
@@ -34,7 +36,7 @@ func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, no
 }
 
 func SetTaskDate(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
-	if field != "start" && field != "due" {
+	if field != "start" && field != "due" && field != "remind" {
 		return errors.New("invalid task date field")
 	}
 	if value == "" {
@@ -58,6 +60,51 @@ func SetTaskPriority(ctx context.Context, db *sql.DB, id string, priority int, n
 	return setTaskField(ctx, db, id, "priority", priority, now)
 }
 
+func cleanTag(tag string) string {
+	return cases.Lower(language.Und).String(strings.TrimLeft(strings.TrimSpace(tag), "#"))
+}
+
+func SetTaskTag(ctx context.Context, db *sql.DB, id, tag string, add bool, now time.Time) error {
+	if !utf8.ValidString(tag) {
+		return errors.New("invalid UTF-8 tag")
+	}
+	field, err := registers.TagField(cleanTag(tag), add)
+	if err != nil {
+		return err
+	}
+	return setTaskField(ctx, db, id, field, add, now)
+}
+
+func SetTaskRepeat(ctx context.Context, db *sql.DB, id, raw string, now time.Time) error {
+	if raw == "" {
+		return setTaskField(ctx, db, id, "repeat", nil, now)
+	}
+	var rule repeat
+	if err := json.Unmarshal([]byte(raw), &rule); err != nil || !validImportRepeat(&rule) {
+		return errors.New("invalid repeat rule")
+	}
+	*rule.Interval = max(1, *rule.Interval)
+	return writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
+		var anchor string
+		var subtask bool
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(t.due,t.start,''),
+			EXISTS(SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
+			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&anchor, &subtask); err != nil {
+			return nil, err
+		}
+		if subtask {
+			return nil, errors.New("a subtask has a title only")
+		}
+		if rule.Freq == "monthly" && rule.Monthday == nil && rule.Nth == nil && !rule.FromDone && len(anchor) >= len(dateLayout) {
+			if date, err := time.Parse(dateLayout, anchor[:len(dateLayout)]); err == nil {
+				day := uint32(date.Day())
+				rule.Monthday = &day
+			}
+		}
+		return []taskField{{"repeat", rule}}, nil
+	})
+}
+
 func setTaskField(ctx context.Context, db *sql.DB, id, field string, value any, now time.Time) error {
 	return writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
 		var subtask bool
@@ -65,7 +112,7 @@ func setTaskField(ctx context.Context, db *sql.DB, id, field string, value any, 
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
 			return nil, err
 		}
-		if field != "title" && field != "deleted" && subtask {
+		if subtask && field != "title" && field != "deleted" && !(field == "repeat" && value == nil) {
 			return nil, errors.New("a subtask has a title only")
 		}
 		return []taskField{{field, value}}, nil

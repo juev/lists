@@ -61,7 +61,7 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 		}
 	}
 	for _, tag := range f.Tags {
-		tag = strings.ToLower(strings.TrimLeft(strings.TrimSpace(tag), "#"))
+		tag = cleanTag(tag)
 		if tag != "" {
 			query += ` AND EXISTS (SELECT 1 FROM task_tags g WHERE g.task_id=t.id AND g.tag=?)`
 			args = append(args, tag)
