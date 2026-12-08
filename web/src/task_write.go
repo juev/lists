@@ -71,17 +71,17 @@ func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now t
 	switch field {
 	case "start", "due", "remind":
 		if text == "" {
-			return writeTaskField(ctx, db, id, field, "null", "", now)
+			return writeField(ctx, db, id, field, "null", "", now)
 		}
 		if taskMomentDay(text) == 0 {
 			return taskEdit{}, errInvalidMoment
 		}
 	}
 	value, _ := json.Marshal(text)
-	return writeTaskField(ctx, db, id, field, string(value), "", now)
+	return writeField(ctx, db, id, field, string(value), "", now)
 }
 
-func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected string, now time.Time) (taskEdit, error) {
+func writeField(ctx context.Context, db *sql.DB, id, field, value, expected string, now time.Time) (taskEdit, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return taskEdit{}, err
@@ -136,7 +136,7 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expected st
 			parent_stamp=(SELECT stamp FROM fields WHERE kind='task' AND id=?2 AND field='parent') WHERE id=?2 AND purged=0`
 	case "log_of":
 		projection = `UPDATE tasks SET log_of=? WHERE id=? AND purged=0`
-	case "today_order_current", "today_order_overdue":
+	case "today_sort", "today_order_current", "today_order_overdue":
 		kind = "list" // Today order, like occurrence undo, is register-only.
 	case "undo":
 	case "done", "wont":

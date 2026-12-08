@@ -1083,6 +1083,42 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		callRust(map[string]any{"op": "setTodaySort", "value": "due"})
 		callGo(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{inbox}}, 400)
 	})
+	t.Run("set-today-sort-is-readable-by-rust", func(t *testing.T) {
+		for _, tc := range []struct {
+			mode, want string
+			status     int
+		}{
+			{"start", "start", 200}, {"priority", "priority", 200}, {"manual", "manual", 200}, {"due", "due", 200},
+			{"title", "due", 501}, {"unknown", "due", 400},
+		} {
+			body, err := json.Marshal(map[string]any{"op": "setTodaySort", "value": tc.mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("Go setTodaySort %s: HTTP %d, want %d: %s", tc.mode, w.Code, tc.status, w.Body.String())
+			}
+			request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/overview", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var data map[string]any
+			err = json.NewDecoder(response.Body).Decode(&data)
+			response.Body.Close()
+			if err != nil || response.StatusCode != 200 || data["todaySort"] != tc.want {
+				t.Fatalf("Rust todaySort=%v, want %v: %v", data["todaySort"], tc.want, err)
+			}
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)

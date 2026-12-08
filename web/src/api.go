@@ -371,26 +371,26 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 						apiError(w, 400, "a tag is longer than 196 bytes")
 						return
 					}
-					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatBool(op == "addTag"), "", time.Now())
+					edit, err = writeField(r.Context(), db, id, field, strconv.FormatBool(op == "addTag"), "", time.Now())
 				} else if op == "delete" || op == "restore" {
 					field = "deleted"
-					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatBool(op == "delete"), "", time.Now())
+					edit, err = writeField(r.Context(), db, id, field, strconv.FormatBool(op == "delete"), "", time.Now())
 				} else if field == "repeat" {
 					value := string(fields["value"])
 					if value == "" {
 						value = "null"
 					}
-					edit, err = writeTaskField(r.Context(), db, id, field, value, "", time.Now())
+					edit, err = writeField(r.Context(), db, id, field, value, "", time.Now())
 				} else if field == "project" {
 					var project bool
 					_ = json.Unmarshal(fields["value"], &project)
-					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatBool(project), "", time.Now())
+					edit, err = writeField(r.Context(), db, id, field, strconv.FormatBool(project), "", time.Now())
 				} else if field == "priority" {
 					var priority int64
 					if json.Unmarshal(fields["value"], &priority) != nil || priority < 1 || priority > 3 {
 						priority = 0
 					}
-					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatInt(priority, 10), "", time.Now())
+					edit, err = writeField(r.Context(), db, id, field, strconv.FormatInt(priority, 10), "", time.Now())
 				} else {
 					var text string
 					if err := json.Unmarshal(fields["value"], &text); err != nil && field == "title" {
@@ -418,6 +418,23 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					pushEdit(cookie.Value, []taskEdit{edit})
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
+			case "setTodaySort":
+				var mode string
+				_ = json.Unmarshal(fields["value"], &mode)
+				switch mode {
+				case "manual", "due", "start", "priority":
+				case "title":
+					apiError(w, 501, store.ErrTitleSort.Error())
+					return
+				default:
+					apiError(w, 400, "value")
+					return
+				}
+				if _, err := writeField(r.Context(), db, "inbox", "today_sort", strconv.Quote(mode), "", time.Now()); err != nil {
+					apiError(w, 500, "could not change Today sort")
+					return
+				}
+				apiJSON(w, 200, map[string]bool{"ok": true})
 			case "moveTodayTasks":
 				var group string
 				var ids []string

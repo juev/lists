@@ -197,6 +197,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   the shared Inbox register. Rust reads the new order and the restored order
   after session undo. Cross-group destinations, duplicate task IDs and
   moves in date-sorted Today are refused.
+- Go saves the Today sort setting for manual, due, start and priority modes;
+  Rust reads each of them back. It refuses title sort without changing the
+  stored setting until a compatible Unicode comparator is available.
 
 From the repository root, after building the Rust example as above:
 
