@@ -1618,6 +1618,7 @@ fn read_go_round_trip_fixture() {
     let edited = tasks.iter().find(|t| t.title == "Go CalDAV fixture edit").unwrap();
     assert_eq!(edited.due.as_deref(), Some("2099-01-31T18:30"));
     assert_eq!(edited.remind.as_deref(), Some("2099-01-31T17:00"));
+    assert_eq!(edited.notes, "Concurrent CalDAV edit");
 }
 
 /// The same exchange against a real server, which the test server only imitates:

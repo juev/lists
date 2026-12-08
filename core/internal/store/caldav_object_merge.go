@@ -23,19 +23,23 @@ func mergeCalDAVObject(ctx context.Context, db *sql.DB, root *os.Root, list, cal
 	}
 	applied := false
 	err = writeTransaction(ctx, db, func(tx *sql.Tx) error {
-		var previousETag string
-		err := tx.QueryRowContext(ctx, `SELECT etag FROM caldav_items WHERE href=? AND calendar=? AND uid=? AND raw=? AND problem IS NULL`,
-			href, calendar, remote.UID, body).Scan(&previousETag)
-		switch err {
-		case nil:
-			if previousETag == etag {
+		var previousETag, previousBody string
+		err := tx.QueryRowContext(ctx, `SELECT etag,raw FROM caldav_items WHERE href=? AND calendar=? AND uid=? AND problem IS NULL`,
+			href, calendar, remote.UID).Scan(&previousETag, &previousBody)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		same := previousBody == body
+		if !same && previousBody != "" {
+			previous, err := caldav.ParseCalendar(previousBody)
+			same = err == nil && caldav.Fingerprint(previous) == caldav.Fingerprint(parsed)
+		}
+		if same {
+			if previousETag == etag && previousBody == body {
 				return nil
 			}
-			// Revalidating unchanged content is not a second completion, even without ETags.
-			_, err := tx.ExecContext(ctx, `UPDATE caldav_items SET etag=? WHERE href=?`, etag, href)
-			return err
-		case sql.ErrNoRows:
-		default:
+			// A reformatted copy is not a second occurrence, even without ETags.
+			_, err := tx.ExecContext(ctx, `UPDATE caldav_items SET etag=?,raw=? WHERE href=?`, etag, body, href)
 			return err
 		}
 		if err := saveCalDAVBlobs(root, caldav.AttachmentBlobs(parsed)); err != nil {
@@ -44,13 +48,18 @@ func mergeCalDAVObject(ctx context.Context, db *sql.DB, root *os.Root, list, cal
 		if err := mergeCalDAVTaskFields(ctx, tx, list, remote, now); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO caldav_items(href,calendar,uid,etag,raw) VALUES(?,?,?,?,?)
-			ON CONFLICT(href) DO UPDATE SET calendar=excluded.calendar,uid=excluded.uid,etag=excluded.etag,
-			raw=excluded.raw,synced=NULL,problem=NULL`, href, calendar, remote.UID, etag, body)
+		err = saveCalDAVItem(ctx, tx, calendar, href, remote.UID, etag, body)
 		applied = err == nil
 		return err
 	})
 	return applied && err == nil, err
+}
+
+func saveCalDAVItem(ctx context.Context, tx *sql.Tx, calendar, href, uid, etag, body string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO caldav_items(href,calendar,uid,etag,raw) VALUES(?,?,?,?,?)
+		ON CONFLICT(href) DO UPDATE SET calendar=excluded.calendar,uid=excluded.uid,etag=excluded.etag,
+		raw=excluded.raw,synced=NULL,problem=NULL`, href, calendar, uid, etag, body)
+	return err
 }
 
 func saveCalDAVBlobs(root *os.Root, data map[string][]byte) error {

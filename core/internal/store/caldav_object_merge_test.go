@@ -41,13 +41,18 @@ func TestCalDAVObjectCachesOnlyCommittedChanges(t *testing.T) {
 			t.Fatalf("unchanged content applied after ETag changed: %v (%v)", applied, err)
 		}
 	}
+	const repacked = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nDTSTAMP:20990130T190000Z\r\nSTATUS:CANCELLED\r\nRRULE:FREQ=DAILY;COUNT=3\r\nDUE:20990130\r\nSUMMARY:Daily\r\nUID:repeat\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+	const updated = `"fixture-v2"`
+	if applied, err := mergeCalDAVObject(ctx, db, nil, "inbox", calendar, href, updated, repacked, now); err != nil || applied {
+		t.Fatalf("reordered server response replayed the completion: %v (%v)", applied, err)
+	}
 	got, err := ReadTask(ctx, db, "repeat")
 	if err != nil || got.Done != nil || got.DueText() != "2099-01-31" || got.Repeat == nil || got.Repeat.Count == nil || *got.Repeat.Count != 2 {
 		t.Fatalf("stored task changed on replay: %+v (%v)", got, err)
 	}
 	var cachedETag, cachedBody, uid string
 	if err := db.QueryRowContext(ctx, `SELECT etag,raw,uid FROM caldav_items WHERE href=? AND calendar=?`, href, calendar).
-		Scan(&cachedETag, &cachedBody, &uid); err != nil || cachedETag != etag || cachedBody != body || uid != "repeat" {
+		Scan(&cachedETag, &cachedBody, &uid); err != nil || cachedETag != updated || cachedBody != repacked || uid != "repeat" {
 		t.Fatalf("object cache did not match the committed source: %q/%q (%v)", cachedETag, uid, err)
 	}
 }

@@ -103,15 +103,39 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if err := RenameTask(ctx, db, uid, "Go CalDAV fixture edit", now); err != nil {
 		t.Fatal(err)
 	}
-	updated, err := renderCalDAVTask(ctx, db, root, uid, body, now)
-	if err != nil {
-		t.Fatalf("render Go store state: %v", err)
+	peer := strings.Replace(body, "END:VTODO", "DESCRIPTION:Concurrent CalDAV edit\r\nEND:VTODO", 1)
+	if peer == body {
+		t.Fatal("fixture does not have a VTODO boundary")
 	}
-	if _, err := caldav.PutObject(ctx, address, user, pass, href, etag, updated); err != nil {
-		t.Fatalf("conditional update: %v", err)
+	if _, err := caldav.PutObject(ctx, address, user, pass, href, etag, peer); err != nil {
+		t.Fatalf("publish concurrent peer edit: %v", err)
+	}
+	if err := pushCalDAVTask(ctx, db, root, address, user, pass, "inbox", inbox, href, uid, etag, body, now); err != nil {
+		t.Fatalf("conditional retry did not merge the peer edit: %v", err)
+	}
+	updated, updatedETag, err := caldav.GetObject(ctx, address, user, pass, href)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := caldav.ParseCalendar(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := caldav.ReadTask(verified, time.UTC); task == nil || task.Title != "Go CalDAV fixture edit" || task.Notes != "Concurrent CalDAV edit" {
+		t.Fatalf("server lost one of the concurrent edits: %+v", task)
+	}
+	var cachedETag string
+	if err := db.QueryRowContext(ctx, `SELECT etag FROM caldav_items WHERE href=? AND uid=?`, href, uid).Scan(&cachedETag); err != nil || cachedETag != updatedETag || updatedETag == etag || updatedETag == "" {
+		t.Fatalf("cache did not advance to the write response version: %q vs %q (%v)", cachedETag, updatedETag, err)
 	}
 	if _, err := caldav.PutObject(ctx, address, user, pass, href, etag, body); !errors.Is(err, caldav.ErrConflict) {
 		t.Fatalf("stale PUT did not return a version conflict: %v", err)
+	}
+	if err := pushCalDAVTask(ctx, db, root, address, user, pass, "inbox", inbox, href, uid, updatedETag, updated, now.Add(time.Hour)); err != nil {
+		t.Fatalf("idle pass: %v", err)
+	}
+	if _, current, err := caldav.GetObject(ctx, address, user, pass, href); err != nil || current != updatedETag {
+		t.Fatalf("idle pass rewrote a VTODO: %q vs %q (%v)", current, updatedETag, err)
 	}
 	created, err := CreateTask(ctx, db, "inbox", "Created in Go", now)
 	if err != nil {
