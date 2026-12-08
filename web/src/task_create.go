@@ -151,7 +151,7 @@ func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string
 		if err != nil {
 			return store.OpenTask{}, nil, err
 		}
-		edit, err := writeTaskFieldTx(ctx, tx, id, field.key, string(value), "", now)
+		edit, err := writeFieldTx(ctx, tx, id, field.key, string(value), "", now)
 		if err != nil {
 			return store.OpenTask{}, nil, err
 		}

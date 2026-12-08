@@ -418,6 +418,34 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					pushEdit(cookie.Value, []taskEdit{edit})
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
+			case "moveTodayTasks":
+				var group string
+				var ids []string
+				var after *string
+				if json.Unmarshal(fields["group"], &group) != nil || group != "current" && group != "overdue" {
+					apiError(w, 400, "group")
+					return
+				}
+				if json.Unmarshal(fields["ids"], &ids) != nil || len(ids) == 0 {
+					apiError(w, 400, "ids")
+					return
+				}
+				if raw := fields["after"]; raw != nil && (json.Unmarshal(raw, &after) != nil || after != nil && *after == "") {
+					apiError(w, 400, "after")
+					return
+				}
+				edit, err := moveTodayTasks(r.Context(), db, group, ids, after, requestTime(r))
+				switch {
+				case errors.Is(err, errTodayManual), errors.Is(err, errTodayMoved), errors.Is(err, errTodayDestination):
+					apiError(w, 400, err.Error())
+				case err != nil:
+					apiError(w, 500, "could not reorder Today tasks")
+				default:
+					if edit.written != "" {
+						pushEdit(cookie.Value, []taskEdit{edit})
+					}
+					apiJSON(w, 200, map[string]bool{"ok": true})
+				}
 			case "moveToList", "moveToProject":
 				var id, target string
 				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {

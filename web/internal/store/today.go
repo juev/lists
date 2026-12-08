@@ -20,9 +20,14 @@ func TodayTasks(ctx context.Context, db *sql.DB, now time.Time) ([]TodayTask, er
 		return nil, err
 	}
 	defer tx.Rollback()
+	tasks, _, err := TodayTasksTx(ctx, tx, now)
+	return tasks, err
+}
+
+func TodayTasksTx(ctx context.Context, tx *sql.Tx, now time.Time) ([]TodayTask, string, error) {
 	var raw string
 	if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT value FROM fields WHERE kind='list' AND id='inbox' AND field='today_sort'), '')`).Scan(&raw); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var mode string
 	_ = json.Unmarshal([]byte(raw), &mode)
@@ -33,12 +38,11 @@ func TodayTasks(ctx context.Context, db *sql.DB, now time.Time) ([]TodayTask, er
 	case "priority":
 		order = `t.priority DESC, ` + effectiveDate
 	case "title":
-		return nil, ErrTitleSort
-
+		return nil, mode, ErrTitleSort
 	}
 	window, err := taskCompletionWindow(ctx, tx, now)
 	if err != nil {
-		return nil, err
+		return nil, mode, err
 	}
 	date := now.Format("2006-01-02")
 	rows, err := queryTasks(ctx, tx, `WHERE t.eff_deleted=0 AND `+notArchived+`
@@ -48,7 +52,7 @@ func TodayTasks(ctx context.Context, db *sql.DB, now time.Time) ([]TodayTask, er
 		AND (`+effectiveStart+` IS NULL OR substr(`+effectiveStart+`,1,10) <= ?5)
 		ORDER BY `+order+`, t.pos, t.id`, window[0], window[1], window[2], window[3], date)
 	if err != nil {
-		return nil, err
+		return nil, mode, err
 	}
 	overdue := []TodayTask{}
 	current := []TodayTask{}
@@ -61,13 +65,13 @@ func TodayTasks(ctx context.Context, db *sql.DB, now time.Time) ([]TodayTask, er
 	}
 	if mode == "manual" {
 		if err := applyTodayRanks(ctx, tx, "today_order_overdue", overdue); err != nil {
-			return nil, err
+			return nil, mode, err
 		}
 		if err := applyTodayRanks(ctx, tx, "today_order_current", current); err != nil {
-			return nil, err
+			return nil, mode, err
 		}
 	}
-	return append(overdue, current...), nil
+	return append(overdue, current...), mode, nil
 }
 
 func applyTodayRanks(ctx context.Context, tx *sql.Tx, field string, tasks []TodayTask) error {

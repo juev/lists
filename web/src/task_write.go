@@ -93,19 +93,20 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 			return taskEdit{}, err
 		}
 	}
-	edit, err := writeTaskFieldTx(ctx, tx, id, field, value, expected, now)
+	edit, err := writeFieldTx(ctx, tx, id, field, value, expected, now)
 	if err != nil || edit.written == "" {
 		return edit, err
 	}
 	return edit, tx.Commit()
 }
 
-func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expected string, now time.Time) (taskEdit, error) {
+func writeFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expected string, now time.Time) (taskEdit, error) {
 	var edit taskEdit
 	if id == "" || len(id) > 200 || !utf8.ValidString(id) {
 		return edit, errInvalidTaskID
 	}
 	tag, isTag := strings.CutPrefix(field, "tag:")
+	kind := "task"
 	var projection string
 	switch field {
 	case "title":
@@ -135,7 +136,9 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 			parent_stamp=(SELECT stamp FROM fields WHERE kind='task' AND id=?2 AND field='parent') WHERE id=?2 AND purged=0`
 	case "log_of":
 		projection = `UPDATE tasks SET log_of=? WHERE id=? AND purged=0`
-	case "undo": // Occurrence metadata has no projected column.
+	case "today_order_current", "today_order_overdue":
+		kind = "list" // Today order, like occurrence undo, is register-only.
+	case "undo":
 	case "done", "wont":
 	default:
 		if !isTag {
@@ -157,7 +160,7 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		return edit, errors.New("invalid stored clock")
 	}
 	edit.id, edit.field, edit.before = id, field, "null"
-	err := tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind='task' AND id=? AND field=?`, id, field).Scan(&edit.before, &edit.previousStamp)
+	err := tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind=? AND id=? AND field=?`, kind, id, field).Scan(&edit.before, &edit.previousStamp)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return taskEdit{}, err
 	}
@@ -184,7 +187,7 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		if strings.TrimSpace(value) != "true" && hasTasks {
 			return edit, errProjectHasTasks
 		}
-	} else if field != "title" && field != "deleted" && field != "done" && field != "wont" {
+	} else if kind == "task" && field != "title" && field != "deleted" && field != "done" && field != "wont" {
 		var subtask bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
@@ -203,8 +206,8 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		return edit, errors.New("clock exceeds the stamp range")
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO fields(kind,id,field,value,stamp,dirty)
-		VALUES('task',?,?,?,?,1)
-		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, id, field, value, stamp); err != nil {
+		VALUES(?,?,?,?,?,1)
+		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, kind, id, field, value, stamp); err != nil {
 		return edit, err
 	}
 	if isTag {
@@ -215,7 +218,7 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		}
 	} else if field == "done" || field == "wont" {
 		err = projectTaskClose(ctx, tx, id)
-	} else if field == "undo" {
+	} else if projection == "" {
 		err = nil
 	} else {
 		err = projectTaskField(ctx, tx, field, projection, id, value)

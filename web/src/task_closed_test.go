@@ -1017,6 +1017,72 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		}
 		read(nil, "inbox")
 	})
+	t.Run("move-today-persisted-order-and-undo", func(t *testing.T) {
+		callRust(map[string]any{"op": "setTodaySort", "value": "manual"})
+		callRust(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{later}})
+		callGo := func(payload map[string]any, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != status {
+				t.Fatalf("Go %s: HTTP %d, want %d: %s", payload["op"], w.Code, status, w.Body.String())
+			}
+			return w
+		}
+		read := func() []string {
+			t.Helper()
+			r, err := http.NewRequestWithContext(ctx, "GET", base+"/api/tasks?scope=today", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var today []struct {
+				ID    string
+				Group string `json:"todayGroup"`
+			}
+			if err := json.NewDecoder(res.Body).Decode(&today); err != nil || res.StatusCode != 200 {
+				t.Fatalf("Rust Today: HTTP %d: %v", res.StatusCode, err)
+			}
+			var ids []string
+			for _, task := range today {
+				if task.Group == "current" {
+					ids = append(ids, task.ID)
+				}
+			}
+			return ids
+		}
+		before := read()
+		if len(before) < 2 || before[0] != later {
+			t.Fatalf("Unexpected fixture order: %v", before)
+		}
+		callGo(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{inbox}}, 200)
+		callGo(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{inbox}}, 200)
+		if got := read(); len(got) != len(before) || got[0] != inbox {
+			t.Fatalf("Rust did not read the new Today order: %v", got)
+		}
+		callGo(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{inbox}, "after": child}, 400)
+		callGo(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{inbox, inbox}}, 400)
+		var undo struct{ Changed int }
+		if err := json.NewDecoder(callGo(map[string]any{"op": "undo"}, 200).Body).Decode(&undo); err != nil || undo.Changed != 1 {
+			t.Fatalf("Undo: %+v %v", undo, err)
+		}
+		if got := read(); !reflect.DeepEqual(got, before) {
+			t.Fatalf("Rust did not read the restored Today order: %v, want %v", got, before)
+		}
+		callRust(map[string]any{"op": "setTodaySort", "value": "due"})
+		callGo(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{inbox}}, 400)
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)

@@ -193,6 +193,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   priority and tags, as Rust reads them. An already placed task stays put;
   a subtask, a task with children and a non-project destination are refused.
   Session undo restores the original list and parent.
+- Go `moveTodayTasks` saves the order of one manually sorted Today group in
+  the shared Inbox register. Rust reads the new order and the restored order
+  after session undo. Cross-group destinations, duplicate task IDs and
+  moves in date-sorted Today are refused.
 
 From the repository root, after building the Rust example as above:
 

@@ -39,7 +39,7 @@ func reopenOccurrence(ctx context.Context, tx *sql.Tx, record store.OpenTask, no
 	}
 	var edits []taskEdit
 	write := func(id, field, value string) error {
-		edit, err := writeTaskFieldTx(ctx, tx, id, field, value, "", now)
+		edit, err := writeFieldTx(ctx, tx, id, field, value, "", now)
 		if err == nil {
 			edits = append(edits, edit)
 		}
