@@ -35,6 +35,17 @@ jobs:
         run: make lint
       - name: Test
         run: make test
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Check Go compatibility with the Rust store
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cargo build --locked --manifest-path core/Cargo.toml --example lists
+          LISTS_RUST_READER="$PWD/core/target/debug/examples/lists" go test -count=1 ./...
+          go vet ./...
+          go build -trimpath -o "$RUNNER_TEMP/lists-web-go" ./web/src
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.20.2
@@ -105,7 +116,9 @@ jobs:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ runner.os }}-${{ hashFiles('android/app/build.gradle.kts') }}
       - name: Build the debug APK
-        run: make android
+        run: |
+          cargo build --locked --manifest-path core/Cargo.toml --example lists
+          LISTS_RUST_READER="$PWD/core/target/debug/examples/lists" make android
       # The release goes through R8, and a rule missing from proguard-rules.pro is a crash at run
       # time, not a build error. The APK is built as published, but for the x86_64 emulator and
       # signed with the debug key; the tag workflow builds the signed arm64 one.
@@ -159,6 +172,17 @@ jobs:
         run: make apple
       - name: Run the Swift tests
         run: make apple-test
+      - name: Check Swift compatibility with the Rust store
+        run: |
+          cargo build --locked --manifest-path core/Cargo.toml --example lists
+          swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/clock-swift" \
+            apple/Shared/LogicalClock.swift docs/research/platform-native/check-hlc-swift.swift
+          "$RUNNER_TEMP/clock-swift" test-fixtures/hlc.txt
+          swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/store-swift" \
+            apple/Shared/LogicalClock.swift apple/Shared/NativeStore.swift \
+            docs/research/platform-native/check-store-swift.swift
+          TMPDIR="$RUNNER_TEMP" python3 docs/research/platform-native/check-native-rename.py \
+            core/target/debug/examples/lists "$RUNNER_TEMP/store-swift"
       # A build that compiles can still stop at launch, as 0.3.1 did (#239, #240).
       - name: Start the app
         run: ./scripts/check-launch.sh apple/build/Build/Products/Debug/Lists.app debug

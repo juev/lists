@@ -1,0 +1,103 @@
+# Platform-native Lists core: baseline and verification plan
+
+Baseline: Lists 0.8.10 at `02c173cb7172b8305df801be4561aaf04470176b`.
+This work is separate from the shared Go experiments (#505 and #506/PR #507).
+
+This is a production replacement (R167), not a feasibility branch. The existing
+Rust application is the compatibility oracle until the replacements pass.
+
+| Consumer | Baseline dependency | Target |
+| --- | --- | --- |
+| macOS app, Share Extension, quick-entry helper | Generated Swift UniFFI bindings and `liblists_core` | One Swift implementation used by the existing macOS targets |
+| Android app | Generated Kotlin UniFFI bindings and Rust libraries in `jniLibs` | Kotlin implementation called by the existing app |
+| Self-hosted web | Rust server calls `lists-core` directly; browser UI is HTML/JS | Go server, reusing compatible parts of #505 |
+
+The implementations should share the contracts in `docs/specs/` and their test
+fixtures, not a runtime core. Keep application identities and data directories
+unchanged. The database contains authoritative per-field registers (`fields`),
+plus derived tables such as `tasks`. Preserving only the derived rows would
+appear to work locally but would not preserve merge semantics.
+
+## Baseline check: passed on Linux
+
+With Rust 1.100.0 and Python SQLite 3.53.1, the pinned Rust CLI created a disposable
+database and round-tripped a Unicode note. An independent, read-only SQLite
+connection verified WAL, integrity, the exact task projection and a stamped,
+dirty note register. This is not a native-client or sync test.
+
+From the repository root, with Rust 1.100.0 selected:
+
+```sh
+scratch=$(mktemp -d)
+CARGO_TARGET_DIR="$scratch/target" cargo build --locked --manifest-path core/Cargo.toml --example lists
+TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scratch/target/debug/examples/lists"
+```
+
+## Proposed verification order
+
+1. **One offline mutation.** In Swift and Kotlin, open separate copies of a
+   Rust-created WAL database and rename one task. Verify that only the requested
+   task changed, its authoritative register has an advanced dirty stamp, and the
+   Rust CLI can read the result. Reject an unsupported schema without writing and
+   force a projection error to prove rollback. Open the same database from the
+   macOS app, helper and extension in separate processes; verify contention and
+   readback without linking both SQLite implementations into one process.
+2. **Protocol compatibility.** Verify mixed old/new-client sync, including
+   conflicting edits, encrypted folder/WebDAV data and streamed attachments,
+   compaction/recovery, and CalDAV exchange. A successful local write does not
+   prove that clients converge. Use synthetic fixtures, not user stores.
+3. **Behavior and packaging.** Cover offline task operations, undo, recurrence
+   and time zones, ordering, quick entry, Markdown UTF-16 offsets, imports and
+   backups against the same scenarios. Exercise the real platform apps and
+   verify the delivered build path and package do not require Rust/UniFFI. If web
+   is in scope, check its existing HTTP/auth, reminders, push, PWA and container
+   behavior separately. Rust may still serve as the test oracle during research.
+
+## First implementation checkpoint
+
+- Rust, Swift, Kotlin and Go consume `test-fixtures/hlc.txt`. It distinguishes wire
+  validation from clock observation, including the 16-bit rollover, a clock that
+  moves backward and a non-ASCII digit accepted by Kotlin's numeric parser but
+  refused by Rust.
+- Swift, Kotlin and Go can rename one task in a disposable Rust-created database,
+  leaving its neighbours alone. The original CLI reads the result. The
+  authoritative register advances and stays dirty; a failed projection rolls
+  back. All three checks exercise explicit refusal of an unsupported schema. The
+  Android tests use Robolectric's native SQLite, not a launched APK; the debug
+  APK still contains Rust. The Swift run on Linux linked system SQLite, not
+  Rust and not the macOS app.
+- The Go port covers the 11 public asset/health routes and a compiled
+  `healthcheck`. The command was run against the Rust web server on loopback,
+  including a wildcard listen setting. Go tests check headers and response bytes
+  against the source assets, redirect/status refusal and the database operations.
+  Normal Go server startup is deliberately unavailable until the protected API
+  can be served. The shipping Dockerfile still builds Rust.
+
+From the repository root, after building the Rust example as above:
+
+```sh
+LISTS_RUST_READER="$scratch/target/debug/examples/lists" CGO_ENABLED=0 go test -count=1 ./...
+CGO_ENABLED=0 go vet ./...
+rustc --edition 2021 --test docs/research/platform-native/check-hlc-rust.rs -o "$scratch/clock-rust"
+"$scratch/clock-rust"
+swiftc -swift-version 5 -o "$scratch/clock-swift" \
+  apple/Shared/LogicalClock.swift docs/research/platform-native/check-hlc-swift.swift
+"$scratch/clock-swift" test-fixtures/hlc.txt
+swiftc -swift-version 5 -o "$scratch/store-swift" \
+  apple/Shared/LogicalClock.swift apple/Shared/NativeStore.swift \
+  docs/research/platform-native/check-store-swift.swift
+TMPDIR="$scratch" python3 docs/research/platform-native/check-native-rename.py \
+  "$scratch/target/debug/examples/lists" "$scratch/store-swift"
+```
+
+On Linux, pass `-I docs/research/platform-native/sqlite-module` to the second
+`swiftc` command and provide the system SQLite development headers and library.
+For Android, use the configured SDK/JDK and run the normal binding preparation
+script for the existing app. Pass the Rust CLI as an absolute `LISTS_RUST_READER`
+when running `./gradlew :app:testDebugUnitTest --tests '*LogicalClockTest' --tests
+'*NativeStoreTest'` from `android/`.
+
+**Status: incomplete.** These are isolated compatibility checks, not a product
+cutover. The applications still call Rust. Actual app upgrades, mixed-client
+sync, backup and attachment recovery, protected web routes and release artifacts
+without Rust remain release gates.
