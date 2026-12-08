@@ -61,6 +61,12 @@ func (s *Store) request(method, name string, body io.Reader, headers map[string]
 	if err != nil {
 		return nil, err
 	}
+	if data, ok := body.(sizedBody); ok {
+		req.ContentLength = data.size
+		if data.size == 0 {
+			req.Body = http.NoBody
+		}
+	}
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
@@ -86,19 +92,30 @@ func readBody(body io.Reader, max int64) ([]byte, error) {
 }
 
 func (s *Store) Get(name string) ([]byte, error) {
+	body, err := s.OpenRead(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	return readBody(body, maxObject)
+}
+
+func (s *Store) OpenRead(name string) (io.ReadCloser, error) {
 	res, err := s.request(http.MethodGet, name, nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
-	switch res.StatusCode {
-	case http.StatusNotFound:
-		return nil, nil
-	case http.StatusOK:
-		return readBody(res.Body, maxObject)
-	default:
-		return nil, statusError(http.MethodGet, res.StatusCode)
+	if res.StatusCode == http.StatusOK {
+		return res.Body, nil
 	}
+	res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, fs.ErrNotExist
+	}
+	return nil, statusError(http.MethodGet, res.StatusCode)
 }
 
 func (s *Store) List(dir string) ([]string, error) {
@@ -161,19 +178,40 @@ func (s *Store) empty(method, name string, body io.Reader, headers map[string]st
 }
 
 func (s *Store) Publish(name string, data []byte) error {
-	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00") {
-		return fs.ErrInvalid
-	}
 	if len(data) > maxObject {
 		return errors.New("WebDAV object exceeds size limit")
 	}
+	published, err := s.PublishStream(name, int64(len(data)), func() io.Reader { return bytes.NewReader(data) }, nil)
+	if err != nil || published {
+		return err
+	}
+	current, err := s.Get(name)
+	if err != nil {
+		return err
+	}
+	if current != nil && bytes.Equal(current, data) {
+		return nil
+	}
+	return statusError("MOVE", http.StatusPreconditionFailed)
+}
+
+type sizedBody struct {
+	io.Reader
+	size int64
+}
+
+// PublishStream stages a fixed-length stream and reports false if the final name already exists.
+func (s *Store) PublishStream(name string, size int64, newBody func() io.Reader, beforeMove func(staged string) error) (bool, error) {
+	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00") || size < 0 {
+		return false, fs.ErrInvalid
+	}
 	dir := path.Dir(name)
 	tmp := path.Join(dir, ".lists-"+rand.Text()+".part")
-	put := func() (int, error) { return s.empty(http.MethodPut, tmp, bytes.NewReader(data), nil) }
+	put := func() (int, error) { return s.empty(http.MethodPut, tmp, sizedBody{newBody(), size}, nil) }
 	defer s.empty(http.MethodDelete, tmp, nil, nil)
 	status, err := put()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if status == http.StatusNotFound || status == http.StatusConflict {
 		prefix := ""
@@ -181,35 +219,34 @@ func (s *Store) Publish(name string, data []byte) error {
 			prefix += part + "/"
 			made, err := s.empty("MKCOL", prefix, nil, nil)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if made != http.StatusCreated && made != http.StatusMethodNotAllowed {
-				return statusError("MKCOL", made)
+				return false, statusError("MKCOL", made)
 			}
 		}
 		status, err = put()
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	if status < 200 || status >= 300 {
-		return statusError(http.MethodPut, status)
+		return false, statusError(http.MethodPut, status)
+	}
+	if beforeMove != nil {
+		if err := beforeMove(tmp); err != nil {
+			return false, err
+		}
 	}
 	status, err = s.empty("MOVE", tmp, nil, map[string]string{"Destination": s.target(name).String(), "Overwrite": "F"})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if status >= 200 && status < 300 {
-		return nil
+		return true, nil
 	}
 	if status == http.StatusPreconditionFailed {
-		current, err := s.Get(name)
-		if err != nil {
-			return err
-		}
-		if current != nil && bytes.Equal(current, data) {
-			return nil
-		}
+		return false, nil
 	}
-	return statusError("MOVE", status)
+	return false, statusError("MOVE", status)
 }

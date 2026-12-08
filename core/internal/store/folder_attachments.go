@@ -15,12 +15,52 @@ import (
 	"strconv"
 
 	"github.com/juev/lists/core/internal/folder"
+	"github.com/juev/lists/core/internal/webdav"
 )
 
 type AttachmentReport struct{ Uploaded, Downloaded, Waiting int }
 
 // ExchangeFolderAttachments transfers content after the register pass.
 func ExchangeFolderAttachments(ctx context.Context, db *sql.DB, local *os.Root, remote folder.Store) (AttachmentReport, error) {
+	return exchangeAttachments(ctx, db, local, remote, math.MaxInt64-1,
+		func(name string) (io.ReadCloser, error) { return openBlob(remote.Root, name) },
+		func(in *os.File, name, digest string, limit int64, checkVault func() error) (bool, error) {
+			return copyFolderBlob(in, remote.Root, name, digest, limit, checkVault)
+		})
+}
+
+func ExchangeWebDAVAttachments(ctx context.Context, db *sql.DB, local *os.Root, remote *webdav.Store) (AttachmentReport, error) {
+	return exchangeAttachments(ctx, db, local, remote, 512<<20, remote.OpenRead,
+		func(in *os.File, name, digest string, limit int64, checkVault func() error) (bool, error) {
+			info, err := in.Stat()
+			if err != nil {
+				return false, err
+			}
+			if info.Size() > limit {
+				return false, errFileLimit
+			}
+			check := func(name string) error {
+				body, err := remote.OpenRead(name)
+				if err != nil {
+					return err
+				}
+				return errors.Join(verifyBlob(io.Discard, body, digest, limit), body.Close())
+			}
+			published, err := remote.PublishStream(name, info.Size(), func() io.Reader { return io.NewSectionReader(in, 0, info.Size()) }, func(staged string) error {
+				if err := check(staged); err != nil {
+					return err
+				}
+				return checkVault()
+			})
+			if err != nil || published {
+				return published, err
+			}
+			return false, check(name)
+		})
+}
+
+func exchangeAttachments(ctx context.Context, db *sql.DB, local *os.Root, remote registerRemote, ceiling int64,
+	download func(string) (io.ReadCloser, error), upload func(*os.File, string, string, int64, func() error) (bool, error)) (AttachmentReport, error) {
 	var report AttachmentReport
 	var bound, rawLimit string
 	var configured bool
@@ -47,8 +87,8 @@ func ExchangeFolderAttachments(ctx context.Context, db *sql.DB, local *os.Root, 
 	if err != nil {
 		limit = 512 << 20
 	}
-	if limit == 0 || limit >= math.MaxInt64 {
-		limit = math.MaxInt64 - 1
+	if limit == 0 || limit > uint64(ceiling) {
+		limit = uint64(ceiling)
 	}
 	type blob struct {
 		digest   string
@@ -83,28 +123,27 @@ func ExchangeFolderAttachments(ctx context.Context, db *sql.DB, local *os.Root, 
 		}
 		remotePath := "lists/blobs/" + b.digest[:2] + "/" + b.digest
 		in, err := openBlob(local, localPath)
-		fromLocal := err == nil
-		if fromLocal && b.uploaded {
-			in.Close()
-			continue
-		}
-		dest, destPath := remote.Root, remotePath
-		if errors.Is(err, fs.ErrNotExist) {
-			in, err = openBlob(remote.Root, remotePath)
-			dest, destPath = local, localPath
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			report.Waiting++
-			continue
-		}
 		if err == nil {
-			var published bool
-			published, err = copyFolderBlob(in, dest, destPath, b.digest, int64(limit), checkVault)
-			err = errors.Join(err, in.Close())
+			if b.uploaded {
+				in.Close()
+				continue
+			}
+			published, putErr := upload(in, remotePath, b.digest, int64(limit), checkVault)
+			err = errors.Join(putErr, in.Close())
 			if err == nil && published {
-				if fromLocal {
-					report.Uploaded++
-				} else {
+				report.Uploaded++
+			}
+		} else if errors.Is(err, fs.ErrNotExist) {
+			in, getErr := download(remotePath)
+			if errors.Is(getErr, fs.ErrNotExist) {
+				report.Waiting++
+				continue
+			}
+			err = getErr
+			if err == nil {
+				published, copyErr := copyFolderBlob(in, local, localPath, b.digest, int64(limit), checkVault)
+				err = errors.Join(copyErr, in.Close())
+				if err == nil && published {
 					report.Downloaded++
 				}
 			}
@@ -120,7 +159,22 @@ func ExchangeFolderAttachments(ctx context.Context, db *sql.DB, local *os.Root, 
 	return report, failures
 }
 
-func copyFolderBlob(in *os.File, root *os.Root, name, digest string, limit int64, checkVault func() error) (bool, error) {
+func verifyBlob(dst io.Writer, src io.Reader, digest string, limit int64) error {
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, limit+1))
+	if err != nil {
+		return err
+	}
+	if n > limit {
+		return errFileLimit
+	}
+	if fmt.Sprintf("%x", h.Sum(nil)) != digest {
+		return errors.New("attachment content does not match its digest")
+	}
+	return nil
+}
+
+func copyFolderBlob(in io.Reader, root *os.Root, name, digest string, limit int64, checkVault func() error) (bool, error) {
 	dir := path.Dir(name)
 	if err := root.MkdirAll(dir, 0700); err != nil {
 		return false, err
@@ -131,21 +185,7 @@ func copyFolderBlob(in *os.File, root *os.Root, name, digest string, limit int64
 		return false, err
 	}
 	defer root.Remove(tmp)
-	verify := func(dst io.Writer, src io.Reader) error {
-		h := sha256.New()
-		n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, limit+1))
-		if err != nil {
-			return err
-		}
-		if n > limit {
-			return errFileLimit
-		}
-		if fmt.Sprintf("%x", h.Sum(nil)) != digest {
-			return errors.New("attachment content does not match its digest")
-		}
-		return nil
-	}
-	if err := verify(out, in); err != nil {
+	if err := verifyBlob(out, in, digest, limit); err != nil {
 		return false, errors.Join(err, out.Close())
 	}
 	if err := errors.Join(out.Sync(), out.Close()); err != nil {
@@ -161,7 +201,7 @@ func copyFolderBlob(in *os.File, root *os.Root, name, digest string, limit int64
 		if err != nil {
 			return false, err
 		}
-		if err := errors.Join(verify(io.Discard, old), old.Close()); err != nil {
+		if err := errors.Join(verifyBlob(io.Discard, old, digest, limit), old.Close()); err != nil {
 			return false, err
 		}
 	} else if err != nil {
