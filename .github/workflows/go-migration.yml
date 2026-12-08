@@ -38,9 +38,10 @@ jobs:
         run: |
           rustup toolchain install
           export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
-          cargo build --locked --manifest-path core/Cargo.toml --example demo --example lists
+          cargo build --locked --manifest-path core/Cargo.toml --example demo --example lists --example markdown_newline
           export LISTS_RUST_READER="$CARGO_TARGET_DIR/debug/examples/lists"
           export LISTS_RUST_DEMO="$CARGO_TARGET_DIR/debug/examples/demo"
+          export LISTS_RUST_MARKDOWN="$CARGO_TARGET_DIR/debug/examples/markdown_newline"
           go test -count=1 -v ./...
           go vet ./...
       - name: Compare public HTTP routes and task projections

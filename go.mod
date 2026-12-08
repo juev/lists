@@ -1,9 +1,10 @@
 module github.com/juev/lists
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/ncruces/go-sqlite3 v0.38.2
+	github.com/yuin/goldmark v1.8.7
 	golang.org/x/net v0.63.0
 )
 

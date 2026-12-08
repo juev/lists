@@ -99,6 +99,18 @@ Import and offline restore normalize legacy subtasks with stamped writes (R112):
 
 `init` creates an empty private store, Inbox and device identity with WAL enabled, without a Rust helper or overwriting an existing database. Both implementations use the shared SQL definitions. The initializer's Linux test compares 84 SQLite column/index declarations before Rust opens the database and verifies that Rust can read the Go-created task and keeps the device ID. This is fresh-store initialization, not a schema migration for older databases.
 
+### Markdown Return editing
+
+Go's `core.MarkdownNewline` returns a replacement range and caret position in UTF-16. It continues lists, checkboxes and quotes; removes the marker from an empty item; and leaves ordinary text, code and thematic breaks to the editor. A Rust example feeds the same notes and offsets to `markdown_newline`; the Go test checks the full edit, including surrogate-pair rejection, Cyrillic, emoji and the single-dash Setext exception. The function is not wired into the native editors; Markdown layout, spans and table rendering remain on Rust.
+
+This checkpoint builds the root Go module with Go 1.27.4. `govulncheck -test ./...` reported standard-library advisories on Go 1.27.0 and no vulnerabilities on Go 1.27.4. Earlier measurements retain their original toolchains.
+
+```sh
+cargo build --locked --manifest-path core/Cargo.toml --example markdown_newline
+CGO_ENABLED=0 LISTS_RUST_MARKDOWN="$PWD/core/target/debug/examples/markdown_newline" \
+  go test -count=1 -run '^TestMarkdownNewline' -v ./core
+```
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
@@ -210,7 +222,7 @@ PY
 | --- | --- | --- |
 | SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Shared fresh schema, Linux WAL and lock checks, interoperable offline ZIP backup/restore | Older schema migration, concurrent Rust/Go processes, signed App Group and synced restore |
 | Field clocks and conflict merge (`docs/specs/sync.md`) | Clock, stamp validation, transactional last-writer-wins UPSERT, fractional keys and a mixed Rust/Go register pass | Broader mixed-client fixtures for concurrent edits, tombstones, and recovery |
-| Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Task CLI reads and selected mutations, Quick Add parser, saved filters, close/recurrence undo, local attachments, Lists JSON import/export and Markdown export | Full editing and action history, native quick entry, Markdown UTF-16 editing, remaining formats and application integration |
+| Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Task CLI reads and selected mutations, Quick Add parser, saved filters, close/recurrence undo, local attachments, Lists JSON import/export, Markdown export and UTF-16 Return editing | Full editing and action history, native quick entry, Markdown layout, remaining formats and application integration |
 | Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext vault setup, register exchange with Rust over folder and WebDAV, verified folder attachment streaming and explicit compaction | Folder switching/scheduling, on-demand and legacy blobs, automatic/WebDAV compaction, WebDAV attachments, encryption, CalDAV and broader mixed-client recovery |
 | Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | In-process debug app WAL edit with Rust-backed readback; Go web assets, health endpoint and opt-in task reads | Remove Rust from both apps, verify arm64 and signed helper/extension, and verify full Go API, auth, push, PWA and release containers |
 
