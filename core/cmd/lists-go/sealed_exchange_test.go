@@ -227,3 +227,69 @@ func TestCLISealedAttachmentsWithRust(t *testing.T) {
 		})
 	}
 }
+
+func TestCLISealedCompactionRecoversInFreshRust(t *testing.T) {
+	for _, transport := range []string{"folder", "webdav"} {
+		t.Run(transport, func(t *testing.T) {
+			_, remote, address, id, _ := sealedFixture(t, transport)
+			dir, goCLI := listFixture(t)
+			prefix := "sealed-" + transport
+			goCLI(prefix+"-exchange", address)
+			goCLI("rename", id, "Before sealed compaction")
+			goCLI(prefix+"-exchange", address)
+			goCLI("rename", id, "Recovered after sealed compaction")
+			goCLI(prefix+"-exchange", address)
+			logDir := filepath.Join(remote, "lists", "log")
+			logs, err := filepath.Glob(filepath.Join(logDir, "*.jsonl"))
+			if err != nil || len(logs) != 2 {
+				t.Fatalf("expected two uncompacted Go logs: %v (%v)", logs, err)
+			}
+			stem := strings.TrimSuffix(filepath.Base(logs[1]), ".jsonl")
+			mark := filepath.Join(logDir, stem+".snap")
+			if err := os.Mkdir(mark, 0700); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{dir, prefix + "-compact", address}
+			if err := run(t.Context(), io.Discard, args); err == nil {
+				t.Fatal("compaction ignored the failed marker publication")
+			}
+			snap := filepath.Join(remote, "lists", "snap", stem+".jsonl")
+			body, err := os.ReadFile(snap)
+			if err != nil || !bytes.HasPrefix(body, []byte("LSE1")) {
+				t.Fatalf("expected an authenticated snapshot before marker publication: %v", err)
+			}
+			for _, log := range logs {
+				if _, err := os.Stat(log); err != nil {
+					t.Fatalf("failed marker write removed a covered log: %v", err)
+				}
+			}
+			if err := os.Remove(mark); err != nil {
+				t.Fatal(err)
+			}
+			goCLI(args[1:]...)
+			if got, err := os.ReadFile(snap); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("compaction retry rewrote the snapshot: %v", err)
+			}
+			if info, err := os.Stat(mark); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+				t.Fatalf("expected a clear, empty marker: %v", err)
+			}
+			for _, log := range logs {
+				if _, err := os.Stat(log); !os.IsNotExist(err) {
+					t.Fatalf("verified snapshot did not replace covered log: %v", err)
+				}
+			}
+			fresh := t.TempDir()
+			connect := []string{transport, address}
+			if transport == "webdav" {
+				connect = append(connect, "")
+			}
+			for _, args := range [][]string{connect, {"sync"}, {"list"}} {
+				cmd := exec.CommandContext(t.Context(), os.Getenv("LISTS_RUST_READER"), append([]string{fresh}, args...)...)
+				out, err := cmd.CombinedOutput()
+				if err != nil || args[0] == "list" && string(out) != "inbox		Recovered after sealed compaction\n" {
+					t.Fatalf("fresh Rust %s: %s (%v)", args[0], out, err)
+				}
+			}
+		})
+	}
+}

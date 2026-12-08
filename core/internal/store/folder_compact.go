@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"strconv"
 
 	"github.com/juev/lists/core/internal/folder"
@@ -17,17 +18,37 @@ import (
 
 // CompactFolder replaces this device's acknowledged logs with a plaintext snapshot.
 func CompactFolder(ctx context.Context, db *sql.DB, remote folder.Store) error {
+	return compactFolder(ctx, db, remote, remote.Root)
+}
+
+func CompactSealedFolder(ctx context.Context, db *sql.DB, remote folder.Store, passphrase string) error {
+	sealed, err := openSealedVault(remote, passphrase)
+	if err != nil {
+		return err
+	}
+	return compactFolder(ctx, db, sealed, remote.Root)
+}
+
+func compactFolder(ctx context.Context, db *sql.DB, remote registerRemote, root *os.Root) error {
 	return compact(ctx, db, remote, func() error {
-		parent, err := remote.Root.Open("lists")
+		parent, err := root.Open("lists")
 		if err != nil {
 			return err
 		}
 		return errors.Join(parent.Sync(), parent.Close())
-	}, remote.Root.Remove)
+	}, root.Remove)
 }
 
 func CompactWebDAV(ctx context.Context, db *sql.DB, remote *webdav.Store) error {
 	return compact(ctx, db, remote, nil, remote.Remove)
+}
+
+func CompactSealedWebDAV(ctx context.Context, db *sql.DB, remote *webdav.Store, passphrase string) error {
+	sealed, err := openSealedVault(remote, passphrase)
+	if err != nil {
+		return err
+	}
+	return compact(ctx, db, sealed, nil, remote.Remove)
 }
 
 func compact(ctx context.Context, db *sql.DB, remote registerRemote, syncParent func() error, remove func(string) error) error {
