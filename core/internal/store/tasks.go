@@ -40,6 +40,8 @@ var ErrTaskDate = errors.New("invalid task date")
 var ErrSubtaskField = errors.New("a subtask has a title only")
 var ErrTaskTag = errors.New("invalid tag")
 var ErrTaskRepeat = errors.New("invalid repeat rule")
+var ErrTaskTitle = errors.New("invalid title")
+var ErrTaskDepth = errors.New("a subtask has no subtasks")
 
 func SetTaskDate(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
 	if field != "start" && field != "due" && field != "remind" {
@@ -164,6 +166,19 @@ func writeTasks(ctx context.Context, db *sql.DB, now time.Time, prepare func(*sq
 	return writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
 		return applyTaskWrites(ctx, tx, step, now, prepare)
 	})
+}
+
+func writeTasksReturning(ctx context.Context, db *sql.DB, id string, now time.Time, prepare func(*sql.Tx) ([]taskWrite, error)) (OpenTask, error) {
+	var result OpenTask
+	err := writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
+		if err := applyTaskWrites(ctx, tx, step, now, prepare); err != nil {
+			return err
+		}
+		var err error
+		result, err = ReadTask(ctx, tx, id)
+		return err
+	})
+	return result, err
 }
 
 func applyTaskWrites(ctx context.Context, tx *sql.Tx, step *undoStep, now time.Time, prepare func(*sql.Tx) ([]taskWrite, error)) error {

@@ -17,14 +17,14 @@ type quickDraft struct {
 	priority             int64
 }
 
-func QuickAdd(ctx context.Context, db *sql.DB, list, text string, now time.Time) (string, error) {
+func QuickAdd(ctx context.Context, db *sql.DB, list, text string, first bool, now time.Time) (OpenTask, error) {
 	if !utf8.ValidString(text) {
-		return "", errors.New("invalid Quick Add text")
+		return OpenTask{}, errors.New("invalid Quick Add text")
 	}
 	if list == "" {
 		list = "inbox"
 	}
-	return createTask(ctx, db, list, parseQuickAdd(text, civilDay(now)), false, now)
+	return createTask(ctx, db, list, parseQuickAdd(text, civilDay(now)), false, first, now)
 }
 
 func parseQuickAdd(text string, today time.Time) quickDraft {

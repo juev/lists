@@ -9,18 +9,9 @@ import (
 
 // CompleteTask closes a task or advances its recurring occurrence.
 func CompleteTask(ctx context.Context, db *sql.DB, id string, wont bool, now time.Time) (OpenTask, error) {
-	var result OpenTask
-	err := writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
-		if err := applyTaskWrites(ctx, tx, step, now, func(tx *sql.Tx) ([]taskWrite, error) {
-			return prepareTaskClosure(ctx, tx, id, wont, now)
-		}); err != nil {
-			return err
-		}
-		var err error
-		result, err = ReadTask(ctx, tx, id)
-		return err
+	return writeTasksReturning(ctx, db, id, now, func(tx *sql.Tx) ([]taskWrite, error) {
+		return prepareTaskClosure(ctx, tx, id, wont, now)
 	})
-	return result, err
 }
 
 func prepareTaskClosure(ctx context.Context, tx *sql.Tx, id string, wont bool, now time.Time) ([]taskWrite, error) {

@@ -207,11 +207,11 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		if len(args) == 4 {
 			list = args[3]
 		}
-		id, err := store.QuickAdd(ctx, db, list, args[2], time.Now())
+		task, err := store.QuickAdd(ctx, db, list, args[2], false, time.Now())
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(out, id)
+		_, err = fmt.Fprintln(out, task.ID)
 		return err
 	}
 	if len(args) == 3 && (args[1] == "import-json" || args[1] == "import-csv" || args[1] == "import-things" || args[1] == "import-2do") {
@@ -391,14 +391,18 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 			}
 			return errors.Join(store.SetTaskPriority(ctx, db, args[2], priority, time.Now()), db.Close())
 		case "add", "add-project", "add-child":
-			create := store.CreateTask
+			var id string
+			now := time.Now()
 			switch args[1] {
 			case "add-project":
-				create = store.CreateProject
+				id, err = store.CreateProject(ctx, db, args[2], args[3], now)
 			case "add-child":
-				create = store.CreateChild
+				var task store.OpenTask
+				task, err = store.CreateChild(ctx, db, args[2], args[3], now)
+				id = task.ID
+			default:
+				id, err = store.CreateTask(ctx, db, args[2], args[3], now)
 			}
-			id, err := create(ctx, db, args[2], args[3], time.Now())
 			if err := errors.Join(err, db.Close()); err != nil {
 				return err
 			}

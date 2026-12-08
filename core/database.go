@@ -37,9 +37,23 @@ var ErrTaskDate = store.ErrTaskDate
 var ErrSubtaskField = store.ErrSubtaskField
 var ErrTaskTag = store.ErrTaskTag
 var ErrTaskRepeat = store.ErrTaskRepeat
+var ErrTaskTitle = store.ErrTaskTitle
+var ErrTaskDepth = store.ErrTaskDepth
 var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
+
+func CreateChild(ctx context.Context, db *sql.DB, parent, title string, now time.Time) (store.OpenTask, error) {
+	return store.CreateChild(ctx, db, parent, title, now)
+}
+
+func QuickAdd(ctx context.Context, db *sql.DB, list, text string, now time.Time) (store.OpenTask, error) {
+	return store.QuickAdd(ctx, db, list, text, true, now)
+}
+
+func QuickAddUnder(ctx context.Context, db *sql.DB, parent, text string, now time.Time) (store.OpenTask, error) {
+	return store.QuickAddUnder(ctx, db, parent, text, now)
+}
 
 func NewHistory(db *sql.DB) *ActionHistory { return store.NewHistory(db) }
 

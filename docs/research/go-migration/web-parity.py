@@ -623,3 +623,59 @@ with ExitStack() as stack:
     assert edit('undoClose', task_id)[::2] == (200, {'ok': True}), 'undoClose of Rust recurrence'
     assert rust_task(task_id) == baseline
     print('PASS: Go HTTP undoClose restores the occurrence closed by the Rust server')
+
+    parent = go_mutation('add', 'inbox', 'Go HTTP parent fixture')
+    status, _, existing = auth_request(old, '/api/call', json.dumps(dict(op='addSubtask', parent=parent, title='First')).encode(),
+                                      Cookie=rust_cookie, **{'X-Lists': '1'})
+    assert status == 200 and isinstance(existing, dict)
+    status, _, added = edit('addSubtask', parent=parent, title='Вторая 😀')
+    assert status == 200 and isinstance(added, dict), 'addSubtask'
+    id_ = added['id']
+    assert added == rust_task(id_) and added['parent'] == parent
+    detail = auth_request(old, f'/api/task?id={parent}', Cookie=rust_cookie)[2]
+    assert isinstance(detail, dict) and [t['id'] for t in detail['subtasks']] == [existing['id'], id_]
+    assert edit('addSubtask', parent=id_, title='Too deep')[0] == 400
+    assert edit('addSubtask', parent=parent, title=' ')[0] == 400
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(id_) == dict(added, deleted=True)
+    assert rust_task(existing['id']) == existing
+    print('PASS: Go adds a subtask after the Rust sibling, validates parent depth and title, and undoes creation')
+
+    list_ = go_mutation('list-add', 'Go HTTP entry fixture')
+    existing = go_mutation('add', list_, 'Existing')
+    scope = f'list:{list_}'
+    text = 'Проверить 01.02.2099 #СРОЧНО !'
+    status, _, added = edit('quickAdd', scope=scope, text=text)
+    assert status == 200 and isinstance(added, dict), 'quickAdd to list'
+    id_ = added['id']
+    assert added == rust_task(id_) and added['list'] == list_
+    assert (added['title'], added['due'], added['tags'], added['priority']) == ('Проверить', '2099-02-01', ['срочно'], 1)
+    path = '/api/tasks?' + urllib.parse.urlencode(dict(scope=scope))
+    entries = auth_request(old, path, Cookie=rust_cookie)[2]
+    assert isinstance(entries, list) and [t['id'] for t in entries] == [id_, existing]
+    assert edit('quickAdd', scope=scope, text='   ')[0] == 400
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(id_) == dict(added, deleted=True)
+    status, _, rust_added = auth_request(old, '/api/call', json.dumps(dict(op='quickAdd', scope=scope, text=text)).encode(),
+                                        Cookie=rust_cookie, **{'X-Lists': '1'})
+    assert status == 200 and isinstance(rust_added, dict) and dict(added, id=rust_added['id']) == rust_added
+    print('PASS: Go quick entry to a list parses dates and tags, inserts first and supports undo')
+
+    project = go_mutation('add-project', list_, 'Go HTTP project entry fixture')
+    first_child = go_mutation('add-child', project, 'Existing project task')
+    scope = f'project:{project}'
+    text = 'Проект 01.02.2099 #СРОЧНО ! @Inbox'
+    status, _, added = edit('quickAdd', scope=scope, text=text)
+    assert status == 200 and isinstance(added, dict), 'quickAdd to project'
+    id_ = added['id']
+    assert added == rust_task(id_) and added['list'] == list_ and added['parent'] == project
+    assert (added['title'], added['due'], added['tags'], added['priority']) == ('Проект @Inbox', '2099-02-01', ['срочно'], 1)
+    path = '/api/tasks?' + urllib.parse.urlencode(dict(scope=scope))
+    entries = auth_request(old, path, Cookie=rust_cookie)[2]
+    assert isinstance(entries, list) and [t['id'] for t in entries] == [id_, first_child]
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(id_) == dict(added, deleted=True)
+    status, _, rust_added = auth_request(old, '/api/call', json.dumps(dict(op='quickAdd', scope=scope, text=text)).encode(),
+                                        Cookie=rust_cookie, **{'X-Lists': '1'})
+    assert status == 200 and isinstance(rust_added, dict) and dict(added, id=rust_added['id']) == rust_added
+    print('PASS: Go project quick entry keeps the project list and fields, inserts first and supports undo')
