@@ -88,7 +88,12 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   undated task. Missing lists return 404. Title sorting is refused explicitly
   until the Rust ICU collation can be matched; it does not fall back to byte
   ordering. Start and priority ordering are implemented but not covered by this
-  fixture.
+  fixture. The [collation probe](collation/) compared 25 titles using the live
+  Rust server and `golang.org/x/text/collate` v0.44.0 (`Und`, `IgnoreCase`). The
+  orders differed: for example, Rust placed `🫩` before `😀` and the Go candidate
+  placed it last. The candidate is not a production dependency. Reproduce with
+  `(cd docs/research/platform-native/collation && CGO_ENABLED=0 go build -o "$scratch/compare-collation" .)`
+  then `python3 docs/research/platform-native/collation/check.py "$scratch/target/debug/lists-web" "$scratch/compare-collation"`.
 - Project reads match the Rust API on a task whose effective due date is
   inherited from its project while its own due date remains unset.
 
