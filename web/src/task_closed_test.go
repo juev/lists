@@ -29,6 +29,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	future := add("Future task")
 	undated := add("Undated task")
 	inbox := add("Still in Inbox")
+
 	ctx, base := rustTaskServer(t, dir)
 	client := http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
@@ -78,6 +79,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"op": "moveToList", "id": undated, "list": list},
 		{"op": "setListSort", "id": list, "value": "due"},
 		{"op": "setDue", "id": project, "value": "2000-01-01"},
+		{"op": "setStart", "id": inbox, "value": "2000-02-01"},
 	} {
 		callRust(action)
 	}
@@ -102,6 +104,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"list:" + list, []string{future, undated}},
 		{"inbox", []string{original, inbox}},
 		{"project:" + project, []string{child}},
+		{"today", []string{child, inbox}},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
 			path := "/api/tasks?scope=" + scope.name
@@ -109,6 +112,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			r.Header.Set("X-Lists-Zone", "0")
 			res, err := client.Do(r)
 			if err != nil {
 				t.Fatal(err)
@@ -132,6 +136,10 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			if scope.name == "project:"+project && (want[0]["due"] != nil || want[0]["effectiveDue"] != "2000-01-01") {
 				t.Fatal("Rust fixture does not inherit the project's due date")
 			}
+			if scope.name == "today" && (want[0]["id"] != child || want[0]["todayGroup"] != "overdue" ||
+				want[1]["id"] != inbox || want[1]["todayGroup"] != "current") {
+				t.Fatal("Rust fixture must group the overdue project task before the start-only task")
+			}
 			for _, id := range scope.ids {
 				present := false
 				for _, row := range want {
@@ -144,6 +152,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 
 			w := httptest.NewRecorder()
 			r = httptest.NewRequest("GET", path, nil)
+			r.Header.Set("X-Lists-Zone", "0")
 			r.AddCookie(cookies[0])
 			goWeb.ServeHTTP(w, r)
 			if w.Code != 200 {
@@ -161,7 +170,8 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		})
 	}
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
-	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404} {
+	callRust(map[string]any{"op": "setTodaySort", "value": "manual"})
+	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404, "today": 501} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "/api/tasks?scope="+path, nil)
 		r.AddCookie(cookies[0])

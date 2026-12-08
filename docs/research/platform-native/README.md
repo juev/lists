@@ -96,6 +96,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   then `python3 docs/research/platform-native/collation/check.py "$scratch/target/debug/lists-web" "$scratch/compare-collation"`.
 - Project reads match the Rust API on a task whose effective due date is
   inherited from its project while its own due date remains unset.
+- Today with default due ordering matches Rust on the overdue/current split,
+  including the inherited due date and a start-only task. The Go read path
+  also implements start and priority ordering, not covered by this fixture.
+  Manual Today ordering and title ordering still return a deliberate refusal.
 
 From the repository root, after building the Rust example as above:
 

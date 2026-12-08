@@ -166,7 +166,7 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
 				now = now.In(time.FixedZone("browser", zone*60))
 			}
-			var rows []store.OpenTask
+			var rows any
 			var err error
 			switch scope {
 			case "completed", "wontdo":
@@ -177,6 +177,8 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 				rows, err = store.UpcomingTasks(r.Context(), db, now)
 			case "all":
 				rows, err = store.AllTasks(r.Context(), db, now)
+			case "today":
+				rows, err = store.TodayTasks(r.Context(), db, now)
 			case "inbox":
 				rows, err = store.ListTasks(r.Context(), db, now, "inbox")
 			default:
@@ -199,7 +201,7 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 				apiError(w, 404, "list "+strings.TrimPrefix(scope, "list:"))
 				return
 			}
-			if errors.Is(err, store.ErrTitleSort) {
+			if errors.Is(err, store.ErrTitleSort) || errors.Is(err, store.ErrManualTodaySort) {
 				apiError(w, 501, err.Error())
 				return
 			}

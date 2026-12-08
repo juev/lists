@@ -1,0 +1,65 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+var ErrManualTodaySort = errors.New("manual Today ordering is not available")
+
+type TodayTask struct {
+	OpenTask
+	Group string `json:"todayGroup"`
+}
+
+func TodayTasks(ctx context.Context, db *sql.DB, now time.Time) ([]TodayTask, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT value FROM fields WHERE kind='list' AND id='inbox' AND field='today_sort'), '')`).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var mode string
+	_ = json.Unmarshal([]byte(raw), &mode)
+	order := effectiveDate + `, t.priority DESC`
+	switch mode {
+	case "start":
+		order = effectiveStart + ` IS NULL, ` + effectiveStart + `, ` + order
+	case "priority":
+		order = `t.priority DESC, ` + effectiveDate
+	case "title":
+		return nil, ErrTitleSort
+	case "manual":
+		return nil, ErrManualTodaySort
+	}
+	window, err := taskCompletionWindow(ctx, tx, now)
+	if err != nil {
+		return nil, err
+	}
+	date := now.Format("2006-01-02")
+	rows, err := queryTasks(ctx, tx, `WHERE t.eff_deleted=0 AND `+notArchived+`
+		AND NOT (t.project=1 AND t.eff_parent IS NULL)
+		AND (t.log_of IS NULL OR `+recentCompletion+`) AND (t.done IS NULL OR `+recentCompletion+`)
+		AND substr(`+effectiveDate+`,1,10) <= ?5
+		AND (`+effectiveStart+` IS NULL OR substr(`+effectiveStart+`,1,10) <= ?5)
+		ORDER BY `+order+`, t.pos, t.id`, window[0], window[1], window[2], window[3], date)
+	if err != nil {
+		return nil, err
+	}
+	overdue := []TodayTask{}
+	current := []TodayTask{}
+	for _, row := range rows {
+		if due := row.EffectiveDue; due != nil && len(*due) >= len(date) && (*due)[:len(date)] < date {
+			overdue = append(overdue, TodayTask{row, "overdue"})
+		} else {
+			current = append(current, TodayTask{row, "current"})
+		}
+	}
+	return append(overdue, current...), nil
+}
