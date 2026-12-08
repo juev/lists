@@ -1,0 +1,188 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/juev/lists/web/internal/store"
+)
+
+const (
+	sessionCookie = "lists_session"
+	sessionTTL    = 30 * 24 * time.Hour
+	loginWindow   = time.Minute
+	loginLimit    = 5
+	loginClients  = 10000
+	loginMaxBody  = 4096
+)
+
+func apiJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func apiError(w http.ResponseWriter, status int, message string) {
+	apiJSON(w, status, map[string]string{"error": message})
+}
+
+func webRoutes(version string, db *sql.DB, password string, secure bool) http.Handler {
+	routes := publicRoutes(version)
+	var mu sync.Mutex
+	sessions := make(map[string]time.Time)
+	attempts := make(map[string][]time.Time)
+	expected := sha256.Sum256([]byte(password))
+
+	routes.HandleFunc("GET /auth/methods", func(w http.ResponseWriter, _ *http.Request) {
+		apiJSON(w, 200, map[string]bool{"password": password != "", "oidc": false})
+	})
+	routes.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > loginMaxBody {
+			apiError(w, 413, "too large")
+			return
+		}
+		client, _, _ := net.SplitHostPort(r.RemoteAddr)
+		mu.Lock()
+		now := time.Now()
+		times := attempts[client]
+		for len(times) != 0 && now.Sub(times[0]) >= loginWindow {
+			times = times[1:]
+		}
+		wait := time.Duration(0)
+		if len(times) >= loginLimit {
+			wait = loginWindow - now.Sub(times[0])
+		} else {
+			if len(attempts) >= loginClients && len(times) == 0 {
+				for k, seen := range attempts {
+					if now.Sub(seen[len(seen)-1]) >= loginWindow {
+						delete(attempts, k)
+					}
+				}
+				if len(attempts) >= loginClients {
+					wait = loginWindow
+				}
+			}
+			if wait == 0 {
+				attempts[client] = append(times, now)
+			}
+		}
+		mu.Unlock()
+		if wait != 0 {
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(wait/time.Second)+1, 10))
+			apiError(w, 429, "too many failed logins")
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, loginMaxBody))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				apiError(w, 413, "too large")
+			} else {
+				apiError(w, 400, "unreadable body")
+			}
+			return
+		}
+		var fields map[string]json.RawMessage
+		var given string
+		if password == "" || json.Unmarshal(body, &fields) != nil || json.Unmarshal(fields["password"], &given) != nil {
+			apiError(w, 401, "wrong password")
+			return
+		}
+		digest := sha256.Sum256([]byte(given))
+		if subtle.ConstantTimeCompare(expected[:], digest[:]) != 1 {
+			apiError(w, 401, "wrong password")
+			return
+		}
+		var secret [32]byte
+		if _, err := rand.Read(secret[:]); err != nil {
+			apiError(w, 500, "could not create session")
+			return
+		}
+		token := hex.EncodeToString(secret[:])
+		mu.Lock()
+		delete(attempts, client)
+		now = time.Now()
+		for key, until := range sessions {
+			if !now.Before(until) {
+				delete(sessions, key)
+			}
+		}
+		sessions[token] = now.Add(sessionTTL)
+		mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
+			Secure: secure, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
+		apiJSON(w, 200, map[string]bool{"ok": true})
+	})
+	routes.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		if slices.ContainsFunc(r.Header.Values("Authorization"), func(value string) bool {
+			return strings.HasPrefix(value, "Bearer ")
+		}) {
+			apiError(w, 401, "unknown or revoked token")
+			return
+		}
+		cookie, err := r.Cookie(sessionCookie)
+		if err != nil {
+			apiError(w, 401, "login required")
+			return
+		}
+		mu.Lock()
+		valid := time.Now().Before(sessions[cookie.Value])
+		if !valid {
+			delete(sessions, cookie.Value)
+		}
+		mu.Unlock()
+		if !valid {
+			apiError(w, 401, "login required")
+			return
+		}
+		if r.Method == http.MethodPost && len(r.Header.Values("X-Lists")) == 0 {
+			apiError(w, 400, "missing X-Lists header")
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks":
+			if r.URL.Query().Get("scope") != "all" {
+				apiError(w, 400, "bad scope")
+				return
+			}
+			if db == nil {
+				apiError(w, 503, "task store unavailable")
+				return
+			}
+			now := time.Now()
+			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
+				now = now.In(time.FixedZone("browser", zone*60))
+			}
+			rows, err := store.AllTasks(r.Context(), db, now)
+			if err != nil {
+				apiError(w, 500, "could not read tasks")
+				return
+			}
+			apiJSON(w, 200, rows)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/logout":
+			mu.Lock()
+			delete(sessions, cookie.Value)
+			mu.Unlock()
+			apiJSON(w, 200, map[string]bool{"ok": true})
+		default:
+			apiError(w, 404, "not found")
+		}
+	})
+	return routes
+}

@@ -2,10 +2,8 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"net/http"
-	"os"
 	"time"
 )
 
@@ -38,17 +36,4 @@ func checkHealth(addr string) error {
 		return fmt.Errorf("unexpected status: %s", res.Status)
 	}
 	return nil
-}
-
-func main() {
-	if len(os.Args) < 2 || os.Args[1] != "healthcheck" {
-		log.Fatal("lists-web: only the healthcheck command is available in the Go port")
-	}
-	addr := os.Getenv("LISTS_WEB_LISTEN")
-	if addr == "" {
-		addr = "127.0.0.1:8080"
-	}
-	if err := checkHealth(addr); err != nil {
-		log.Fatalf("lists-web: healthcheck: %v", err)
-	}
 }

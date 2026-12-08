@@ -70,12 +70,15 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   `healthcheck`. The command was run against the Rust web server on loopback,
   including a wildcard listen setting. Go tests check headers and response bytes
   against the source assets, redirect/status refusal and the database operations.
-  Normal Go server startup is deliberately unavailable until the protected API
-  can be served. The shipping Dockerfile still builds Rust.
+  The shipping Dockerfile still builds Rust.
 - The Go `All` query reuses the SQLite projection from the Go research branch
   (`aee6601fdffdb459ac131308639951d59e6ea276`). The ordered JSON rows match the
   live Rust `/api/tasks?scope=all` response on a three-task fixture with Unicode
-  notes and a tag. This tests the projection, not a Go HTTP or auth route.
+  notes and a tag. The next test also exercises the Go `All` route after password
+  login, including cookie attributes, logout, the `X-Lists` guard and refusal of
+  an unknown bearer token. Oversized login bodies and excessive attempts are
+  refused. The partial Go server starts only on loopback, with a password and an
+  existing data directory; it refuses active sync, OIDC and trusted-proxy mode.
 
 From the repository root, after building the Rust example as above:
 
@@ -105,5 +108,5 @@ when running `./gradlew :app:testDebugUnitTest --tests '*LogicalClockTest' --tes
 
 **Status: incomplete.** These are isolated compatibility checks, not a product
 cutover. The applications still call Rust. Actual app upgrades, mixed-client
-sync, backup and attachment recovery, protected web routes and release artifacts
-without Rust remain release gates.
+sync, backup and attachment recovery, the rest of the web API and release
+artifacts without Rust remain release gates.
