@@ -14,7 +14,12 @@ import urllib.request
 
 radicale = Path(sys.argv[1]).resolve(strict=True)
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-for case in ('real_server_round_trip', 'real_server_calendar_kept_for_a_deleted_list'):
+cases = ('real_server_round_trip', 'real_server_calendar_kept_for_a_deleted_list')
+if sys.argv[2:] == ['--go-discovery']:
+    cases = ('TestDiscoverRadicale',)
+elif sys.argv[2:]:
+    raise SystemExit('usage: caldav-oracle.py path/to/radicale [--go-discovery]')
+for case in cases:
     with TemporaryDirectory(prefix='lists-caldav-') as scratch:
         root = Path(scratch)
         with socket.socket() as sock:
@@ -59,10 +64,15 @@ level = warning
                         if time.monotonic() >= deadline:
                             raise RuntimeError('Radicale did not become ready') from None
                         time.sleep(.1)
-                subprocess.run(['cargo', 'test', '--locked', '--manifest-path', 'core/Cargo.toml',
-                                '--test', 'caldav', case, '--', '--ignored', '--exact'],
-                               env={**os.environ, 'LISTS_CALDAV_URL': url, 'LISTS_CALDAV_USER': user,
-                                    'LISTS_CALDAV_PASSWORD': password}, check=True, timeout=120)
+                test_env = {**os.environ, 'LISTS_CALDAV_USER': user, 'LISTS_CALDAV_PASSWORD': password}
+                if case == 'TestDiscoverRadicale':
+                    command = ['go', 'test', '-count=1', '-v', './core/internal/caldav', '-run', '^TestDiscoverRadicale$']
+                    test_env.update(LISTS_CALDAV_FIXTURE_URL=url, CGO_ENABLED='0')
+                else:
+                    command = ['cargo', 'test', '--locked', '--manifest-path', 'core/Cargo.toml',
+                               '--test', 'caldav', case, '--', '--ignored', '--exact']
+                    test_env['LISTS_CALDAV_URL'] = url
+                subprocess.run(command, env=test_env, check=True, timeout=120)
             except (RuntimeError, urllib.error.HTTPError, subprocess.SubprocessError):
                 print(log.read_text(encoding='utf-8', errors='replace')[-3000:], file=sys.stderr)
                 raise

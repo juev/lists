@@ -158,6 +158,17 @@ python3 docs/research/go-migration/caldav-oracle.py "$scratch/venv/bin/radicale"
 
 Both Rust checks passed against the authenticated loopback server: a 26-task round trip with rename, deletion and idle convergence; and preservation of a deleted list's calendar while another client's event remains, then deletion after the event is removed. The latter test initially sent the event to `/<list-id>/meeting.ics` and got HTTP 403. It now uses the server-discovered calendar href instead of assuming calendars live at the root. Neither check exercises a Go CalDAV client or a hosted service.
 
+## Go CalDAV discovery
+
+With the same Radicale virtual environment, run:
+
+```sh
+CGO_ENABLED=0 go test -count=1 -v ./core/internal/caldav
+python3 docs/research/go-migration/caldav-oracle.py "$scratch/venv/bin/radicale" --go-discovery
+```
+
+The read-only discovery code accepts an empty home, then finds the VTODO calendar but not the VEVENT-only calendar on a disposable authenticated Radicale 3.9.3 instance. A wrong password is reported as HTTP 401 without the credential. The normal Go test suite also covers principal indirection, successful versus forbidden property sets, a Unicode display name and calendar colour, and refusal to follow cross-origin links or redirects. This is the discovery part of C1/C26, not an implementation of task exchange, cached C18 discovery or a web settings route.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
@@ -310,7 +321,7 @@ PY
 | SQLite schema, WAL, app-group access, backup before migration (`core/src/db.rs`, `docs/architecture.md`) | Shared fresh schema, Linux WAL and lock checks, explicit CLI legacy-schema migration with pre-migration backup and rotation, interoperable offline ZIP backup/restore | Run migration when native apps open; concurrent Rust/Go processes, signed App Group and synced restore |
 | Field clocks and conflict merge (`docs/specs/sync.md`) | Clock, stamp validation, transactional last-writer-wins UPSERT, fractional keys and a mixed Rust/Go register pass | Broader mixed-client fixtures for concurrent edits, tombstones, and recovery |
 | Tasks, filters, quick entry, subtasks, repeat/DST, Markdown, attachments, imports and exports (`docs/specs/product.md`, `docs/specs/import.md`) | Task and list mutations, Quick Add parser, saved filters, close/recurrence undo and in-memory history in Go, local attachments, fixture coverage of all eight CLI import formats, Lists JSON and Markdown export, UTF-16 Return and styling/layout fixtures | Remaining mutations, native quick entry and application integration, including action history |
-| Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext vault setup, plaintext and format-4 register and attachment exchange and explicit compaction with Rust over folder and WebDAV, workers and manual HTTP sync for both formats; live Rust CalDAV oracle | Vault switching, on-demand and legacy blobs, automatic compaction, vault conversion, Go CalDAV and broader mixed-client recovery |
+| Directory/WebDAV, encryption, compaction, CalDAV (`docs/specs/sync.md`, `docs/specs/caldav.md`) | Plaintext vault setup, plaintext and format-4 register and attachment exchange and explicit compaction with Rust over folder and WebDAV, workers and manual HTTP sync for both formats; live Rust CalDAV oracle and Go read-only discovery | Vault switching, on-demand and legacy blobs, automatic compaction, vault conversion, Go CalDAV task exchange and broader mixed-client recovery |
 | Native apps and self-hosted web (`apple/`, `android/`, `web/`, `docs/api.md`) | In-process debug app WAL edit with Rust-backed readback; live Go/Rust HTTP comparison, local OIDC and push fixtures, authenticated Go store startup and a Linux/amd64 OCI smoke | Remove Rust from both apps; verify real Android arm64, signed Apple sharing, live browser push and PWA, and a production-equivalent container |
 
 The debug app probes still retain Rust. Do not sacrifice an ABI, native app behaviour, or support for existing data to obtain a candidate that looks smaller.
