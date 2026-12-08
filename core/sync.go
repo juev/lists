@@ -14,8 +14,8 @@ import (
 
 type SyncReport = store.ExchangeReport
 
-// SyncFolder runs one register and attachment pass over an existing plaintext vault.
-func SyncFolder(ctx context.Context, db *sql.DB, local *os.Root, path string, now time.Time) (SyncReport, error) {
+// SyncFolder runs one register and attachment pass over an existing vault.
+func SyncFolder(ctx context.Context, db *sql.DB, local *os.Root, path, passphrase string, now time.Time) (SyncReport, error) {
 	var report SyncReport
 	passErr := func() error {
 		root, err := os.OpenRoot(path)
@@ -24,6 +24,13 @@ func SyncFolder(ctx context.Context, db *sql.DB, local *os.Root, path string, no
 		}
 		defer root.Close()
 		remote := folder.Store{Root: root}
+		if passphrase != "" {
+			if report, err = store.ExchangeSealedRegisters(ctx, db, remote, passphrase, now); err != nil {
+				return err
+			}
+			_, err = store.ExchangeSealedFolderAttachments(ctx, db, local, remote, passphrase)
+			return err
+		}
 		if report, err = store.ExchangeRegisters(ctx, db, remote, now); err != nil {
 			return err
 		}
@@ -33,14 +40,21 @@ func SyncFolder(ctx context.Context, db *sql.DB, local *os.Root, path string, no
 	return report, saveSyncResult(ctx, db, now, "folder synchronization failed", passErr)
 }
 
-// SyncWebDAV runs one register and attachment pass over an existing plaintext vault.
-func SyncWebDAV(ctx context.Context, db *sql.DB, local *os.Root, address, user, password string, now time.Time) (SyncReport, error) {
+// SyncWebDAV runs one register and attachment pass over an existing vault.
+func SyncWebDAV(ctx context.Context, db *sql.DB, local *os.Root, address, user, password, passphrase string, now time.Time) (SyncReport, error) {
 	pass, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	var report SyncReport
 	passErr := func() error {
 		remote, err := webdav.Open(pass, address, user, password)
 		if err != nil {
+			return err
+		}
+		if passphrase != "" {
+			if report, err = store.ExchangeSealedRegisters(pass, db, remote, passphrase, now); err != nil {
+				return err
+			}
+			_, err = store.ExchangeSealedWebDAVAttachments(pass, db, local, remote, passphrase)
 			return err
 		}
 		if report, err = store.ExchangeRegisters(pass, db, remote, now); err != nil {

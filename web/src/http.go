@@ -292,8 +292,8 @@ func serve(addr string) error {
 	default:
 		return errors.New("the Go preview only supports folder, WebDAV or off")
 	}
-	if auth.syncFailure != "" && (!write || location == "" || os.Getenv("LISTS_SYNC_PASSPHRASE") != "") {
-		return errors.New("Go sync requires an authenticated writable store and an existing plaintext vault")
+	if auth.syncFailure != "" && (!write || location == "") {
+		return errors.New("Go sync requires an authenticated writable store and an existing vault")
 	}
 	var db *sql.DB
 	var root *os.Root
@@ -358,6 +358,7 @@ func serve(addr string) error {
 	if location != "" {
 		gate := make(chan struct{}, 1)
 		user, password := os.Getenv("LISTS_SYNC_USER"), os.Getenv("LISTS_SYNC_PASSWORD")
+		passphrase := os.Getenv("LISTS_SYNC_PASSPHRASE")
 		period := 2 * time.Second
 		if transport == "webdav" {
 			period = time.Minute
@@ -370,9 +371,9 @@ func serve(addr string) error {
 				return core.SyncReport{}, ctx.Err()
 			}
 			if transport == "webdav" {
-				return core.SyncWebDAV(ctx, db, root, location, user, password, time.Now())
+				return core.SyncWebDAV(ctx, db, root, location, user, password, passphrase, time.Now())
 			}
-			return core.SyncFolder(ctx, db, root, location, time.Now())
+			return core.SyncFolder(ctx, db, root, location, passphrase, time.Now())
 		}
 		workers.Go(func() { runSync(ctx, period, auth.syncPass) })
 	}
