@@ -142,6 +142,10 @@ func TestDiscoverRadicale(t *testing.T) {
 		if err != nil || etag != objects[0].ETag || !strings.Contains(got, "BEGIN:"+fixture.kind+"\r\n") || !strings.Contains(got, fixture.details) {
 			t.Fatalf("reading %s: ETag %q (%v)", fixture.kind, etag, err)
 		}
+		parsed, err := ParseCalendar(got)
+		if err != nil || len(parsed.Children) != 1 || parsed.Children[0].Name != fixture.kind {
+			t.Fatalf("parsing %s: %+v (%v)", fixture.kind, parsed, err)
+		}
 		_, _, err = GetObject(t.Context(), base, user, password, href+"missing.ics")
 		if !os.IsNotExist(err) {
 			t.Fatalf("missing object in %s: %v", fixture.calendar, err)

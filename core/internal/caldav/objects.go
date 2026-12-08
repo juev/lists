@@ -13,6 +13,8 @@ import (
 
 type ObjectRef struct{ Href, ETag string }
 
+const maxObjectSize = 32 << 20
+
 // ListObjects reads the immediate object URLs and ETags without classifying their contents.
 func ListObjects(ctx context.Context, address, user, password, href string) ([]ObjectRef, error) {
 	c, err := openDAV(address, user, password)
@@ -84,7 +86,7 @@ func GetObject(ctx context.Context, address, user, password, href string) (strin
 		return "", "", fmt.Errorf("CalDAV GET: HTTP %d", r.StatusCode)
 	}
 	etag := r.Header.Get("ETag")
-	data, err := readLimited(r.Body, 32<<20)
+	data, err := readLimited(r.Body, maxObjectSize)
 	if err != nil {
 		return "", etag, err
 	}
