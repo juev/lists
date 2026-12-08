@@ -131,6 +131,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   other writer changed the register between them, so a session's undo cannot
   swallow an intervening edit (R131). This is a persistence and conflict
   check, not a differential test of the Rust undo implementation.
+- Priority edits persist as stamped integers, map out-of-range input to no
+  priority, and are undone one at a time. The Rust API reads the result after
+  each change and undo, including the return to the initial unset priority.
 
 From the repository root, after building the Rust example as above:
 

@@ -48,7 +48,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
-	textHistory := make(map[string][]textEdit)
+	history := make(map[string][]taskEdit)
 	attempts := make(map[string][]time.Time)
 	expected := sha256.Sum256([]byte(password))
 
@@ -124,7 +124,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 		for key, until := range sessions {
 			if !now.Before(until) {
 				delete(sessions, key)
-				delete(textHistory, key)
+				delete(history, key)
 			}
 		}
 		sessions[token] = now.Add(sessionTTL)
@@ -149,7 +149,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 		valid := time.Now().Before(sessions[cookie.Value])
 		if !valid {
 			delete(sessions, cookie.Value)
-			delete(textHistory, cookie.Value)
+			delete(history, cookie.Value)
 		}
 		mu.Unlock()
 		if !valid {
@@ -286,32 +286,40 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				apiError(w, 401, "login required")
 				return
 			}
-			stack := textHistory[cookie.Value]
+			stack := history[cookie.Value]
 			switch op {
-			case "setTitle", "setNotes":
-				field := "title"
-				if op == "setNotes" {
-					field = "notes"
-				}
-				var id, text string
+			case "setTitle", "setNotes", "setPriority":
+				field := strings.ToLower(strings.TrimPrefix(op, "set"))
+				var id string
 				if json.Unmarshal(fields["id"], &id) != nil {
-					apiError(w, 400, errInvalidTitle.Error())
+					apiError(w, 400, errInvalidTaskID.Error())
 					return
 				}
-				if err := json.Unmarshal(fields["value"], &text); err != nil && field == "title" {
-					apiError(w, 400, errInvalidTitle.Error())
-					return
+				var edit taskEdit
+				var err error
+				if field == "priority" {
+					var priority int64
+					if json.Unmarshal(fields["value"], &priority) != nil || priority < 1 || priority > 3 {
+						priority = 0
+					}
+					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatInt(priority, 10), "", time.Now())
+				} else {
+					var text string
+					if err := json.Unmarshal(fields["value"], &text); err != nil && field == "title" {
+						apiError(w, 400, errInvalidTitle.Error())
+						return
+					}
+					edit, err = editTaskText(r.Context(), db, id, field, text, time.Now())
 				}
-				edit, err := editTaskText(r.Context(), db, id, field, text, time.Now())
 				switch {
-				case errors.Is(err, errInvalidTitle), errors.Is(err, errSubtaskNotes):
+				case errors.Is(err, errInvalidTaskID), errors.Is(err, errInvalidTitle), errors.Is(err, errSubtaskField):
 					apiError(w, 400, err.Error())
 				case errors.Is(err, sql.ErrNoRows):
 					apiError(w, 404, "task "+id)
 				case err != nil:
 					apiError(w, 500, "could not write task")
 				default:
-					if len(stack) != 0 && stack[len(stack)-1].id == id && stack[len(stack)-1].field == field && stack[len(stack)-1].written == edit.previousStamp {
+					if (field == "title" || field == "notes") && len(stack) != 0 && stack[len(stack)-1].id == id && stack[len(stack)-1].field == field && stack[len(stack)-1].written == edit.previousStamp {
 						stack[len(stack)-1].written = edit.written
 					} else {
 						if len(stack) == 100 {
@@ -319,22 +327,22 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 						}
 						stack = append(stack, edit)
 					}
-					textHistory[cookie.Value] = stack
+					history[cookie.Value] = stack
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
 			case "undo":
 				changed := 0
 				if len(stack) != 0 {
 					step := stack[len(stack)-1]
-					edit, err := writeTaskText(r.Context(), db, step.id, step.field, step.before, step.written, time.Now())
+					edit, err := writeTaskField(r.Context(), db, step.id, step.field, step.before, step.written, time.Now())
 					if err != nil && !errors.Is(err, sql.ErrNoRows) {
 						apiError(w, 500, "could not undo task edit")
 						return
 					}
-					textHistory[cookie.Value] = slices.Delete(stack, len(stack)-1, len(stack))
+					history[cookie.Value] = slices.Delete(stack, len(stack)-1, len(stack))
 					if err == nil && edit.written != "" {
 						changed = 1
-						for _, steps := range textHistory {
+						for _, steps := range history {
 							for i := range steps {
 								if steps[i].id == step.id && steps[i].field == step.field && steps[i].written == step.previousStamp {
 									steps[i].written = edit.written
@@ -350,7 +358,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 		case r.Method == http.MethodPost && r.URL.Path == "/api/logout":
 			mu.Lock()
 			delete(sessions, cookie.Value)
-			delete(textHistory, cookie.Value)
+			delete(history, cookie.Value)
 			mu.Unlock()
 			apiJSON(w, 200, map[string]bool{"ok": true})
 		default:

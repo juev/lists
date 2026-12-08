@@ -12,10 +12,11 @@ import (
 	"github.com/juev/lists/web/internal/hlc"
 )
 
-var errInvalidTitle = errors.New("invalid task id or title")
-var errSubtaskNotes = errors.New("a subtask has a title only")
+var errInvalidTaskID = errors.New("invalid task id")
+var errInvalidTitle = errors.New("invalid task title")
+var errSubtaskField = errors.New("a subtask has a title only")
 
-type textEdit struct {
+type taskEdit struct {
 	id, field, before, previousStamp, written string
 }
 
@@ -24,27 +25,32 @@ func renameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time
 	return err
 }
 
-func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now time.Time) (textEdit, error) {
+func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now time.Time) (taskEdit, error) {
 	if field == "title" {
 		text = strings.TrimSpace(text)
 	}
-	if (field == "title" && text == "") || !utf8.ValidString(text) || id == "" || len(id) > 200 || !utf8.ValidString(id) {
-		return textEdit{}, errInvalidTitle
+	if (field == "title" && text == "") || !utf8.ValidString(text) {
+		return taskEdit{}, errInvalidTitle
 	}
 	value, _ := json.Marshal(text)
-	return writeTaskText(ctx, db, id, field, string(value), "", now)
+	return writeTaskField(ctx, db, id, field, string(value), "", now)
 }
 
-func writeTaskText(ctx context.Context, db *sql.DB, id, field, value, expected string, now time.Time) (textEdit, error) {
-	var edit textEdit
+func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected string, now time.Time) (taskEdit, error) {
+	var edit taskEdit
+	if id == "" || len(id) > 200 || !utf8.ValidString(id) {
+		return edit, errInvalidTaskID
+	}
 	var projection string
 	switch field {
 	case "title":
 		projection = `UPDATE tasks SET title=? WHERE id=? AND purged=0`
 	case "notes":
 		projection = `UPDATE tasks SET notes=? WHERE id=? AND purged=0`
+	case "priority":
+		projection = `UPDATE tasks SET priority=? WHERE id=? AND purged=0`
 	default:
-		return edit, errors.New("unsupported text field")
+		return edit, errors.New("unsupported task field")
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -69,21 +75,21 @@ func writeTaskText(ctx context.Context, db *sql.DB, id, field, value, expected s
 	edit.id, edit.field, edit.before = id, field, "null"
 	err = tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind='task' AND id=? AND field=?`, id, field).Scan(&edit.before, &edit.previousStamp)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return textEdit{}, err
+		return taskEdit{}, err
 	}
 	if expected != "" && edit.previousStamp != expected {
-		return textEdit{}, nil
+		return taskEdit{}, nil
 	}
-	if field == "notes" {
+	if field != "title" {
 		var subtask bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t JOIN tasks p ON p.id=t.eff_parent WHERE t.id=? AND t.purged=0 AND p.project=0)`, id).Scan(&subtask); err != nil {
 			return edit, err
 		}
 		if subtask {
 			if expected != "" {
-				return textEdit{}, nil
+				return taskEdit{}, nil
 			}
-			return edit, errSubtaskNotes
+			return edit, errSubtaskField
 		}
 	}
 	clock := hlc.New(device, last)
@@ -96,9 +102,21 @@ func writeTaskText(ctx context.Context, db *sql.DB, id, field, value, expected s
 		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, id, field, value, stamp); err != nil {
 		return edit, err
 	}
-	var text string
-	_ = json.Unmarshal([]byte(value), &text)
-	updated, err := tx.ExecContext(ctx, projection, text, id)
+	var projected any
+	if field == "priority" {
+		var n int64
+		if err := json.Unmarshal([]byte(value), &n); err != nil {
+			return edit, err
+		}
+		projected = min(3, max(0, n))
+	} else {
+		var text string
+		if err := json.Unmarshal([]byte(value), &text); err != nil {
+			return edit, err
+		}
+		projected = text
+	}
+	updated, err := tx.ExecContext(ctx, projection, projected, id)
 	if err != nil {
 		return edit, err
 	}

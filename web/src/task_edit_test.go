@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestTextEditsUndoPerSession(t *testing.T) {
+func TestTaskEditsUndoPerSession(t *testing.T) {
 	db, _, dir, id := taskStore(t)
 	ctx, base := rustTaskServer(t, dir)
 	goWeb := webRoutes("test", db, dir, "fixture-only", false)
@@ -26,9 +26,9 @@ func TestTextEditsUndoPerSession(t *testing.T) {
 		return nil
 	}
 	a, b := login(), login()
-	post := func(cookie *http.Cookie, op, value string, guarded bool, status int) map[string]any {
+	post := func(cookie *http.Cookie, op string, value any, guarded bool, status int) map[string]any {
 		t.Helper()
-		body, err := json.Marshal(map[string]string{"op": op, "id": id, "value": value})
+		body, err := json.Marshal(map[string]any{"op": op, "id": id, "value": value})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,7 +50,7 @@ func TestTextEditsUndoPerSession(t *testing.T) {
 		}
 		return result
 	}
-	read := func(field, want string) {
+	read := func(field string, want any) {
 		t.Helper()
 		r, err := http.NewRequestWithContext(ctx, "GET", base+"/api/task?id="+url.QueryEscape(id), nil)
 		if err != nil {
@@ -66,7 +66,7 @@ func TestTextEditsUndoPerSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		if res.StatusCode != 200 || got.Task[field] != want {
-			t.Fatalf("Rust %s readback = %d %q, want %q", field, res.StatusCode, got.Task[field], want)
+			t.Fatalf("Rust %s readback = %d %v, want %v", field, res.StatusCode, got.Task[field], want)
 		}
 	}
 	title := func(want string) { t.Helper(); read("title", want) }
@@ -127,4 +127,21 @@ func TestTextEditsUndoPerSession(t *testing.T) {
 	title("first session edit")
 	undo(a, 1)
 	title("second")
+
+	read("priority", float64(0))
+	for _, edit := range []struct {
+		value any
+		want  float64
+	}{{1, 1}, {3, 3}, {9, 0}} {
+		if got := post(a, "setPriority", edit.value, true, 200)["ok"]; got != true {
+			t.Fatalf("setPriority ok = %v", got)
+		}
+		read("priority", edit.want)
+	}
+	undo(a, 1)
+	read("priority", float64(3))
+	undo(a, 1)
+	read("priority", float64(1))
+	undo(a, 1)
+	read("priority", float64(0))
 }
