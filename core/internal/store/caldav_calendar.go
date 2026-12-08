@@ -79,7 +79,7 @@ func readCalDAVList(ctx context.Context, db *sql.DB, id string) (caldav.Calendar
 	if err != nil {
 		return caldav.Calendar{}, false, err
 	}
-	if len(fields) == 0 {
+	if len(fields) == 0 && id != "inbox" {
 		return caldav.Calendar{}, false, sql.ErrNoRows
 	}
 	if err := tx.Commit(); err != nil {
@@ -191,8 +191,12 @@ func calDAVListID(href string) string {
 			return slug
 		}
 	}
-	// UUID v5 over RFC 9562's URL namespace, matching the Rust store.
-	sum := sha1.Sum([]byte("\x6b\xa7\xb8\x11\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8" + href))
+	return calDAVNameUUID("\x6b\xa7\xb8\x11\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8", href)
+}
+
+func calDAVNameUUID(namespace, value string) string {
+	// Rust derives foreign list IDs and unsafe object names with UUID v5.
+	sum := sha1.Sum([]byte(namespace + value))
 	sum[6] = sum[6]&0x0f | 0x50
 	sum[8] = sum[8]&0x3f | 0x80
 	return formatUUID([16]byte(sum[:16]))

@@ -78,7 +78,7 @@ level = warning
                 if case == 'seed_go_round_trip_fixture':
                     test_env.update(LISTS_CALDAV_FIXTURE_URL=url, CGO_ENABLED='0')
                     subprocess.run(['go', 'test', '-count=1', '-v', './core/internal/store',
-                                    '-run', '^TestMaterializeRustCalDAVFromRadicale$'],
+                                    '-run', '^Test(MaterializeRustCalDAVFromRadicale|ExchangeCalDAVFromRadicale)$'],
                                    env=test_env, check=True, timeout=120)
                     subprocess.run([*rust_test, 'read_go_round_trip_fixture', '--', '--ignored', '--exact'],
                                    env=test_env, check=True, timeout=120)

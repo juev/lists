@@ -124,8 +124,8 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if _, err := caldav.PutObject(ctx, address, user, pass, href, etag, peer); err != nil {
 		t.Fatalf("publish concurrent peer edit: %v", err)
 	}
-	if err := pushCalDAVTask(ctx, db, root, address, user, pass, "inbox", inbox, href, uid, etag, body, now); err != nil {
-		t.Fatalf("conditional retry did not merge the peer edit: %v", err)
+	if changed, err := pushCalDAVTask(ctx, db, root, address, user, pass, "inbox", inbox, href, uid, etag, body, now); err != nil || !changed {
+		t.Fatalf("conditional retry did not merge the peer edit: %v (%v)", changed, err)
 	}
 	updated, updatedETag, err := caldav.GetObject(ctx, address, user, pass, href)
 	if err != nil {
@@ -145,8 +145,8 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if _, err := caldav.PutObject(ctx, address, user, pass, href, etag, body); !errors.Is(err, caldav.ErrConflict) {
 		t.Fatalf("stale PUT did not return a version conflict: %v", err)
 	}
-	if err := pushCalDAVTask(ctx, db, root, address, user, pass, "inbox", inbox, href, uid, updatedETag, updated, now.Add(time.Hour)); err != nil {
-		t.Fatalf("idle pass: %v", err)
+	if changed, err := pushCalDAVTask(ctx, db, root, address, user, pass, "inbox", inbox, href, uid, updatedETag, updated, now.Add(time.Hour)); err != nil || changed {
+		t.Fatalf("idle pass: %v (%v)", changed, err)
 	}
 	if _, current, err := caldav.GetObject(ctx, address, user, pass, href); err != nil || current != updatedETag {
 		t.Fatalf("idle pass rewrote a VTODO: %q vs %q (%v)", current, updatedETag, err)

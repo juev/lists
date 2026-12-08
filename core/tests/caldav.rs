@@ -1630,6 +1630,24 @@ fn read_go_round_trip_fixture() {
         .unwrap();
     assert_eq!(list.color, "#7733FF");
     assert_eq!(list.sort, SortMode::Priority);
+    let pass_list = d
+        .lists()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.name == "Pass fixture list")
+        .unwrap();
+    let pass_task = d
+        .tasks(Scope::List { id: pass_list.id })
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Created by Go sync pass")
+        .unwrap();
+    let pass_files = d.attachments(pass_task.id).unwrap();
+    assert_eq!(pass_files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(pass_files[0].local_path.as_ref().unwrap()).unwrap(),
+        "pass bytes"
+    );
 }
 
 /// The same exchange against a real server, which the test server only imitates:
