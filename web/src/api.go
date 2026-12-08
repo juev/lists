@@ -158,10 +158,6 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks":
 			scope := r.URL.Query().Get("scope")
-			if scope != "all" && scope != "completed" && scope != "wontdo" && scope != "trash" {
-				apiError(w, 400, "bad scope")
-				return
-			}
 			if db == nil {
 				apiError(w, 503, "task store unavailable")
 				return
@@ -177,8 +173,13 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 				rows, err = store.CompletedTasks(r.Context(), db, scope == "wontdo")
 			case "trash":
 				rows, err = store.TrashTasks(r.Context(), db)
-			default:
+			case "upcoming":
+				rows, err = store.UpcomingTasks(r.Context(), db, now)
+			case "all":
 				rows, err = store.AllTasks(r.Context(), db, now)
+			default:
+				apiError(w, 400, "bad scope")
+				return
 			}
 			if err != nil {
 				apiError(w, 500, "could not read tasks")

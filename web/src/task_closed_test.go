@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestClosedTaskRoutesMatchRust(t *testing.T) {
+func TestTaskScopesMatchRust(t *testing.T) {
 	db, cli, dir, completed := taskStore(t)
 	add := func(title string) string {
 		t.Helper()
@@ -22,11 +22,17 @@ func TestClosedTaskRoutesMatchRust(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	declined, deleted := add("Declined 🌿"), add("Deleted 🌿")
+	future := add("Future task")
 	ctx, base := rustTaskServer(t, dir)
 	client := http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
-	for _, action := range []struct{ op, id string }{{"complete", completed}, {"wontDo", declined}, {"delete", deleted}} {
-		body, err := json.Marshal(map[string]string{"op": action.op, "id": action.id})
+	for _, action := range []map[string]string{
+		{"op": "complete", "id": completed},
+		{"op": "wontDo", "id": declined},
+		{"op": "delete", "id": deleted},
+		{"op": "setDue", "id": future, "value": "2099-12-31"},
+	} {
+		body, err := json.Marshal(action)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -41,7 +47,7 @@ func TestClosedTaskRoutesMatchRust(t *testing.T) {
 		}
 		res.Body.Close()
 		if res.StatusCode != 200 {
-			t.Fatalf("fixture mutation %s: %s", action.op, res.Status)
+			t.Fatalf("fixture mutation %s: %s", action["op"], res.Status)
 		}
 	}
 	goWeb := webRoutes("test", db, "fixture-only", false)
@@ -56,7 +62,12 @@ func TestClosedTaskRoutesMatchRust(t *testing.T) {
 	for _, scope := range []struct {
 		name string
 		ids  []string
-	}{{"completed", []string{completed, declined}}, {"wontdo", []string{declined}}, {"trash", []string{deleted}}} {
+	}{
+		{"completed", []string{completed, declined}},
+		{"wontdo", []string{declined}},
+		{"trash", []string{deleted}},
+		{"upcoming", []string{future}},
+	} {
 		t.Run(scope.name, func(t *testing.T) {
 			path := "/api/tasks?scope=" + scope.name
 			r, err := http.NewRequestWithContext(ctx, "GET", base+path, nil)
