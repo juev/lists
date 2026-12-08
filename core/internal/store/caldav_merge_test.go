@@ -56,10 +56,6 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT color,sort FROM lists WHERE id=?`, fixtureList).Scan(&color, &sort); err != nil || color != "#FF9500" || sort != "due" {
 		t.Fatalf("Rust calendar settings did not reach Go: %q/%q (%v)", color, sort, err)
 	}
-	objects, err := caldav.ListObjects(ctx, address, user, pass, inbox)
-	if err != nil || len(objects) != 2 {
-		t.Fatalf("expected two Rust VTODOs: %v (%v)", objects, err)
-	}
 	var file string
 	if err := db.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&file); err != nil {
 		t.Fatal(err)
@@ -69,6 +65,13 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
+	count, objects, err := pullCalDAVCalendar(ctx, db, root, address, user, pass, inbox, "inbox", now)
+	if err != nil || count != 2 || len(objects) != 2 {
+		t.Fatalf("expected two applied Rust VTODOs: count=%d, objects=%v (%v)", count, objects, err)
+	}
+	if count, _, err := pullCalDAVCalendar(ctx, db, root, address, user, pass, inbox, "inbox", now); err != nil || count != 0 {
+		t.Fatalf("same calendar pull replayed objects: %d (%v)", count, err)
+	}
 	var body, etag, href, uid string
 	for _, object := range objects {
 		raw, version, err := caldav.GetObject(ctx, address, user, pass, object.Href)
@@ -82,9 +85,6 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 		remote := caldav.ReadTask(calendar, time.UTC)
 		if remote == nil || remote.State == nil {
 			t.Fatal("Rust object has no Lists state")
-		}
-		if applied, err := mergeCalDAVObject(ctx, db, root, "inbox", inbox, object.Href, version, raw, now); err != nil || !applied {
-			t.Fatalf("first Rust object pull: %v (%v)", applied, err)
 		}
 		switch remote.Title {
 		case "Rust CalDAV fixture":

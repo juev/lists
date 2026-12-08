@@ -21,8 +21,12 @@ func mergeCalDAVObject(ctx context.Context, db *sql.DB, root *os.Root, list, cal
 	if remote == nil || !validCalDAVUID(remote.UID) {
 		return false, nil
 	}
+	return mergeCalDAVTaskObject(ctx, db, root, list, calendar, href, etag, body, now, parsed, remote)
+}
+
+func mergeCalDAVTaskObject(ctx context.Context, db *sql.DB, root *os.Root, list, calendar, href, etag, body string, now time.Time, parsed *caldav.Component, remote *caldav.RemoteTask) (bool, error) {
 	applied := false
-	err = writeTransaction(ctx, db, func(tx *sql.Tx) error {
+	err := writeTransaction(ctx, db, func(tx *sql.Tx) error {
 		var previousETag, previousBody string
 		err := tx.QueryRowContext(ctx, `SELECT etag,raw FROM caldav_items WHERE href=? AND calendar=? AND uid=? AND problem IS NULL`,
 			href, calendar, remote.UID).Scan(&previousETag, &previousBody)

@@ -15,6 +15,11 @@ type ObjectRef struct{ Href, ETag string }
 
 const maxObjectSize = 32 << 20
 
+var (
+	ErrUnreadableObject = errors.New("unreadable CalDAV object")
+	errResponseTooLarge = errors.New("CalDAV response exceeds size limit")
+)
+
 // ListObjects reads the immediate object URLs and ETags without classifying their contents.
 func ListObjects(ctx context.Context, address, user, password, href string) ([]ObjectRef, error) {
 	c, err := openDAV(address, user, password)
@@ -88,10 +93,13 @@ func GetObject(ctx context.Context, address, user, password, href string) (strin
 	etag := r.Header.Get("ETag")
 	data, err := readLimited(r.Body, maxObjectSize)
 	if err != nil {
+		if errors.Is(err, errResponseTooLarge) {
+			return "", etag, errors.Join(ErrUnreadableObject, err)
+		}
 		return "", etag, err
 	}
 	if !utf8.Valid(data) {
-		return "", etag, errors.New("CalDAV object is not valid UTF-8")
+		return "", etag, fmt.Errorf("%w: invalid UTF-8", ErrUnreadableObject)
 	}
 	return string(data), etag, nil
 }
@@ -102,7 +110,7 @@ func readLimited(body io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, errors.New("CalDAV response exceeds size limit")
+		return nil, errResponseTooLarge
 	}
 	return data, nil
 }

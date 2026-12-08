@@ -179,6 +179,8 @@ Store tests also exercise newer local stamps, idempotent private-register replay
 
 Go also imports collection settings during `--go-pull`: it keeps the Rust list ID, standard colour and private due-date ordering from the collection's state property. A store test checks that a foreign calendar gets the UUID v5 of its href, that replay keeps one list, and that a failed cache write leaves no list registers. In the other direction, Go creates a VTODO calendar using its local list ID, with an XML-escaped display name, colour and private priority ordering. Radicale retains the properties and a fresh Rust client reads them. A loopback HTTP test checks that rejection of the optional state does not fail an otherwise successful calendar creation. Updating, moving and deleting existing collections are not covered by these checks.
 
+The Go fixture pulls the complete Inbox listing twice: the first pass applies both Rust tasks; the second applies neither. `TestCalDAVPullCachesAndRecoversUnreadableObjects` separately counts GETs across three passes: a valid task, foreign event and malformed object are fetched once, unchanged ETags suppress the second fetch, and repairing the malformed object with a new ETag imports it and clears its recorded error. This covers one collection's incoming pass, not the worker or removal policy.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.
