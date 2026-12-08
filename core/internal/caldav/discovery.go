@@ -65,14 +65,13 @@ func openDAV(address, user, password string) (*davClient, error) {
 	return &davClient{base: base, client: client, user: user, password: password}, nil
 }
 
-func (c *davClient) request(ctx context.Context, method string, target *url.URL, depth, body string) (*http.Response, error) {
+func (c *davClient) request(ctx context.Context, method string, target *url.URL, body string, headers http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, target.String(), strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	if depth != "" {
-		req.Header.Set("Depth", depth)
-		req.Header.Set("Content-Type", "application/xml; charset=utf-8")
+	for name, values := range headers {
+		req.Header[name] = values
 	}
 	if c.user != "" {
 		req.SetBasicAuth(c.user, c.password)
@@ -82,7 +81,9 @@ func (c *davClient) request(ctx context.Context, method string, target *url.URL,
 
 func (c *davClient) propfind(ctx context.Context, target *url.URL, depth, props string) ([]response, error) {
 	body := `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:prop>` + props + `</d:prop></d:propfind>`
-	r, err := c.request(ctx, "PROPFIND", target, depth, body)
+	r, err := c.request(ctx, "PROPFIND", target, body, http.Header{
+		"Depth": {depth}, "Content-Type": {"application/xml; charset=utf-8"},
+	})
 	if err != nil {
 		return nil, err
 	}

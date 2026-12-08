@@ -3,6 +3,8 @@ package store
 import (
 	"database/sql"
 	"encoding/base64"
+	"errors"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,10 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	address := os.Getenv("LISTS_CALDAV_FIXTURE_URL")
 	if address == "" {
 		t.Skip("run caldav-oracle.py --go-pull")
+	}
+	base, err := url.Parse(address)
+	if err != nil || base.Hostname() != "127.0.0.1" || base.Scheme != "http" {
+		t.Fatal("expected the disposable loopback Radicale URL")
 	}
 	db, _, now := undoFixture(t)
 	ctx := t.Context()
@@ -61,6 +67,25 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if err != nil || got.Title != "Rust CalDAV fixture" || got.DueText() != "2099-01-31T18:30" ||
 		got.Remind == nil || *got.Remind != "2099-01-31T17:00" {
 		t.Fatalf("materialized Rust VTODO: %+v (%v)", got, err)
+	}
+	for _, component := range calendar.Children {
+		if component.Name == "VTODO" {
+			for i := range component.Properties {
+				if component.Properties[i].Name == "SUMMARY" {
+					component.Properties[i].Value = "Go CalDAV fixture edit"
+				}
+			}
+		}
+	}
+	updated, err := caldav.SerializeCalendar(calendar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := caldav.PutObject(ctx, address, user, pass, objects[0].Href, etag, updated); err != nil {
+		t.Fatalf("conditional update: %v", err)
+	}
+	if _, err := caldav.PutObject(ctx, address, user, pass, objects[0].Href, etag, body); !errors.Is(err, caldav.ErrConflict) {
+		t.Fatalf("stale PUT did not return a version conflict: %v", err)
 	}
 }
 

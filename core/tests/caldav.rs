@@ -1594,6 +1594,20 @@ fn seed_go_round_trip_fixture() {
     d.sync_now().unwrap();
 }
 
+#[test]
+#[ignore = "needs the disposable Go CalDAV fixture"]
+fn read_go_round_trip_fixture() {
+    let (url, _, _) = real_server();
+    assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
+    let d = real_device();
+    d.sync_now().unwrap();
+    let tasks = d.tasks(Scope::Inbox).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].title, "Go CalDAV fixture edit");
+    assert_eq!(tasks[0].due.as_deref(), Some("2099-01-31T18:30"));
+    assert_eq!(tasks[0].remind.as_deref(), Some("2099-01-31T17:00"));
+}
+
 /// The same exchange against a real server, which the test server only imitates:
 /// `LISTS_CALDAV_URL=… LISTS_CALDAV_USER=… LISTS_CALDAV_PASSWORD=… cargo test --test caldav real_server -- --ignored`.
 /// It leaves the calendars it made empty; the inbox calendar stays.

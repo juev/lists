@@ -73,7 +73,7 @@ func GetObject(ctx context.Context, address, user, password, href string) (strin
 	if err != nil {
 		return "", "", err
 	}
-	r, err := c.request(ctx, http.MethodGet, target, "", "")
+	r, err := c.request(ctx, http.MethodGet, target, "", nil)
 	if err != nil {
 		return "", "", err
 	}

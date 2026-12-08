@@ -21,6 +21,8 @@ type Component struct {
 
 var errInvalidCalendar = errors.New("malformed iCalendar object")
 
+const maxCalendarDepth, maxCalendarParts = 32, 65536
+
 // ParseCalendar keeps foreign properties, their raw parameters and values, and nested components.
 func ParseCalendar(text string) (*Component, error) {
 	if len(text) > maxObjectSize || !utf8.ValidString(text) {
@@ -29,7 +31,7 @@ func ParseCalendar(text string) (*Component, error) {
 	var root *Component
 	var stack []*Component
 	// shortcut: cap parsed entries, switch to streaming before supporting larger object trees.
-	remaining := 65536
+	remaining := maxCalendarParts
 	consume := func(line string) bool {
 		if remaining == 0 {
 			return false
@@ -41,8 +43,7 @@ func ParseCalendar(text string) (*Component, error) {
 		remaining -= 1 + len(p.Params)
 		switch p.Name {
 		case "BEGIN":
-			const maxDepth = 32
-			if len(p.Params) != 0 || !validToken(p.Value) || len(stack) == maxDepth {
+			if len(p.Params) != 0 || !validToken(p.Value) || len(stack) == maxCalendarDepth {
 				return false
 			}
 			next := &Component{Name: strings.ToUpper(p.Value)}

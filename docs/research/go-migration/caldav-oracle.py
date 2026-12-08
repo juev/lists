@@ -14,6 +14,7 @@ import urllib.request
 
 radicale = Path(sys.argv[1]).resolve(strict=True)
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+rust_test = ['cargo', 'test', '--locked', '--manifest-path', 'core/Cargo.toml', '--test', 'caldav']
 cases = ('real_server_round_trip', 'real_server_calendar_kept_for_a_deleted_list')
 if sys.argv[2:] == ['--go-discovery']:
     cases = ('TestDiscoverRadicale',)
@@ -71,14 +72,15 @@ level = warning
                     command = ['go', 'test', '-count=1', '-v', './core/internal/caldav', '-run', '^TestDiscoverRadicale$']
                     test_env.update(LISTS_CALDAV_FIXTURE_URL=url, CGO_ENABLED='0')
                 else:
-                    command = ['cargo', 'test', '--locked', '--manifest-path', 'core/Cargo.toml',
-                               '--test', 'caldav', case, '--', '--ignored', '--exact']
+                    command = [*rust_test, case, '--', '--ignored', '--exact']
                     test_env['LISTS_CALDAV_URL'] = url
                 subprocess.run(command, env=test_env, check=True, timeout=120)
                 if case == 'seed_go_round_trip_fixture':
                     test_env.update(LISTS_CALDAV_FIXTURE_URL=url, CGO_ENABLED='0')
                     subprocess.run(['go', 'test', '-count=1', '-v', './core/internal/store',
                                     '-run', '^TestMaterializeRustCalDAVFromRadicale$'],
+                                   env=test_env, check=True, timeout=120)
+                    subprocess.run([*rust_test, 'read_go_round_trip_fixture', '--', '--ignored', '--exact'],
                                    env=test_env, check=True, timeout=120)
             except (RuntimeError, urllib.error.HTTPError, subprocess.SubprocessError):
                 print(log.read_text(encoding='utf-8', errors='replace')[-3000:], file=sys.stderr)
