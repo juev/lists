@@ -180,6 +180,8 @@ On the disposable fixture, `emptyTrash` purges exactly the entries in the Rust t
 
 `POST /api/import` uses the same protected write preview. It caps the request at 64 MiB, dispatches by content to the existing JSON, CSV, Things and 2Do importers, and keeps uploaded filenames out of filesystem paths. The live comparison checks the Trello report and Rust readback, no duplicate tasks on retry, CSV naming, Things SQLite import and temporary-file cleanup, and denial for read-only, unauthenticated, invalid or oversized requests. Imports do not join session undo. Successful 2Do attachments are covered by the CLI interop test; the HTTP comparison exercises ZIP rejection and cleanup, not successful 2Do upload.
 
+`GET /api/export` is also available without write opt-in. The live comparison checks full and Inbox-only JSON values (apart from the generation minute), Markdown bytes, download names and cache headers. It verifies authentication and the existing missing-list distinction: JSON returns 404, Markdown returns an export with no lists.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

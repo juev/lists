@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var ErrExportList = errors.New("list not found")
+
 func ExportJSON(ctx context.Context, db *sql.DB, root *os.Root, out io.Writer, list string, now time.Time) error {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -22,7 +24,7 @@ func ExportJSON(ctx context.Context, db *sql.DB, root *os.Root, out io.Writer, l
 		return err
 	}
 	if list != "" && len(lists) == 0 {
-		return errors.New("list not found")
+		return ErrExportList
 	}
 	rows, err := exportTasks(ctx, tx, list)
 	if err != nil {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -111,6 +112,9 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 			routes.HandleFunc("GET /api/file", func(w http.ResponseWriter, r *http.Request) {
 				serveAttachment(w, r, db, root)
 			})
+			routes.HandleFunc("GET /api/export", func(w http.ResponseWriter, r *http.Request) {
+				exportFile(w, r, db, root)
+			})
 		}
 	}
 	protected := localPreview(auth.guard(routes))
@@ -167,6 +171,31 @@ func importFile(w http.ResponseWriter, r *http.Request, db *sql.DB, root *os.Roo
 		report.Notes = []string{}
 	}
 	jsonReply(w, http.StatusOK, map[string]any{"source": report.Source, "lists": report.Lists, "tasks": report.Tasks, "attachments": report.Attachments, "notes": report.Notes})
+}
+
+func exportFile(w http.ResponseWriter, r *http.Request, db *sql.DB, root *os.Root) {
+	q, ctx, now := r.URL.Query(), r.Context(), time.Now()
+	list := q.Get("list")
+	contentType, ext := "application/json", "json"
+	var body bytes.Buffer
+	var err error
+	if q.Get("format") == "markdown" {
+		contentType, ext = "text/markdown; charset=utf-8", "md"
+		err = core.ExportMarkdown(ctx, db, &body, list, now)
+	} else {
+		err = core.ExportJSON(ctx, db, root, &body, list, now)
+	}
+	if errors.Is(err, core.ErrExportList) {
+		authError(w, http.StatusNotFound, "not found: list "+list)
+		return
+	}
+	if err != nil {
+		authError(w, http.StatusInternalServerError, "could not export lists")
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="Lists-%s.%s"`, now.Format("2006-01-02"), ext))
+	_, _ = w.Write(body.Bytes())
 }
 
 func browserNow(r *http.Request) time.Time {

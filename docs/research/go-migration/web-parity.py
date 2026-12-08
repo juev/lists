@@ -496,6 +496,7 @@ with ExitStack() as stack:
     rename = json.dumps(dict(op='setTitle', id=item, value='Go HTTP edit')).encode()
     assert auth_request(new, '/api/call', rename, **{'Cookie': cookie, 'X-Lists': '1'})[0] == 404
     assert auth_request(new, '/api/import', b'{}', **{'Cookie': cookie, 'X-Lists': '1'})[0] == 404
+    assert auth_request(new, '/api/export?list=inbox', Cookie=cookie)[0] == 200
     stop_new()
     new, _ = serve(go, password=login_phrase, write=True)
     stop_old()
@@ -929,3 +930,20 @@ with ExitStack() as stack:
     assert auth_request(new, target, b'PKinvalid backup', **writes)[0] == 400
     assert set(scratch.iterdir()) == before
     print('PASS: Go web import uses the CSV filename only as a label and cleans staged SQLite and invalid ZIP uploads')
+
+    for query in ('', 'list=inbox', 'format=markdown', 'format=markdown&list=inbox', 'format=markdown&list=missing-list'):
+        target = '/api/export?' + query
+        status, legacy_headers, legacy = auth_request(old, target, Cookie=rust_cookie)
+        assert status == 200, (query, status)
+        status, candidate_headers, candidate = auth_request(new, target, Cookie=importer)
+        assert status == 200, ('HTTP export', query, status)
+        for header in ('Content-Type', 'Content-Disposition', 'Cache-Control'):
+            assert candidate_headers[header] == legacy_headers[header], (query, header)
+        if isinstance(candidate, dict) and isinstance(legacy, dict):
+            # The minute can change between the two requests.
+            assert candidate.pop('exported')[:10] == legacy.pop('exported')[:10]
+        assert candidate == legacy, ('export body', query)
+    for server, cookie in ((old, rust_cookie), (new, importer)):
+        assert auth_request(server, '/api/export?list=missing-list', Cookie=cookie)[::2] == (404, {'error': 'not found: list missing-list'})
+    assert auth_request(new, '/api/export')[0] == 401
+    print('PASS: Go and Rust return matching JSON/Markdown exports and download headers, with the same missing-list behavior')

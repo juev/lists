@@ -48,6 +48,7 @@ var ErrFilterName = store.ErrFilterName
 var ErrFilterSpec = store.ErrFilterSpec
 var ErrFileLimit = store.ErrFileLimit
 var ErrTaskLimit = store.ErrTaskLimit
+var ErrExportList = store.ErrExportList
 var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
@@ -169,6 +170,14 @@ func AddAttachmentStream(ctx context.Context, db *sql.DB, root *os.Root, task, n
 
 func ImportFile(ctx context.Context, db *sql.DB, root *os.Root, name string, data []byte, now time.Time) (store.ImportReport, error) {
 	return store.ImportFile(ctx, db, root, name, data, now)
+}
+
+func ExportJSON(ctx context.Context, db *sql.DB, root *os.Root, out io.Writer, list string, now time.Time) error {
+	return store.ExportJSON(ctx, db, root, out, list, now)
+}
+
+func ExportMarkdown(ctx context.Context, db *sql.DB, out io.Writer, list string, now time.Time) error {
+	return store.ExportMarkdown(ctx, db, out, list, now)
 }
 
 func Tasks(ctx context.Context, db *sql.DB, scope string, now time.Time) ([]store.OpenTask, error) {
