@@ -87,6 +87,11 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"op": "setStart", "id": later, "value": "2000-03-01"},
 		{"op": "setNotes", "id": child, "value": "ΟΣ and İSTANBUL + 100%"},
 		{"op": "setNotes", "id": deleted, "value": "ΟΣ and İSTANBUL + 100%"},
+		{"op": "addTag", "id": child, "value": "тег"},
+		{"op": "addTag", "id": future, "value": "тег"},
+		{"op": "addTag", "id": completed, "value": "тег"},
+		{"op": "addTag", "id": deleted, "value": "тег"},
+		{"op": "setPriority", "id": future, "value": 3},
 	} {
 		callRust(action)
 	}
@@ -117,6 +122,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"search:  молоко  ", []string{original}},
 		{"search:ος and i\u0307stanbul + 100%", []string{child}},
 		{"search:  ", nil},
+		{"tag: ##ТЕГ ", []string{future, child}},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
 			query := scope.name
@@ -150,6 +156,9 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 			if scope.name == "list:"+list && want[0]["id"] != future {
 				t.Fatal("Rust fixture does not put the dated task before the undated task")
+			}
+			if strings.HasPrefix(query, "tag:") && want[0]["id"] != future {
+				t.Fatal("Rust fixture did not sort tagged tasks by priority before effective date")
 			}
 			if scope.name == "project:"+project && (want[0]["due"] != nil || want[0]["effectiveDue"] != "2000-01-01") {
 				t.Fatal("Rust fixture does not inherit the project's due date")

@@ -107,6 +107,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   input, exclusion of deleted tasks, and a Cyrillic subtask returned under its
   parent. It uses lowercase substring matching, not the unported title
   collation. The fixture includes Greek final sigma and dotted capital I.
+- Tag reads match Rust on an uppercase Cyrillic tag with spaces and leading
+  hashes, a dated project task, priority before date, and exclusion of
+  completed and deleted tasks.
 
 From the repository root, after building the Rust example as above:
 

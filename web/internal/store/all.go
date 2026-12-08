@@ -9,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // AllTasks returns the task rows of the All scope at the supplied local time.
@@ -28,6 +31,15 @@ func ProjectTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]
 	return queryActiveTasks(ctx, db, now, `WHERE (t.eff_parent=?5 AND t.deleted=0 AND t.purged=0)
 		OR (t.eff_deleted=0 AND `+recentCompletion+` AND t.log_of IN (SELECT id FROM tasks WHERE eff_parent=?5))
 		ORDER BY (t.done IS NOT NULL AND NOT `+recentCompletion+`), t.pos, t.id`, id)
+}
+
+func TagTasks(ctx context.Context, db *sql.DB, now time.Time, name string) ([]OpenTask, error) {
+	tag := cases.Lower(language.Und).String(strings.TrimLeft(strings.TrimSpace(name), "#"))
+	return queryActiveTasks(ctx, db, now, `WHERE t.eff_deleted=0 AND `+notArchived+`
+		AND NOT (t.project=1 AND t.eff_parent IS NULL)
+		AND ((t.done IS NULL AND t.log_of IS NULL) OR `+recentCompletion+`)
+		AND EXISTS (SELECT 1 FROM task_tags g WHERE g.task_id=t.id AND g.tag=?5)
+		ORDER BY t.priority DESC, `+effectiveDate+` IS NULL, `+effectiveDate+`, t.pos, t.id`, tag)
 }
 
 func queryActiveTasks(ctx context.Context, db *sql.DB, now time.Time, tail string, args ...any) ([]OpenTask, error) {
