@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ type previewAuth struct {
 	sessions              map[string]previewSession
 	writeDB               *sql.DB
 	tokens                *tokenRegistry
+	oidc                  *previewOIDC
 }
 
 type previewSession struct {
@@ -50,6 +52,21 @@ type tokenRequestKey struct{}
 func missingWriteMarker(r *http.Request) bool {
 	return r.Header.Values("X-Lists") == nil && r.Context().Value(tokenRequestKey{}) == nil
 }
+
+func previewAuthFromEnv() (*previewAuth, error) {
+	public := os.Getenv("LISTS_WEB_URL")
+	a := newPreviewAuth(os.Getenv("LISTS_WEB_PASSWORD"), strings.HasPrefix(strings.ToLower(public), "https://"))
+	if issuer := os.Getenv("LISTS_OIDC_ISSUER"); issuer != "" {
+		o, err := newPreviewOIDC(issuer, public, os.Getenv("LISTS_OIDC_CLIENT_ID"), os.Getenv("LISTS_OIDC_CLIENT_SECRET"), os.Getenv("LISTS_OIDC_ALLOW"))
+		if err != nil {
+			return nil, err
+		}
+		a.oidc = o
+	}
+	return a, nil
+}
+
+func (a *previewAuth) requiresSession() bool { return a.needsPassword || a.oidc != nil }
 
 func newPreviewAuth(password string, secure bool) *previewAuth {
 	return &previewAuth{needsPassword: password != "", secure: secure, digest: sha256.Sum256([]byte(password)), attempts: map[string][]time.Time{}, sessions: map[string]previewSession{}}
@@ -69,7 +86,10 @@ func (a *previewAuth) guard(next http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/auth/methods":
-			jsonReply(w, http.StatusOK, map[string]bool{"password": a.needsPassword, "oidc": false})
+			jsonReply(w, http.StatusOK, map[string]bool{"password": a.needsPassword, "oidc": a.oidc != nil})
+			return
+		case a.oidc != nil && r.Method == http.MethodGet && (r.URL.Path == "/auth/login" || r.URL.Path == "/auth/callback"):
+			a.oidcPage(w, r)
 			return
 		case strings.HasPrefix(r.URL.Path, "/auth/"):
 			authError(w, http.StatusNotFound, "not found")
@@ -88,7 +108,7 @@ func (a *previewAuth) guard(next http.Handler) http.HandlerFunc {
 		if cookie, err := r.Cookie(sessionCookie); err == nil {
 			token = cookie.Value
 		}
-		if a.needsPassword || r.URL.Path == "/api/logout" {
+		if a.requiresSession() || r.URL.Path == "/api/logout" {
 			a.mu.Lock()
 			session := a.sessions[token]
 			valid := session.until.After(time.Now())
@@ -96,7 +116,7 @@ func (a *previewAuth) guard(next http.Handler) http.HandlerFunc {
 				delete(a.sessions, token)
 			}
 			a.mu.Unlock()
-			if a.needsPassword && !valid {
+			if a.requiresSession() && !valid {
 				authError(w, http.StatusUnauthorized, "login required")
 				return
 			}
@@ -212,18 +232,23 @@ func (a *previewAuth) login(w http.ResponseWriter, r *http.Request) {
 		replyLimited(w, loginWindow-now.Sub(times[0]), "too many failed logins")
 		return
 	}
-	if a.needsPassword {
+	if a.requiresSession() {
 		var received [32]byte
 		if given != nil {
 			received = sha256.Sum256([]byte(*given))
 		}
-		if subtle.ConstantTimeCompare(received[:], a.digest[:]) != 1 || !valid {
+		if !a.needsPassword || subtle.ConstantTimeCompare(received[:], a.digest[:]) != 1 || !valid {
 			a.noteLoginFailure(host, times, now)
 			authError(w, http.StatusUnauthorized, "wrong password")
 			return
 		}
 	}
 	delete(a.attempts, host)
+	a.setSession(w, now)
+	jsonReply(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *previewAuth) setSession(w http.ResponseWriter, now time.Time) {
 	if len(a.sessions) >= maxAuthEntries {
 		oldest := now.Add(sessionTTL)
 		var key string
@@ -248,5 +273,4 @@ func (a *previewAuth) login(w http.ResponseWriter, r *http.Request) {
 	}
 	a.sessions[token] = session
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
-	jsonReply(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -61,7 +61,7 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 		_, _ = io.WriteString(w, "ok")
 	})
 	if db != nil {
-		if write && auth.needsPassword {
+		if write && auth.requiresSession() {
 			auth.writeDB = db
 			routes.HandleFunc("POST /api/call", writableCalls(db))
 			if auth.tokens != nil {
@@ -262,14 +262,14 @@ func serve(addr string) error {
 	if !net.ParseIP(host).IsLoopback() {
 		return fmt.Errorf("the Go preview can only listen on loopback: %q", addr)
 	}
-	if os.Getenv("LISTS_OIDC_ISSUER") != "" {
-		return errors.New("the Go preview does not support OIDC")
+	auth, err := previewAuthFromEnv()
+	if err != nil {
+		return err
 	}
-	auth := newPreviewAuth(os.Getenv("LISTS_WEB_PASSWORD"), strings.HasPrefix(strings.ToLower(os.Getenv("LISTS_WEB_URL")), "https://"))
 	data := os.Getenv("LISTS_GO_PREVIEW_DATA")
 	write := os.Getenv("LISTS_GO_PREVIEW_WRITE") == "1"
-	if write && (data == "" || !auth.needsPassword) {
-		return errors.New("Go preview writes require a data directory and password")
+	if write && (data == "" || !auth.requiresSession()) {
+		return errors.New("Go preview writes require a data directory and password or OIDC")
 	}
 	var db *sql.DB
 	var root *os.Root
