@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/juev/lists/core"
@@ -278,6 +279,17 @@ func serve(addr string) error {
 	if write && (data == "" || !auth.requiresSession()) {
 		return errors.New("Go preview writes require a data directory and password or OIDC")
 	}
+	var folderPath string
+	switch os.Getenv("LISTS_SYNC") {
+	case "", "off":
+	case "folder":
+		folderPath = os.Getenv("LISTS_SYNC_PATH")
+		if !write || folderPath == "" || os.Getenv("LISTS_SYNC_PASSPHRASE") != "" {
+			return errors.New("Go folder sync requires an authenticated writable store and an existing plaintext vault")
+		}
+	default:
+		return errors.New("the Go preview only supports folder sync or off")
+	}
 	var db *sql.DB
 	var root *os.Root
 	if data != "" {
@@ -328,17 +340,35 @@ func serve(addr string) error {
 			return err
 		}
 	}
-	if auth.push != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			auth.push.run(ctx, db)
-		}()
-		defer func() { cancel(); <-done }()
+	listener, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return err
 	}
-	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(db, root, auth, write), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
-	return s.ListenAndServe()
+	ctx, cancel := context.WithCancel(context.Background())
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	if auth.push != nil {
+		workers.Go(func() { auth.push.run(ctx, db) })
+	}
+	if folderPath != "" {
+		workers.Go(func() { runFolderSync(ctx, db, root, folderPath) })
+	}
+	s := http.Server{Handler: publicRoutes(db, root, auth, write), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	return s.Serve(listener)
+}
+
+func runFolderSync(ctx context.Context, db *sql.DB, local *os.Root, path string) {
+	// shortcut: scan on every tick, add change detection before using large vaults.
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		_ = core.SyncFolder(ctx, db, local, path, time.Now()) // The overview reads the saved status.
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func main() {

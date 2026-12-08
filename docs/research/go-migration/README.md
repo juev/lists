@@ -192,6 +192,8 @@ The writable Go server checks for due notifications every 30 seconds. The Rust `
 
 Before listening, the authenticated writable preview initializes an empty private data directory or runs the same migration as `lists-go migrate` on an existing database. The live fixture starts on an empty volume, checks WAL and Inbox with Rust, and upgrades a legacy fixture with missing projections. When backing up the old schema is blocked, startup fails before serving and leaves the old schema intact. A repeated startup creates no new backup, and Rust reads the same task projection from the migrated database and the restored archive. The read-only preview does not initialize or migrate.
 
+Set `LISTS_SYNC=folder` and `LISTS_SYNC_PATH` to an existing plaintext v2 vault to enable a background register and attachment pass in the authenticated writable preview. The test uses separate databases for a live Rust peer and Go: edits reach both peers, Rust downloads the Go blob, and vault metadata corruption and repair update the Go overview without republishing logs. The preview scans every two seconds, refuses sealed and externally configured local sync state, and does not select/create a vault, switch vaults, compact automatically or expose the manual sync API.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

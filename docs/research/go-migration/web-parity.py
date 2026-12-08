@@ -1124,3 +1124,73 @@ with ExitStack() as stack:
         assert auth_request(new, '/api/notifications/unsubscribe', encode({'endpoint': changed}), **writes)[::2] == (200, {'known': known, 'ok': True})
     assert json.loads(push_file.read_bytes()) == {'browsers': []}
     print('PASS: private Web Push subscription state and the VAPID key survive Rust/Go restarts, validate inputs and preserve settings on renewal')
+
+    peer_folder, peer_rust, peer_go = (scratch / name for name in ('peer-vault', 'peer-rust', 'peer-go'))
+    for directory in (peer_folder, peer_rust, peer_go):
+        directory.mkdir(mode=0o700)
+    subprocess.run([go_cli, 'folder-init', peer_folder], check=True, timeout=5)
+    peer_old, stop_peer_old = serve(rust, peer_folder, store=peer_rust)
+    peer_new, stop_peer_new = serve(go, peer_folder, password=login_phrase, write=True, store=peer_go)
+    peer_auth = {'Cookie': signed_in(peer_new), 'X-Lists': '1'}
+    peer_call = '/api/call'
+    status, _, rust_added = auth_request(peer_old, peer_call, encode({'op': 'quickAdd', 'text': 'Rust worker task'}), **{'X-Lists': '1'})
+    assert status == 200 and isinstance(rust_added, dict)
+    assert auth_request(peer_old, peer_call, encode({'op': 'sync'}), **{'X-Lists': '1'})[0] == 200
+
+    def wait_peer(address, expected, **auth):
+        deadline = time.monotonic() + 7
+        while True:
+            code, _, tasks = auth_request(address, '/api/tasks?scope=inbox', **auth)
+            assert code == 200 and isinstance(tasks, list)
+            if expected in {task['id'] for task in tasks}:
+                return
+            assert time.monotonic() < deadline, ('background sync did not receive', expected, address)
+            time.sleep(.1)
+
+    wait_peer(peer_new, rust_added['id'], **peer_auth)
+    status, _, go_added = auth_request(peer_new, peer_call, encode({'op': 'quickAdd', 'text': 'Go worker task'}), **peer_auth)
+    assert status == 200 and isinstance(go_added, dict)
+    wait_peer(peer_old, go_added['id'])
+    status, _, overview = auth_request(peer_new, '/api/overview', **peer_auth)
+    assert status == 200 and isinstance(overview, dict)
+    assert overview['sync']['configured'] and not overview['sync']['pending'] and overview['sync']['lastOk']
+    go_task = go_added['id']
+    status, _, attached = auth_request(peer_new, f'/api/upload?task={go_task}&name=peer.txt', b'folder worker bytes', **peer_auth)
+    assert status == 200 and isinstance(attached, dict)
+    file_path = f"/api/file?task={go_task}&id={attached['id']}"
+    deadline = time.monotonic() + 7
+    while auth_request(peer_old, file_path)[::2] != (200, b'folder worker bytes'):
+        assert time.monotonic() < deadline, 'Rust did not download the Go blob'
+        time.sleep(.1)
+
+    stop_peer_new()
+    stop_peer_old()
+    published = {p.name: p.read_bytes() for p in (peer_folder / 'lists' / 'log').glob('*.jsonl')}
+    assert published
+    peer_new, stop_peer_new = serve(go, peer_folder, password=login_phrase, write=True, store=peer_go)
+    peer_auth = {'Cookie': signed_in(peer_new), 'X-Lists': '1'}
+    vault = peer_folder / 'lists' / 'vault.json'
+    original = vault.read_bytes()
+
+    def replace_vault(value):
+        replacement = vault.with_suffix('.tmp')
+        replacement.write_bytes(value)
+        replacement.replace(vault)
+
+    def wait_go_sync(condition):
+        deadline = time.monotonic() + 7
+        while True:
+            status, _, state = auth_request(peer_new, '/api/overview', **peer_auth)
+            assert status == 200 and isinstance(state, dict)
+            if condition(state['sync']):
+                return
+            assert time.monotonic() < deadline, state['sync']
+            time.sleep(.1)
+
+    replace_vault(b'{"format":99}')
+    wait_go_sync(lambda state: state['lastError'] == 'folder synchronization failed')
+    replace_vault(original)
+    wait_go_sync(lambda state: state['lastError'] is None and state['pending'] == state['attachmentsWaiting'] == 0)
+    assert {p.name: p.read_bytes() for p in (peer_folder / 'lists' / 'log').glob('*.jsonl')} == published
+    stop_peer_new()
+    print('PASS: Go folder worker exchanges tasks with a live Rust peer, transfers blob bytes, and recovers without replaying logs')
