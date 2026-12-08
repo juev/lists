@@ -63,14 +63,20 @@ func publicRoutes(db *sql.DB, root *os.Root) http.Handler {
 			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
 				now = now.In(time.FixedZone("browser", zone*60))
 			}
-			tasks, err := core.Tasks(r.Context(), db, r.URL.Query().Get("scope"), now)
+			scope := r.URL.Query().Get("scope")
+			tasks, err := core.Tasks(r.Context(), db, scope, now)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			if err != nil {
 				status, msg := http.StatusInternalServerError, "could not read tasks"
 				if errors.Is(err, core.ErrBadScope) {
 					status, msg = http.StatusBadRequest, "bad scope"
 				} else if errors.Is(err, sql.ErrNoRows) {
-					status, msg = http.StatusNotFound, "filter not found"
+					status = http.StatusNotFound
+					kind, id, _ := strings.Cut(scope, ":")
+					if scope == "inbox" {
+						kind, id = "list", "inbox"
+					}
+					msg = "not found: " + kind + " " + id
 				}
 				w.WriteHeader(status)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})

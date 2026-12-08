@@ -349,3 +349,57 @@ with ExitStack() as stack:
     assert a['keepDone'] == b['keepDone'] == 300
     assert 0 < b['keptFor'] <= a['keptFor'] <= 301 and a['keptFor'] - b['keptFor'] <= 1, (a['keptFor'], b['keptFor'])
     print('PASS: overview reports the completion expiry within one second of Rust')
+
+    call('setKeepDone', value=0)
+    task_list = go_mutation('list-add', 'Scoped views fixture')
+    list_tasks = [go_mutation('add', task_list, title) for title in ('zebra', 'альфа', 'Alpha', 'Álpha')]
+    go_mutation('list-set', task_list, 'sort', 'title')
+    go_mutation('list-set', task_list, 'show_done', 'true')
+    call('complete', id=list_tasks[2])
+    go_mutation('tag-add', list_tasks[0], 'ScopeFixture')
+    go_mutation('tag-add', list_tasks[1], 'ScopeFixture')
+    go_mutation('tag-add', list_tasks[2], 'ScopeFixture')
+    go_mutation('priority', list_tasks[1], '3')
+    today = time.strftime('%Y-%m-%d', time.gmtime())
+    call('setDue', id=list_tasks[0], value=today)
+    call('setDue', id=list_tasks[1], value='2000-01-01')
+    call('setTodaySort', value='title')
+    call('setTitle', id=children[0], value='ФОНАРЬ ребёнок')
+    call('setTitle', id=children[1], value='Лампа')
+    for scope in ('inbox', f'list:{task_list}', 'tag:#ScopeFixture', 'search: фонарь ', 'search:attachment HTTP parity', 'today', 'search: '):
+        path = '/api/tasks?' + urllib.parse.urlencode(dict(scope=scope))
+        want = read(old, path)
+        entries = json.loads(want[2])
+        match scope.split(':', 1)[0]:
+            case 'inbox': assert entries and all(t['list'] == 'inbox' for t in entries)
+            case 'list': assert {t['id'] for t in entries} == set(list_tasks) and entries[-1]['done']
+            case 'tag': assert [t['id'] for t in entries] == [list_tasks[1], list_tasks[0]]
+            case 'search':
+                if 'фонарь' in scope:
+                    assert len(entries) == 1 and entries[0]['id'] == item
+                    assert [child['id'] for child in entries[0]['found']] == [children[0]]
+                elif 'attachment HTTP parity' in scope:
+                    assert len(entries) == 1 and entries[0]['id'] == item and entries[0]['found'] == []
+                else:
+                    assert not entries
+            case 'today':
+                groups = {t['id']: t['todayGroup'] for t in entries}
+                assert groups[list_tasks[1]] == 'overdue' and groups[list_tasks[0]] == 'current'
+        got = read(new, path)
+        assert got[:2] == want[:2], (scope, got[:2], want[:2])
+        assert json.dumps(json.loads(got[2]), sort_keys=True) == json.dumps(entries, sort_keys=True), scope
+    print('PASS: Go matches Rust for Inbox, List, Tag, Search (including matches in children), and Today sections')
+
+    path = '/api/tasks?scope=today'
+    call('setDue', id=list_tasks[3], value=today)
+    call('setTodaySort', value='manual')
+    before = [row['id'] for row in json.loads(read(old, path)[2]) if row['todayGroup'] == 'current']
+    assert len(before) >= 2
+    call('moveTodayTasks', group='current', ids=[before[-1]], after=None)
+    want, got = [json.loads(read(addr, path)[2]) for addr in (old, new)]
+    assert [row['id'] for row in want if row['todayGroup'] == 'current'] == [before[-1], *before[:-1]]
+    assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True)
+    path = '/api/tasks?scope=list:missing'
+    want = file_reply(old, path, 'GET', '')
+    assert want[0] == 404 and file_reply(new, path, 'GET', '') == want
+    print('PASS: Go matches Rust for saved manual Today order and missing lists')

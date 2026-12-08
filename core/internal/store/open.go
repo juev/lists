@@ -9,29 +9,31 @@ import (
 )
 
 type OpenTask struct {
-	ID             string   `json:"id"`
-	ListID         string   `json:"list"`
-	ParentID       *string  `json:"parent"`
-	ParentTitle    *string  `json:"parentTitle"`
-	Title          string   `json:"title"`
-	Notes          string   `json:"notes"`
-	Start          *string  `json:"start"`
-	Due            *string  `json:"due"`
-	EffectiveStart *string  `json:"effectiveStart"`
-	EffectiveDue   *string  `json:"effectiveDue"`
-	Priority       int64    `json:"priority"`
-	Tags           []string `json:"tags"`
-	Repeat         *repeat  `json:"repeat"`
-	Remind         *string  `json:"remind"`
-	Done           *string  `json:"done"`
-	Wont           bool     `json:"wont"`
-	Deleted        bool     `json:"deleted"`
-	Log            bool     `json:"log"`
-	Undoable       bool     `json:"undoable"`
-	Project        bool     `json:"project"`
-	Subtasks       uint32   `json:"subtasks"`
-	SubtasksDone   uint32   `json:"subtasksDone"`
-	Attachments    uint32   `json:"attachments"`
+	ID             string      `json:"id"`
+	ListID         string      `json:"list"`
+	ParentID       *string     `json:"parent"`
+	ParentTitle    *string     `json:"parentTitle"`
+	Title          string      `json:"title"`
+	Notes          string      `json:"notes"`
+	Start          *string     `json:"start"`
+	Due            *string     `json:"due"`
+	EffectiveStart *string     `json:"effectiveStart"`
+	EffectiveDue   *string     `json:"effectiveDue"`
+	Priority       int64       `json:"priority"`
+	Tags           []string    `json:"tags"`
+	Repeat         *repeat     `json:"repeat"`
+	Remind         *string     `json:"remind"`
+	Done           *string     `json:"done"`
+	Wont           bool        `json:"wont"`
+	Deleted        bool        `json:"deleted"`
+	Log            bool        `json:"log"`
+	Undoable       bool        `json:"undoable"`
+	Project        bool        `json:"project"`
+	Subtasks       uint32      `json:"subtasks"`
+	SubtasksDone   uint32      `json:"subtasksDone"`
+	Attachments    uint32      `json:"attachments"`
+	TodayGroup     string      `json:"todayGroup,omitempty"`
+	Found          []FoundTask `json:"found,omitzero"`
 }
 
 func (t OpenTask) DueText() string {

@@ -31,12 +31,12 @@ func ReadOverview(ctx context.Context, db *sql.DB, root *os.Root, now time.Time)
 		return nil, err
 	}
 	var inbox, today, overdue, upcoming, trash int
-	const inToday = `substr(` + effectiveDate + `,1,10)<=?1 AND (` + effectiveStart + ` IS NULL OR substr(` + effectiveStart + `,1,10)<=?1)`
+
 	err = tx.QueryRowContext(ctx, `SELECT
  count(*) FILTER (WHERE t.eff_deleted=0 AND t.log_of IS NULL AND t.done IS NULL AND t.eff_list='inbox' AND t.eff_parent IS NULL AND t.project=0),
- count(*) FILTER (WHERE `+openView+` AND `+inToday+`),
- count(*) FILTER (WHERE `+openView+` AND `+inToday+` AND substr(`+effectiveDue+`,1,10)<?1),
- count(*) FILTER (WHERE `+openView+` AND (substr(`+effectiveDate+`,1,10)>?1 OR substr(`+effectiveStart+`,1,10)>?1)),
+ count(*) FILTER (WHERE `+openView+` AND `+todayCondition+`),
+ count(*) FILTER (WHERE `+openView+` AND `+todayCondition+` AND substr(`+effectiveDue+`,1,10)<:today),
+ count(*) FILTER (WHERE `+openView+` AND (substr(`+effectiveDate+`,1,10)>:today OR substr(`+effectiveStart+`,1,10)>:today)),
  count(*) FILTER (WHERE t.deleted=1 AND t.purged=0)
  FROM tasks t LEFT JOIN tasks p ON p.id=t.eff_parent AND p.project=1 AND p.eff_parent IS NULL`, now.Format(dateLayout)).Scan(&inbox, &today, &overdue, &upcoming, &trash)
 	if err != nil {

@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/juev/lists/core/internal/store"
-	_ "github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 func OpenDatabase(dir, mode string) (*sql.DB, error) {
@@ -24,7 +27,9 @@ func OpenDatabase(dir, mode string) (*sql.DB, error) {
 		return nil, err
 	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=" + mode}
-	return sql.Open("sqlite3", dsn.String())
+	return driver.Open(dsn.String(), func(conn *sqlite3.Conn) error {
+		return conn.CreateCollation("lists_title", collate.New(language.Und, collate.IgnoreCase).Compare)
+	})
 }
 
 var ErrBadScope = errors.New("bad scope")
@@ -43,6 +48,10 @@ func OpenAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, id str
 
 func Tasks(ctx context.Context, db *sql.DB, scope string, now time.Time) ([]store.OpenTask, error) {
 	switch scope {
+	case "inbox":
+		return store.ListTasks(ctx, db, now, "inbox")
+	case "today":
+		return store.TodayTasks(ctx, db, now)
 	case "all":
 		return store.AllTasks(ctx, db, now)
 	case "completed", "wontdo":
@@ -52,8 +61,14 @@ func Tasks(ctx context.Context, db *sql.DB, scope string, now time.Time) ([]stor
 	case "upcoming":
 		return store.UpcomingTasks(ctx, db, now)
 	}
-	if kind, id, ok := strings.Cut(scope, ":"); ok && id != "" {
+	if kind, id, ok := strings.Cut(scope, ":"); ok {
 		switch kind {
+		case "list":
+			return store.ListTasks(ctx, db, now, id)
+		case "tag":
+			return store.TagTasks(ctx, db, now, id)
+		case "search":
+			return store.SearchTasks(ctx, db, id)
 		case "project":
 			return store.ProjectTasks(ctx, db, now, id)
 		case "filter":
