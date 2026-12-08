@@ -1,6 +1,7 @@
 package caldav
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -64,5 +65,42 @@ func TestReadTaskRecurrenceMatchesRust(t *testing.T) {
 		if got == nil || !reflect.DeepEqual(got.RRule, tc.Canonical) || got.ForeignRR != tc.Foreign {
 			t.Errorf("fixture %d: wrong canonical recurrence or foreign flag", i+1)
 		}
+	}
+}
+
+func TestReadTaskStateMatchesRust(t *testing.T) {
+	data, err := os.ReadFile("testdata/state.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name string
+		Body json.RawMessage
+		Want any
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			payload := tc.Body
+			if len(payload) > 0 && payload[0] == '"' {
+				var raw string
+				if err := json.Unmarshal(payload, &raw); err != nil {
+					t.Fatal(err)
+				}
+				payload = []byte(raw)
+			}
+			body := "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:fixture\nX-LISTS-STATE:" + base64.StdEncoding.EncodeToString(payload) + "\nEND:VTODO\nEND:VCALENDAR\n"
+			parsed, err := ParseCalendar(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(ReadTask(parsed, time.UTC).State)
+			var decoded any
+			if err != nil || json.Unmarshal(got, &decoded) != nil || !reflect.DeepEqual(decoded, tc.Want) {
+				t.Fatalf("unexpected state: %s", got)
+			}
+		})
 	}
 }

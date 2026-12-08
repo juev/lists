@@ -11,23 +11,24 @@ import (
 )
 
 type RemoteTask struct {
-	UID       string   `json:"uid"`
-	Title     string   `json:"title"`
-	Notes     string   `json:"notes"`
-	Start     *string  `json:"start"`
-	Due       *string  `json:"due"`
-	Completed *string  `json:"completed"`
-	Priority  int      `json:"priority"`
-	Tags      []string `json:"tags"`
-	Done      bool     `json:"done"`
-	Wont      bool     `json:"wont"`
-	Parent    *string  `json:"parent"`
-	RRule     *string  `json:"rrule"`
-	ForeignRR bool     `json:"foreign_rrule"`
-	Repeat    *Repeat  `json:"-"`
+	UID       string     `json:"uid"`
+	Title     string     `json:"title"`
+	Notes     string     `json:"notes"`
+	Start     *string    `json:"start"`
+	Due       *string    `json:"due"`
+	Completed *string    `json:"completed"`
+	Priority  int        `json:"priority"`
+	Tags      []string   `json:"tags"`
+	Done      bool       `json:"done"`
+	Wont      bool       `json:"wont"`
+	Parent    *string    `json:"parent"`
+	RRule     *string    `json:"rrule"`
+	ForeignRR bool       `json:"foreign_rrule"`
+	Repeat    *Repeat    `json:"-"`
+	State     *TaskState `json:"-"`
 }
 
-// ReadTask projects the standard properties of the first VTODO. It does not apply local changes.
+// ReadTask projects the first VTODO without applying any local changes.
 func ReadTask(calendar *Component, local *time.Location) *RemoteTask {
 	for _, todo := range calendar.Children {
 		if todo.Name != "VTODO" {
@@ -49,6 +50,7 @@ func ReadTask(calendar *Component, local *time.Location) *RemoteTask {
 		task := &RemoteTask{UID: uid, Title: strings.TrimSpace(unescapeText(value("SUMMARY"))), Notes: unescapeText(value("DESCRIPTION")),
 			Start: readMoment(value("DTSTART"), local), Due: readMoment(value("DUE"), local),
 			Completed: readMoment(value("COMPLETED"), local), Wont: strings.EqualFold(strings.TrimSpace(status), "CANCELLED"), Tags: []string{}}
+		task.State = decodeTaskState(value("X-LISTS-STATE"))
 		task.Done = task.Wont || task.Completed != nil || strings.EqualFold(status, "COMPLETED")
 		priority, _ := strconv.Atoi(strings.TrimSpace(value("PRIORITY")))
 		switch {

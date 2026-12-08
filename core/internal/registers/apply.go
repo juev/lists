@@ -12,6 +12,10 @@ import (
 
 const maxKeyBytes = 200
 
+func ValidKey(key string) bool {
+	return len(key) > 0 && len(key) <= maxKeyBytes && utf8.ValidString(key)
+}
+
 type Change struct {
 	Kind  string          `json:"k"`
 	ID    string          `json:"i"`
@@ -24,7 +28,7 @@ type Change struct {
 // the caller in the same transaction, before committing.
 func Apply(ctx context.Context, tx *sql.Tx, c Change, local bool) (bool, error) {
 	for _, key := range []string{c.Kind, c.ID, c.Field} {
-		if len(key) == 0 || len(key) > maxKeyBytes || !utf8.ValidString(key) {
+		if !ValidKey(key) {
 			return false, errors.New("invalid register key")
 		}
 	}

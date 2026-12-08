@@ -595,6 +595,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn go_state_reference() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../internal/caldav/testdata/state.json")).unwrap();
+        for case in cases {
+            let payload = case["body"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| case["body"].to_string());
+            let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+            let body = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:fixture\nX-LISTS-STATE:{encoded}\nEND:VTODO\nEND:VCALENDAR\n"
+            );
+            let got = read(&ical::parse(&body).unwrap()).unwrap();
+            assert_eq!(json!(got.state), case["want"], "{}", case["name"]);
+        }
+    }
+
     fn stamp(n: u64) -> String {
         format!("{n:012x}-0000-aaaaaaaaaaaa")
     }
