@@ -12,10 +12,25 @@ import (
 
 	"github.com/juev/lists/core/internal/folder"
 	"github.com/juev/lists/core/internal/syncwire"
+	"github.com/juev/lists/core/internal/webdav"
 )
 
 // CompactFolder replaces this device's acknowledged logs with a plaintext snapshot.
 func CompactFolder(ctx context.Context, db *sql.DB, remote folder.Store) error {
+	return compact(ctx, db, remote, func() error {
+		parent, err := remote.Root.Open("lists")
+		if err != nil {
+			return err
+		}
+		return errors.Join(parent.Sync(), parent.Close())
+	}, remote.Root.Remove)
+}
+
+func CompactWebDAV(ctx context.Context, db *sql.DB, remote *webdav.Store) error {
+	return compact(ctx, db, remote, nil, remote.Remove)
+}
+
+func compact(ctx context.Context, db *sql.DB, remote registerRemote, syncParent func() error, remove func(string) error) error {
 	vault, err := folderVault(remote)
 	if err != nil {
 		return err
@@ -84,18 +99,22 @@ func CompactFolder(ctx context.Context, db *sql.DB, remote folder.Store) error {
 		if err := checkVault(); err != nil {
 			return err
 		}
-		if err := remote.Publish("lists/snap/"+stem+".jsonl", compressed.Bytes()); err != nil {
-			return err
+		for _, object := range []struct {
+			name string
+			body []byte
+		}{{"lists/snap/" + stem + ".jsonl", compressed.Bytes()}, {"lists/log/" + stem + ".snap", nil}} {
+			if err := remote.Publish(object.name, object.body); err != nil {
+				return err
+			}
+			got, err := remote.Get(object.name)
+			if err != nil || got == nil || !bytes.Equal(got, object.body) {
+				return errors.Join(errors.New("could not verify published compaction object"), err)
+			}
 		}
-		if err := remote.Publish("lists/log/"+stem+".snap", nil); err != nil {
-			return err
-		}
-		parent, err := remote.Root.Open("lists")
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
-			return err
+		if syncParent != nil {
+			if err := syncParent(); err != nil {
+				return err
+			}
 		}
 		for _, files := range []struct {
 			dir, suffix string
@@ -112,7 +131,7 @@ func CompactFolder(ctx context.Context, db *sql.DB, remote folder.Store) error {
 			}
 			for n, name := range index[device] {
 				if n <= files.through {
-					if err := remote.Root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					if err := remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 						return err
 					}
 				}

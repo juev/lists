@@ -50,7 +50,7 @@ func list(ctx context.Context, out io.Writer, dir, mode string) error {
 }
 
 func run(ctx context.Context, out io.Writer, args []string) error {
-	if (len(args) == 3 || len(args) == 4) && (args[1] == "webdav-exchange" || args[1] == "webdav-attachments") {
+	if (len(args) == 3 || len(args) == 4) && (args[1] == "webdav-exchange" || args[1] == "webdav-attachments" || args[1] == "webdav-compact") {
 		var user string
 		if len(args) == 4 {
 			user = args[3]
@@ -64,6 +64,9 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 			return err
 		}
 		defer db.Close()
+		if args[1] == "webdav-compact" {
+			return store.CompactWebDAV(ctx, db, remote)
+		}
 		if args[1] == "webdav-attachments" {
 			local, err := os.OpenRoot(args[0])
 			if err != nil {
@@ -375,7 +378,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | migrate | list-add NAME | list-set ID FIELD VALUE | list-move ID [AFTER_ID] | list-delete ID | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | move-task ID list:ID|parent:ID [AFTER_ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | add-project LIST_ID TITLE | add-child PARENT_ID TITLE | project ID true|false | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | remind ID DATE | repeat ID JSON | tag-add ID TAG | tag-remove ID TAG | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | import-csv PATH | import-things PATH | import-2do PATH | folder-exchange PATH | folder-attachments PATH | folder-compact PATH | webdav-exchange URL [USER] | webdav-attachments URL [USER]")
+	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | migrate | list-add NAME | list-set ID FIELD VALUE | list-move ID [AFTER_ID] | list-delete ID | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | move-task ID list:ID|parent:ID [AFTER_ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | add-project LIST_ID TITLE | add-child PARENT_ID TITLE | project ID true|false | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | remind ID DATE | repeat ID JSON | tag-add ID TAG | tag-remove ID TAG | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | import-csv PATH | import-things PATH | import-2do PATH | folder-exchange PATH | folder-attachments PATH | folder-compact PATH | webdav-exchange URL [USER] | webdav-attachments URL [USER] | webdav-compact URL [USER]")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {

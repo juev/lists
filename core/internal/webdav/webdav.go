@@ -177,6 +177,17 @@ func (s *Store) empty(method, name string, body io.Reader, headers map[string]st
 	return res.StatusCode, res.Body.Close()
 }
 
+func (s *Store) Remove(name string) error {
+	if name == "." || strings.HasSuffix(name, "/") {
+		return fs.ErrInvalid
+	}
+	status, err := s.empty(http.MethodDelete, name, nil, nil)
+	if err != nil || status == http.StatusNoContent || status == http.StatusNotFound {
+		return err
+	}
+	return statusError(http.MethodDelete, status)
+}
+
 func (s *Store) Publish(name string, data []byte) error {
 	if len(data) > maxObject {
 		return errors.New("WebDAV object exceeds size limit")

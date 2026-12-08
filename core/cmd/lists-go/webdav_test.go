@@ -72,7 +72,7 @@ func TestCLIWebDAVExchangesRegistersWithRust(t *testing.T) {
 	if got := rust("sync"); !strings.Contains(got, "pulled: 1, pushed: 0") {
 		t.Fatalf("Rust did not pull exactly one register: %s", got)
 	}
-	if got := rust("list"); got != "inbox		Go over WebDAV\n" {
+	if got := rust("list"); got != "inbox\t\tGo over WebDAV\n" {
 		t.Fatalf("Rust view disagrees: %s", got)
 	}
 }
