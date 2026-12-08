@@ -74,6 +74,7 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 	if id == "" || len(id) > 200 || !utf8.ValidString(id) {
 		return edit, errInvalidTaskID
 	}
+	tag, isTag := strings.CutPrefix(field, "tag:")
 	var projection string
 	switch field {
 	case "title":
@@ -89,7 +90,9 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 	case "remind":
 		projection = `UPDATE tasks SET remind=? WHERE id=? AND purged=0`
 	default:
-		return edit, errors.New("unsupported task field")
+		if !isTag {
+			return edit, errors.New("unsupported task field")
+		}
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -121,7 +124,8 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 	}
 	if field != "title" {
 		var subtask bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t JOIN tasks p ON p.id=t.eff_parent WHERE t.id=? AND t.purged=0 AND p.project=0)`, id).Scan(&subtask); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
+			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
 			return edit, err
 		}
 		if subtask {
@@ -141,34 +145,50 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, id, field, value, stamp); err != nil {
 		return edit, err
 	}
-	var projected any
-	if field == "priority" {
-		var n int64
-		if err := json.Unmarshal([]byte(value), &n); err != nil {
-			return edit, err
+	if isTag {
+		if strings.TrimSpace(value) == "true" {
+			_, err = tx.ExecContext(ctx, `INSERT INTO task_tags(task_id,tag) VALUES (?,?) ON CONFLICT(task_id,tag) DO NOTHING`, id, tag)
+		} else {
+			_, err = tx.ExecContext(ctx, `DELETE FROM task_tags WHERE task_id=? AND tag=?`, id, tag)
 		}
-		projected = min(3, max(0, n))
-	} else if value != "null" || field == "title" || field == "notes" {
-		var text string
-		if err := json.Unmarshal([]byte(value), &text); err != nil {
-			return edit, err
-		}
-		projected = text
+	} else {
+		err = projectTaskField(ctx, tx, field, projection, id, value)
 	}
-	updated, err := tx.ExecContext(ctx, projection, projected, id)
 	if err != nil {
 		return edit, err
-	}
-	count, err := updated.RowsAffected()
-	if err != nil {
-		return edit, err
-	}
-	if count != 1 {
-		return edit, sql.ErrNoRows
 	}
 	if err := tx.Commit(); err != nil {
 		return edit, err
 	}
 	edit.written = stamp
 	return edit, nil
+}
+
+func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, value string) error {
+	var projected any
+	if field == "priority" {
+		var n int64
+		if err := json.Unmarshal([]byte(value), &n); err != nil {
+			return err
+		}
+		projected = min(3, max(0, n))
+	} else if value != "null" || field == "title" || field == "notes" {
+		var text string
+		if err := json.Unmarshal([]byte(value), &text); err != nil {
+			return err
+		}
+		projected = text
+	}
+	updated, err := tx.ExecContext(ctx, projection, projected, id)
+	if err != nil {
+		return err
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return sql.ErrNoRows
+	}
+	return nil
 }

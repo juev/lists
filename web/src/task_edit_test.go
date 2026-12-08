@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -65,7 +66,7 @@ func TestTaskEditsUndoPerSession(t *testing.T) {
 		if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
 			t.Fatal(err)
 		}
-		if res.StatusCode != 200 || got.Task[field] != want {
+		if res.StatusCode != 200 || !reflect.DeepEqual(got.Task[field], want) {
 			t.Fatalf("Rust %s readback = %d %v, want %v", field, res.StatusCode, got.Task[field], want)
 		}
 	}
@@ -163,4 +164,18 @@ func TestTaskEditsUndoPerSession(t *testing.T) {
 		undo(a, 1)
 		read(edit.field, nil)
 	}
+
+	post(a, "addTag", " ##ТЕГ ", true, 200)
+	post(a, "addTag", "#ΟΣ", true, 200)
+	read("tags", []any{"ος", "тег"})
+	post(a, "addTag", "two words", true, 400)
+	post(a, "addTag", strings.Repeat("я", 99), true, 400)
+	post(a, "removeTag", "#Тег", true, 200)
+	read("tags", []any{"ος"})
+	undo(a, 1)
+	read("tags", []any{"ος", "тег"})
+	undo(a, 1)
+	read("tags", []any{"тег"})
+	undo(a, 1)
+	read("tags", []any{})
 }

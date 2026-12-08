@@ -16,9 +16,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/juev/lists/web/internal/store"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 const (
@@ -288,7 +291,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
-			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind":
+			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind", "addTag", "removeTag":
 				field := strings.ToLower(strings.TrimPrefix(op, "set"))
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil {
@@ -297,7 +300,24 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				}
 				var edit taskEdit
 				var err error
-				if field == "priority" {
+				if op == "addTag" || op == "removeTag" {
+					var value string
+					if json.Unmarshal(fields["value"], &value) != nil {
+						apiError(w, 400, "missing value")
+						return
+					}
+					name := cases.Lower(language.Und).String(strings.TrimLeft(strings.TrimSpace(value), "#"))
+					field = "tag:" + name
+					if name == "" || (op == "addTag" && strings.ContainsFunc(name, unicode.IsSpace)) {
+						apiError(w, 400, "a tag is one word")
+						return
+					}
+					if len(field) > 200 {
+						apiError(w, 400, "a tag is longer than 196 bytes")
+						return
+					}
+					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatBool(op == "addTag"), "", time.Now())
+				} else if field == "priority" {
 					var priority int64
 					if json.Unmarshal(fields["value"], &priority) != nil || priority < 1 || priority > 3 {
 						priority = 0

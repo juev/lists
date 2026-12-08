@@ -143,6 +143,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   on the live Go and Rust binaries. Reproduce with
   `CGO_ENABLED=0 go build -o "$scratch/lists-web-go" ./web/src` and
   `python3 docs/research/platform-native/compare-moments.py "$scratch/target/debug/lists-web" "$scratch/lists-web-go" "$scratch/target/debug/examples/lists"`.
+- Tag edits and undo update both the stamped boolean and the query index.
+  Rust reads back independent Cyrillic and Greek tags, including final sigma;
+  the fixture rejects multiword additions and names beyond the register's
+  byte limit, and restores an individually removed tag.
 
 From the repository root, after building the Rust example as above:
 
