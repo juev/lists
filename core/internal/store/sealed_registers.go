@@ -49,38 +49,58 @@ func ExchangeSealedRegisters(ctx context.Context, db *sql.DB, remote registerRem
 }
 
 func openSealedVault(remote registerRemote, passphrase string) (*sealedRegisters, error) {
-	if passphrase == "" {
-		return nil, errors.New("the sealed vault requires a passphrase")
-	}
-	header, err := remote.Get("lists/vault.json")
+	vault, dataKey, err := openSealedKey(remote, passphrase)
 	if err != nil {
 		return nil, err
-	}
-	var vault struct {
-		Format           uint32
-		Vault            string
-		Salt, Nonce, Key []byte
-	}
-	if len(header) > 4096 || json.Unmarshal(header, &vault) != nil || vault.Format != 4 || vault.Vault == "" ||
-		len(vault.Salt) < 8 || len(vault.Nonce) != chacha20poly1305.NonceSizeX || len(vault.Key) != chacha20poly1305.KeySize+sealTag {
-		return nil, errors.New("expected a readable format-4 vault")
-	}
-	kek := argon2.IDKey([]byte(passphrase), vault.Salt, 3, 64*1024, 1, chacha20poly1305.KeySize)
-	wrapper, err := chacha20poly1305.NewX(kek)
-	clear(kek)
-	if err != nil {
-		return nil, err
-	}
-	dataKey, err := wrapper.Open(nil, vault.Nonce, vault.Key, []byte("lists vault "+vault.Vault))
-	if err != nil {
-		return nil, errors.New("the passphrase does not open the vault")
 	}
 	defer clear(dataKey)
 	key, err := chacha20poly1305.NewX(sealedMAC(dataKey, "lists file"))
 	if err != nil {
 		return nil, err
 	}
-	return &sealedRegisters{remote, vault.Vault, header, key, sealedMAC(dataKey, "lists blob name")}, nil
+	return &sealedRegisters{remote, vault.Vault, vault.header, key, sealedMAC(dataKey, "lists blob name")}, nil
+}
+
+const sealedVaultPath = "lists/vault.json"
+
+type sealedVaultHeader struct {
+	Format uint32 `json:"format"`
+	Vault  string `json:"vault"`
+	Salt   []byte `json:"salt"`
+	Nonce  []byte `json:"nonce"`
+	Key    []byte `json:"key"`
+	header []byte
+}
+
+func sealWrapper(passphrase string, salt []byte) (cipher.AEAD, error) {
+	kek := argon2.IDKey([]byte(passphrase), salt, 3, 64*1024, 1, chacha20poly1305.KeySize)
+	defer clear(kek)
+	return chacha20poly1305.NewX(kek)
+}
+
+func openSealedKey(remote registerRemote, passphrase string) (*sealedVaultHeader, []byte, error) {
+	if passphrase == "" {
+		return nil, nil, errors.New("the sealed vault requires a passphrase")
+	}
+	header, err := remote.Get(sealedVaultPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	var vault sealedVaultHeader
+	if len(header) > 4096 || json.Unmarshal(header, &vault) != nil || vault.Format != 4 || vault.Vault == "" ||
+		len(vault.Salt) < 8 || len(vault.Nonce) != chacha20poly1305.NonceSizeX || len(vault.Key) != chacha20poly1305.KeySize+sealTag {
+		return nil, nil, errors.New("expected a readable format-4 vault")
+	}
+	wrapper, err := sealWrapper(passphrase, vault.Salt)
+	if err != nil {
+		return nil, nil, err
+	}
+	dataKey, err := wrapper.Open(nil, vault.Nonce, vault.Key, []byte("lists vault "+vault.Vault))
+	if err != nil {
+		return nil, nil, errors.New("the passphrase does not open the vault")
+	}
+	vault.header = header
+	return &vault, dataKey, nil
 }
 
 func sealedMAC(key []byte, text string) []byte {
@@ -90,14 +110,18 @@ func sealedMAC(key []byte, text string) []byte {
 }
 
 func (s *sealedRegisters) vaultIdentity() (string, error) {
-	current, err := s.registerRemote.Get("lists/vault.json")
+	return sealedBinding + s.vault, checkSealedHeader(s.registerRemote, s.header)
+}
+
+func checkSealedHeader(remote registerRemote, header []byte) error {
+	current, err := remote.Get(sealedVaultPath)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if !bytes.Equal(current, s.header) {
-		return "", errors.New("sealed vault metadata changed during exchange")
+	if !bytes.Equal(current, header) {
+		return errors.New("sealed vault metadata changed during the operation")
 	}
-	return sealedBinding + s.vault, nil
+	return nil
 }
 
 func sealedMarker(name string) bool {

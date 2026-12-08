@@ -211,8 +211,20 @@ type sizedBody struct {
 	size int64
 }
 
+func (s *Store) Put(name string, data []byte) error {
+	if len(data) > maxObject {
+		return errors.New("WebDAV object exceeds size limit")
+	}
+	_, err := s.publishStream(name, int64(len(data)), func() io.Reader { return bytes.NewReader(data) }, nil, "T")
+	return err
+}
+
 // PublishStream stages a fixed-length stream and reports false if the final name already exists.
 func (s *Store) PublishStream(name string, size int64, newBody func() io.Reader, beforeMove func(staged string) error) (bool, error) {
+	return s.publishStream(name, size, newBody, beforeMove, "F")
+}
+
+func (s *Store) publishStream(name string, size int64, newBody func() io.Reader, beforeMove func(staged string) error, overwrite string) (bool, error) {
 	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00") || size < 0 {
 		return false, fs.ErrInvalid
 	}
@@ -249,14 +261,14 @@ func (s *Store) PublishStream(name string, size int64, newBody func() io.Reader,
 			return false, err
 		}
 	}
-	status, err = s.empty("MOVE", tmp, nil, map[string]string{"Destination": s.target(name).String(), "Overwrite": "F"})
+	status, err = s.empty("MOVE", tmp, nil, map[string]string{"Destination": s.target(name).String(), "Overwrite": overwrite})
 	if err != nil {
 		return false, err
 	}
 	if status >= 200 && status < 300 {
 		return true, nil
 	}
-	if status == http.StatusPreconditionFailed {
+	if status == http.StatusPreconditionFailed && overwrite == "F" {
 		return false, nil
 	}
 	return false, statusError("MOVE", status)
