@@ -44,16 +44,23 @@ func Attachments(ctx context.Context, db taskQuerier, root *os.Root, task string
 	return out, rows.Err()
 }
 
-func OpenAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, id string) (*os.File, error) {
-	var digest string
-	if err := db.QueryRowContext(ctx, `SELECT sha256 FROM attachments WHERE task_id=? AND id=? AND deleted=0`, task, id).Scan(&digest); err != nil {
-		return nil, err
+func OpenAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, id string) (Attachment, *os.File, error) {
+	a := Attachment{ID: id}
+	if err := db.QueryRowContext(ctx, `SELECT name,mime,size,sha256 FROM attachments WHERE task_id=? AND id=? AND deleted=0`, task, id).Scan(&a.Name, &a.MIME, &a.Size, &a.digest); err != nil {
+		return a, nil, err
 	}
-	path, err := blobPath(digest)
+	path, err := blobPath(a.digest)
 	if err != nil {
-		return nil, err
+		return a, nil, err
 	}
-	return openBlob(root, path)
+	f, err := openBlob(root, path)
+	if err == nil {
+		a.Present = true
+		if attachmentMIME(a.Name) == unknownAttachmentMIME {
+			a.Name, a.MIME = sniffAttachment(root, path, a.Name, a.MIME)
+		}
+	}
+	return a, f, err
 }
 
 func blobPath(digest string) (string, error) {

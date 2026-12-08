@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -11,7 +12,7 @@ import (
 )
 
 func TestPublicRoutes(t *testing.T) {
-	h := publicRoutes(nil)
+	h := publicRoutes(nil, nil)
 	for _, c := range []struct{ path, contentType string }{
 		{"/", "text/html; charset=utf-8"}, {"/healthz", "text/plain; charset=utf-8"},
 		{"/manifest.json", "application/manifest+json"}, {"/sw.js", "text/javascript; charset=utf-8"},
@@ -32,10 +33,12 @@ func TestPublicRoutes(t *testing.T) {
 			t.Error("index missing version substitution or frame policy")
 		}
 	}
-	res := httptest.NewRecorder()
-	h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/tasks", nil))
-	if res.Code != 404 {
-		t.Fatalf("unported API did not fail closed: status %d", res.Code)
+	for _, path := range []string{"/api/tasks", "/api/file"} {
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+		if res.Code != 404 {
+			t.Fatalf("%s exposed data without an opt-in: status %d", path, res.Code)
+		}
 	}
 }
 
@@ -46,16 +49,23 @@ func TestTaskPreviewRefusesNonLocalHostsAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	h := publicRoutes(db)
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	h := publicRoutes(db, root)
 	for _, c := range []struct {
-		method, host, scope string
-		status              int
+		method, host, path string
+		status             int
 	}{
-		{http.MethodGet, "example.com", "all", http.StatusForbidden},
-		{http.MethodPost, "localhost:8080", "all", http.StatusMethodNotAllowed},
-		{http.MethodGet, "[::1]:8080", "invalid", http.StatusBadRequest},
+		{http.MethodGet, "example.com", "/api/tasks?scope=all", http.StatusForbidden},
+		{http.MethodPost, "localhost:8080", "/api/tasks?scope=all", http.StatusMethodNotAllowed},
+		{http.MethodGet, "[::1]:8080", "/api/tasks?scope=invalid", http.StatusBadRequest},
+		{http.MethodGet, "example.com", "/api/file", http.StatusForbidden},
+		{http.MethodPost, "localhost:8080", "/api/file", http.StatusMethodNotAllowed},
 	} {
-		req := httptest.NewRequest(c.method, "/api/tasks?scope="+c.scope, nil)
+		req := httptest.NewRequest(c.method, c.path, nil)
 		req.Host = c.host
 		res := httptest.NewRecorder()
 		h.ServeHTTP(res, req)
@@ -78,7 +88,7 @@ func TestHealthChecksOnlyExpectedStatus(t *testing.T) {
 	if err := checkHealth(server.Listener.Addr().String()); err == nil || !strings.Contains(err.Error(), "302") {
 		t.Fatalf("redirect: %v", err)
 	}
-	ready := httptest.NewServer(publicRoutes(nil))
+	ready := httptest.NewServer(publicRoutes(nil, nil))
 	defer ready.Close()
 	if err := checkHealth(ready.Listener.Addr().String()); err != nil {
 		t.Fatal(err)

@@ -443,7 +443,7 @@ func attachment(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return json.NewEncoder(out).Encode(files)
 	}
-	file, err := store.OpenAttachment(ctx, db, root, args[2], args[3])
+	_, file, err := core.OpenAttachment(ctx, db, root, args[2], args[3])
 	if err != nil {
 		return err
 	}

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -247,3 +248,57 @@ with ExitStack() as stack:
             raise AssertionError('HTTP API still sees a Go-deleted filter')
         except urllib.error.HTTPError as error:
             assert error.code == 404, error.code
+
+    item = call('quickAdd', text='Attachment HTTP parity', scope='inbox')['id']
+
+    def upload(name, body):
+        query = urllib.parse.urlencode(dict(task=item, name=name))
+        req = urllib.request.Request(f'http://{old}/api/upload?{query}', body,
+                                     {'Content-Type': 'application/octet-stream', 'X-Lists': '1'})
+        with urllib.request.urlopen(req, timeout=3) as reply:
+            return f"/api/file?task={item}&id={json.load(reply)['id']}"
+
+    attachment_headers = (*headers, 'Content-Disposition', 'Accept-Ranges', 'Content-Range')
+
+    def file_reply(addr, path, method, range_):
+        req = urllib.request.Request(f'http://{addr}{path}', method=method,
+                                     headers={'Range': range_} if range_ else {})
+        try:
+            reply = urllib.request.urlopen(req, timeout=3)
+        except urllib.error.HTTPError as error:
+            reply = error
+        with reply:
+            status = reply.getcode()
+            assert status is not None
+            body = reply.read()
+            if status >= 400 and reply.headers.get_content_type() == 'application/json':
+                body = json.loads(body)
+            fields = (*attachment_headers, 'Content-Length') if status < 400 else attachment_headers
+            return status, [reply.headers.get_all(key) for key in fields], body
+
+    digits = upload('Файл 01.txt', b'0123456789')
+    image = upload('photo.png', b'png bytes') + '&view=1'
+    download = upload('page.html', b'<p>download only</p>') + '&view=1'
+    empty = upload('empty.txt', b'')
+    cases = (
+        (digits, 'GET', '', 200, b'0123456789'),
+        (digits, 'HEAD', '', 200, b''),
+        (digits, 'GET', 'bytes=2-4', 206, b'234'),
+        (digits, 'GET', 'bytes=8-', 206, b'89'),
+        (digits, 'GET', 'bytes=-3', 206, b'789'),
+        (digits, 'GET', 'bytes=0-100', 206, b'0123456789'),
+        (digits, 'GET', 'bytes=0-1,3-5', 200, b'0123456789'),
+        (digits, 'GET', 'bytes=abc', 200, b'0123456789'),
+        (digits, 'GET', 'bytes=20-', 416, {'error': 'range not satisfiable'}),
+        (digits, 'GET', 'bytes=5-3', 416, {'error': 'range not satisfiable'}),
+        (empty, 'GET', 'bytes=0-', 416, {'error': 'range not satisfiable'}),
+        (image, 'GET', 'bytes=0-2', 206, b'png'),
+        (download, 'GET', '', 200, b'<p>download only</p>'),
+        (f'/api/file?task={item}&id=unknown', 'GET', '', 404, {'error': 'no such attachment'}),
+    )
+    for path, method, range_, status, body in cases:
+        want = file_reply(old, path, method, range_)
+        assert (want[0], want[2]) == (status, body), (method, range_, want)
+        got = file_reply(new, path, method, range_)
+        assert got == want, (path, method, range_, got, want)
+    print(f'PASS: Rust and Go match {len(cases)} local attachment HTTP cases: download, preview, HEAD and ranges')
