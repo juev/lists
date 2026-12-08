@@ -289,11 +289,14 @@ func serve(addr string) error {
 	case "webdav":
 		location = os.Getenv("LISTS_SYNC_URL")
 		auth.syncFailure = "WebDAV synchronization failed"
+	case "caldav":
+		location = os.Getenv("LISTS_SYNC_URL")
+		auth.syncFailure = "CalDAV synchronization failed"
 	default:
-		return errors.New("the Go preview only supports folder, WebDAV or off")
+		return errors.New("the Go preview only supports folder, WebDAV, CalDAV or off")
 	}
 	if auth.syncFailure != "" && (!write || location == "") {
-		return errors.New("Go sync requires an authenticated writable store and an existing vault")
+		return errors.New("Go sync requires an authenticated writable store and a sync location")
 	}
 	var db *sql.DB
 	var root *os.Root
@@ -360,7 +363,7 @@ func serve(addr string) error {
 		user, password := os.Getenv("LISTS_SYNC_USER"), os.Getenv("LISTS_SYNC_PASSWORD")
 		passphrase := os.Getenv("LISTS_SYNC_PASSPHRASE")
 		period := 2 * time.Second
-		if transport == "webdav" {
+		if transport != "folder" {
 			period = time.Minute
 		}
 		auth.syncPass = func(ctx context.Context) (core.SyncReport, error) {
@@ -370,10 +373,14 @@ func serve(addr string) error {
 			case <-ctx.Done():
 				return core.SyncReport{}, ctx.Err()
 			}
-			if transport == "webdav" {
+			switch transport {
+			case "webdav":
 				return core.SyncWebDAV(ctx, db, root, location, user, password, passphrase, time.Now())
+			case "caldav":
+				return core.SyncCalDAV(ctx, db, root, location, user, password, time.Now())
+			default:
+				return core.SyncFolder(ctx, db, root, location, passphrase, time.Now())
 			}
-			return core.SyncFolder(ctx, db, root, location, passphrase, time.Now())
 		}
 		workers.Go(func() { runSync(ctx, period, auth.syncPass) })
 	}

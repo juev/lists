@@ -1604,6 +1604,24 @@ fn seed_go_round_trip_fixture() {
 
 #[test]
 #[ignore = "needs the disposable Go CalDAV fixture"]
+fn read_go_web_caldav_fixture() {
+    let (url, _, _) = real_server();
+    assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
+    let d = real_device();
+    d.sync_now().unwrap();
+    let tasks = d.tasks(Scope::Inbox).unwrap();
+    assert_eq!(tasks.len(), 3);
+    let created = tasks.iter().find(|t| t.title == "Go web CalDAV fixture").unwrap();
+    let files = d.attachments(created.id.clone()).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(files[0].local_path.as_ref().unwrap()).unwrap(),
+        "Go web CalDAV attachment bytes"
+    );
+}
+
+#[test]
+#[ignore = "needs the disposable Go CalDAV fixture"]
 fn read_go_round_trip_fixture() {
     let (url, _, _) = real_server();
     assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));

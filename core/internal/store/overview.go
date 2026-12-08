@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -166,8 +167,9 @@ func overviewSync(ctx context.Context, tx *sql.Tx, root *os.Root) (map[string]an
 	if json.Unmarshal([]byte(raw.String), &config) != nil {
 		config.Kind = ""
 	}
-	files := bound.String != "" || config.Kind == "folder" && config.Path != nil || config.Kind == "webdav" && config.URL != nil && config.User != nil
-	configured := files || config.Kind == "caldav" && config.URL != nil && config.User != nil
+	calDAV := strings.HasPrefix(bound.String, "caldav:") || config.Kind == "caldav" && config.URL != nil && config.User != nil
+	files := !calDAV && (bound.String != "" || config.Kind == "folder" && config.Path != nil || config.Kind == "webdav" && config.URL != nil && config.User != nil)
+	configured := files || calDAV
 	var pending, waiting int
 	if configured {
 		err := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM fields WHERE dirty=1)+(SELECT coalesce(sum(changes),0) FROM outbox)`).Scan(&pending)

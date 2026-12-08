@@ -66,6 +66,14 @@ func SyncWebDAV(ctx context.Context, db *sql.DB, local *os.Root, address, user, 
 	return report, saveSyncResult(ctx, db, now, "WebDAV synchronization failed", passErr)
 }
 
+// SyncCalDAV runs one exchange and records its result for the local overview.
+func SyncCalDAV(ctx context.Context, db *sql.DB, local *os.Root, address, user, password string, now time.Time) (SyncReport, error) {
+	pass, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	report, err := store.ExchangeCalDAV(pass, db, local, address, user, password, now)
+	return report, saveSyncResult(ctx, db, now, "CalDAV synchronization failed", err)
+}
+
 func saveSyncResult(ctx context.Context, db *sql.DB, now time.Time, message string, passErr error) error {
 	if passErr != nil {
 		_, err := db.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES ('sync_error',?)
