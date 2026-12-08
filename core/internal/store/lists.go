@@ -82,30 +82,35 @@ func MoveList(ctx context.Context, db *sql.DB, id, after string, now time.Time) 
 		if err != nil {
 			return taskField{}, err
 		}
-		defer rows.Close()
-		var first, lo, hi string
-		var seen, anchor bool
-		for rows.Next() {
-			var sibling, pos string
-			if err := rows.Scan(&sibling, &pos); err != nil {
-				return taskField{}, err
-			}
-			if !seen {
-				first, seen = pos, true
-			}
-			if anchor {
-				hi = pos
-				break
-			}
-			if sibling == after {
-				lo, anchor = pos, true
-			}
-		}
-		if !anchor {
-			hi = first
-		}
-		return taskField{"pos", ordering.Between(lo, hi)}, rows.Err()
+		pos, err := siblingPosition(rows, after)
+		return taskField{"pos", pos}, err
 	})
+}
+
+func siblingPosition(rows *sql.Rows, after string) (string, error) {
+	defer rows.Close()
+	var first, lo, hi string
+	var seen, anchor bool
+	for rows.Next() {
+		var sibling, pos string
+		if err := rows.Scan(&sibling, &pos); err != nil {
+			return "", err
+		}
+		if !seen {
+			first, seen = pos, true
+		}
+		if anchor {
+			hi = pos
+			break
+		}
+		if sibling == after {
+			lo, anchor = pos, true
+		}
+	}
+	if !anchor {
+		hi = first
+	}
+	return ordering.Between(lo, hi), rows.Err()
 }
 
 func DeleteList(ctx context.Context, db *sql.DB, id string, now time.Time) error {
