@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the existing Rust CalDAV tests against a disposable loopback Radicale."""
+"""Run CalDAV checks against a disposable loopback Radicale."""
 import base64
 import os
 from pathlib import Path
@@ -17,8 +17,10 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 cases = ('real_server_round_trip', 'real_server_calendar_kept_for_a_deleted_list')
 if sys.argv[2:] == ['--go-discovery']:
     cases = ('TestDiscoverRadicale',)
+elif sys.argv[2:] == ['--go-pull']:
+    cases = ('seed_go_round_trip_fixture',)
 elif sys.argv[2:]:
-    raise SystemExit('usage: caldav-oracle.py path/to/radicale [--go-discovery]')
+    raise SystemExit('usage: caldav-oracle.py path/to/radicale [--go-discovery | --go-pull]')
 for case in cases:
     with TemporaryDirectory(prefix='lists-caldav-') as scratch:
         root = Path(scratch)
@@ -73,6 +75,11 @@ level = warning
                                '--test', 'caldav', case, '--', '--ignored', '--exact']
                     test_env['LISTS_CALDAV_URL'] = url
                 subprocess.run(command, env=test_env, check=True, timeout=120)
+                if case == 'seed_go_round_trip_fixture':
+                    test_env.update(LISTS_CALDAV_FIXTURE_URL=url, CGO_ENABLED='0')
+                    subprocess.run(['go', 'test', '-count=1', '-v', './core/internal/store',
+                                    '-run', '^TestMaterializeRustCalDAVFromRadicale$'],
+                                   env=test_env, check=True, timeout=120)
             except (RuntimeError, urllib.error.HTTPError, subprocess.SubprocessError):
                 print(log.read_text(encoding='utf-8', errors='replace')[-3000:], file=sys.stderr)
                 raise

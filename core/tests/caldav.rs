@@ -1577,6 +1577,23 @@ fn real_server_calendar_kept_for_a_deleted_list() {
     assert!(b.list(work.id).is_err());
 }
 
+#[test]
+#[ignore = "needs a CalDAV server"]
+fn seed_go_round_trip_fixture() {
+    let (url, _, _) = real_server();
+    assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
+    let d = real_device();
+    let task = d
+        .create_task(NewTask {
+            title: "Rust CalDAV fixture".into(),
+            due: Some("2099-01-31T18:30".into()),
+            ..NewTask::default()
+        })
+        .unwrap();
+    d.set_remind(task.id, Some("2099-01-31T17:00".into())).unwrap();
+    d.sync_now().unwrap();
+}
+
 /// The same exchange against a real server, which the test server only imitates:
 /// `LISTS_CALDAV_URL=… LISTS_CALDAV_USER=… LISTS_CALDAV_PASSWORD=… cargo test --test caldav real_server -- --ignored`.
 /// It leaves the calendars it made empty; the inbox calendar stays.
