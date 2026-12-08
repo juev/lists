@@ -12,12 +12,15 @@ import (
 	"github.com/juev/lists/core/internal/ordering"
 )
 
-func CreateList(ctx context.Context, db *sql.DB, name string, now time.Time) (string, error) {
+var ErrListName = errors.New("list name is empty")
+
+func CreateList(ctx context.Context, db *sql.DB, name string, now time.Time) (string, map[string]any, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return "", errors.New("list name is empty")
+		return "", nil, ErrListName
 	}
 	id := newTaskID(now)
+	var result map[string]any
 	err := writeTransaction(ctx, db, func(tx *sql.Tx) error {
 		var last string
 		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(pos),'') FROM lists WHERE id!='inbox'`).Scan(&last); err != nil {
@@ -30,9 +33,20 @@ func CreateList(ctx context.Context, db *sql.DB, name string, now time.Time) (st
 		if err := writeFields(ctx, tx, clock, now, "list", id, []taskField{{"name", name}, {"pos", ordering.Between(last, "")}}); err != nil {
 			return err
 		}
-		return materializeEntity(ctx, tx, "list", id)
+		if err := materializeEntity(ctx, tx, "list", id); err != nil {
+			return err
+		}
+		lists, err := overviewLists(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if len(lists) != 1 {
+			return errors.New("new list could not be read")
+		}
+		result = lists[0]
+		return nil
 	})
-	return id, err
+	return id, result, err
 }
 
 func SetListField(ctx context.Context, db *sql.DB, id, field, text string, now time.Time) error {
@@ -41,7 +55,7 @@ func SetListField(ctx context.Context, db *sql.DB, id, field, text string, now t
 	case "name":
 		name := strings.TrimSpace(text)
 		if name == "" {
-			return errors.New("list name is empty")
+			return ErrListName
 		}
 		value = name
 	case "color", "icon":

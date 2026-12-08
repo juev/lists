@@ -17,7 +17,7 @@ func ReadOverview(ctx context.Context, db *sql.DB, root *os.Root, now time.Time)
 		return nil, err
 	}
 	defer tx.Rollback()
-	lists, err := overviewLists(ctx, tx)
+	lists, err := overviewLists(ctx, tx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -110,10 +110,10 @@ func listSort(value, fallback string) string {
 	return fallback
 }
 
-func overviewLists(ctx context.Context, tx *sql.Tx) ([]map[string]any, error) {
+func overviewLists(ctx context.Context, tx *sql.Tx, onlyID string) ([]map[string]any, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT l.id,l.name,l.color,l.icon,l.sort,l.show_done,l.default_priority,l.default_due,l.archived,
  (SELECT count(*) FROM tasks t WHERE t.eff_list=l.id AND t.eff_parent IS NULL AND t.done IS NULL AND t.eff_deleted=0 AND t.log_of IS NULL AND t.project=0)
- FROM lists l WHERE l.deleted=0 ORDER BY l.id!='inbox',l.pos,l.id`)
+ FROM lists l WHERE l.deleted=0 AND (?1='' OR l.id=?1) ORDER BY l.id!='inbox',l.pos,l.id`, onlyID)
 	if err != nil {
 		return nil, err
 	}

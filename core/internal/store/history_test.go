@@ -29,7 +29,7 @@ func undoFixture(t *testing.T) (*sql.DB, *History, time.Time) {
 func TestUndoRestoresTaskPlacementAndDateInOrder(t *testing.T) {
 	db, history, now := undoFixture(t)
 	ctx := t.Context()
-	other, err := CreateList(ctx, db, "Other", now)
+	other, _, err := CreateList(ctx, db, "Other", now)
 	if err != nil {
 		t.Fatal(err)
 	}

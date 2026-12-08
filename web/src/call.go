@@ -37,7 +37,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		}
 		var call struct {
 			Op, ID, Parent, Title, Text, Scope *string
-			List, Project                      *string
+			List, Project, Name                *string
 			Value                              json.RawMessage
 		}
 		if !utf8.Valid(body) || json.Unmarshal(body, &call) != nil || call.Op == nil {
@@ -89,11 +89,12 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 				call.ID = &list
 			}
 		}
-		if call.ID == nil {
+		if call.ID == nil && op != "createList" {
 			authError(w, http.StatusBadRequest, "invalid: missing id")
 			return
 		}
-		id := *call.ID
+		id := stringValue(call.ID)
+		kind := "task"
 		var text *string
 		_ = json.Unmarshal(call.Value, &text)
 		var reply any = map[string]bool{"ok": true}
@@ -136,6 +137,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			if underProject {
 				reply, err = core.QuickAddUnder(ctx, db, id, *call.Text, now)
 			} else {
+				kind = "list"
 				reply, err = core.QuickAdd(ctx, db, id, *call.Text, now)
 			}
 		case "undoClose":
@@ -154,6 +156,28 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 				return
 			}
 			err = core.MoveTaskToEnd(ctx, db, id, list, parent, now)
+		case "createList":
+			if call.Name == nil {
+				authError(w, http.StatusBadRequest, "invalid: missing name")
+				return
+			}
+			reply, err = core.CreateList(ctx, db, *call.Name, now)
+		case "renameList", "setListColor", "setListSort":
+			if text == nil && op != "setListColor" {
+				authError(w, http.StatusBadRequest, "invalid: missing value")
+				return
+			}
+			kind = "list"
+			field := map[string]string{"renameList": "name", "setListColor": "color", "setListSort": "sort"}[op]
+			value := stringValue(text)
+			if field == "sort" {
+				switch value {
+				case "manual", "due", "priority", "title", "start":
+				default:
+					value = "manual"
+				}
+			}
+			err = core.SetListField(ctx, db, id, field, value, now)
 		default:
 			authError(w, http.StatusBadRequest, "invalid: unknown operation "+op)
 			return
@@ -162,14 +186,10 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		case err == nil:
 			jsonReply(w, http.StatusOK, reply)
 		case errors.Is(err, sql.ErrNoRows):
-			kind := "task"
-			if op == "quickAdd" && !underProject {
-				kind = "list"
-			}
 			authError(w, http.StatusNotFound, "not found: "+kind+" "+id)
 		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField), errors.Is(err, core.ErrTaskTag),
 			errors.Is(err, core.ErrTaskRepeat), errors.Is(err, core.ErrOccurrenceCannotReopen),
-			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth), errors.Is(err, core.ErrMove):
+			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth), errors.Is(err, core.ErrMove), errors.Is(err, core.ErrListName):
 			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
 		default:
 			authError(w, http.StatusInternalServerError, "could not edit task")

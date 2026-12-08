@@ -40,9 +40,19 @@ var ErrTaskRepeat = store.ErrTaskRepeat
 var ErrTaskTitle = store.ErrTaskTitle
 var ErrTaskDepth = store.ErrTaskDepth
 var ErrMove = store.ErrMove
+var ErrListName = store.ErrListName
 var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
+
+func CreateList(ctx context.Context, db *sql.DB, name string, now time.Time) (map[string]any, error) {
+	_, list, err := store.CreateList(ctx, db, name, now)
+	return list, err
+}
+
+func SetListField(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
+	return store.SetListField(ctx, db, id, field, value, now)
+}
 
 func CreateChild(ctx context.Context, db *sql.DB, parent, title string, now time.Time) (store.OpenTask, error) {
 	return store.CreateChild(ctx, db, parent, title, now)

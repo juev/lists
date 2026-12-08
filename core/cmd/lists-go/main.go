@@ -174,7 +174,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		case "list-set":
 			return errors.Join(store.SetListField(ctx, db, args[2], args[3], args[4], time.Now()), db.Close())
 		}
-		id, err := store.CreateList(ctx, db, args[2], time.Now())
+		id, _, err := store.CreateList(ctx, db, args[2], time.Now())
 		if err := errors.Join(err, db.Close()); err != nil {
 			return err
 		}

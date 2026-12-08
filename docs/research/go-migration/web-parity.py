@@ -699,3 +699,19 @@ with ExitStack() as stack:
     assert edit('undo')[::2] == (200, {'changed': 1})
     assert rust_task(moved) == baseline
     print('PASS: Go HTTP moves append in both destinations, reject a non-project, and undo restores Rust projections')
+
+    name = 'Go HTTP список'
+    status, _, added = edit('createList', name=' '+name+' ')
+    assert status == 200 and isinstance(added, dict), 'createList'
+    id_ = added['id']
+    overview = auth_request(old, '/api/overview', Cookie=rust_cookie)[2]
+    assert isinstance(overview, dict) and overview['lists'][-1] == added and added['name'] == name
+    assert edit('createList', name='  ')[0] == 400
+    for op, key, value in (('renameList', 'name', 'Renamed'), ('setListColor', 'color', '#446688'), ('setListSort', 'sort', 'priority')):
+        assert edit(op, id_, value=value)[::2] == (200, {'ok': True}), op
+        added[key] = value
+    overview = auth_request(old, '/api/overview', Cookie=rust_cookie)[2]
+    assert isinstance(overview, dict) and overview['lists'][-1] == added
+    assert edit('renameList', id_, value=' ')[0] == 400
+    assert edit('renameList', 'missing', value='No')[0] == 404
+    print('PASS: Go list creation and edits match Rust readback, including order, defaults and refused inputs')
