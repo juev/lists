@@ -16,6 +16,42 @@ import (
 	"github.com/juev/lists/core"
 )
 
+func uploadAttachment(w http.ResponseWriter, r *http.Request, db *sql.DB, root *os.Root) {
+	ctx := r.Context()
+	history, ok := ctx.Value(sessionHistoryKey{}).(*core.ActionHistory)
+	if !ok {
+		authError(w, http.StatusUnauthorized, "login required")
+		return
+	}
+	if r.Header.Get("X-Lists") == "" {
+		authError(w, http.StatusBadRequest, "missing X-Lists header")
+		return
+	}
+	q := r.URL.Query()
+	task := q.Get("task")
+	name := strings.NewReplacer("/", "_", "\\", "_").Replace(q.Get("name"))
+	if strings.TrimSpace(name) == "" {
+		name = "file"
+	}
+	a, err := core.AddAttachmentStream(history.ForActor(ctx, ""), db, root, task, name, r.Body, r.ContentLength, browserNow(r))
+	switch {
+	case err == nil:
+		jsonReply(w, http.StatusOK, map[string]any{"id": a.ID, "name": a.Name, "mime": a.MIME, "size": a.Size, "present": a.Present, "preview": attachmentPreview(a.MIME)})
+	case errors.Is(err, core.ErrFileLimit):
+		authError(w, http.StatusRequestEntityTooLarge, "too large: this server takes smaller files")
+	case errors.Is(err, core.ErrTaskLimit):
+		authError(w, http.StatusRequestEntityTooLarge, "too large: "+err.Error())
+	case errors.Is(err, core.ErrSubtaskField):
+		authError(w, http.StatusBadRequest, "invalid: "+err.Error())
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		authError(w, http.StatusBadRequest, "could not read upload")
+	case errors.Is(err, sql.ErrNoRows):
+		authError(w, http.StatusNotFound, "not found: task "+task)
+	default:
+		authError(w, http.StatusInternalServerError, "could not save attachment")
+	}
+}
+
 func serveAttachment(w http.ResponseWriter, r *http.Request, db *sql.DB, root *os.Root) {
 	fail := func(status int, message string) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

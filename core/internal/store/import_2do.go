@@ -98,7 +98,7 @@ func copy2DoDatabase(entry *zip.File, path string) error {
 
 func import2DoBlob(blobs *os.Root, file import2DoFile, now time.Time) (int64, string, error) {
 	if file.entry.UncompressedSize64 > max2DoEntry {
-		return 0, "", errFileLimit
+		return 0, "", ErrFileLimit
 	}
 	in, err := file.entry.Open()
 	if err != nil {

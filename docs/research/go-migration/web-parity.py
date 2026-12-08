@@ -847,3 +847,37 @@ with ExitStack() as stack:
         assert auth_request(addr, digits, Cookie=cookie)[::2] == (200, b'0123456789')
     assert auth_request(old, card, Cookie=rust_cookie)[2] == detail
     print('PASS: removing an attachment hides its download in both servers, and undo restores metadata and bytes')
+
+    data_bytes = b'Go streaming upload payload'
+    target = '/api/upload?' + urllib.parse.urlencode(dict(task=item, name='Фото/путь\\file.txt'))
+    status, _, uploaded = auth_request(new, target, data_bytes, **writes)
+    assert status == 200 and isinstance(uploaded, dict), 'stream upload'
+    assert uploaded['name'] == 'Фото_путь_file.txt' and uploaded['size'] == len(data_bytes) and uploaded['present']
+    uploaded_id = uploaded['id']
+    after = auth_request(old, card, Cookie=rust_cookie)[2]
+    assert isinstance(after, dict) and uploaded in after['attachments']
+    path = f'/api/file?task={item}&id={uploaded_id}'
+    assert auth_request(old, path, Cookie=rust_cookie)[::2] == (200, data_bytes)
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert auth_request(old, card, Cookie=rust_cookie)[2] == detail
+    assert auth_request(new, target, data_bytes, **{'X-Lists': '1'})[0] == 401
+    assert auth_request(new, target, data_bytes, Cookie=editor)[0] == 400
+    with closing(sqlite3.connect(data / 'lists.sqlite')) as db:
+        db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('max_file_bytes','3')")
+        db.commit()
+    files_before = set((data / 'blobs').iterdir())
+    assert auth_request(new, target, b'abcd', **writes)[0] == 413
+    request = urllib.request.Request(f'http://{new}{target}', data=iter([b'ab', b'cd']), headers=writes)
+    try:
+        with urllib.request.urlopen(request, timeout=3):
+            raise AssertionError('chunked upload exceeded the file limit')
+    except urllib.error.HTTPError as error:
+        with error:
+            assert error.code == 413
+    with closing(sqlite3.connect(data / 'lists.sqlite')) as db:
+        db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('max_task_bytes','1')")
+        db.commit()
+    assert auth_request(new, target, b'x', **writes)[0] == 413
+    assert set((data / 'blobs').iterdir()) == files_before
+    assert auth_request(old, card, Cookie=rust_cookie)[2] == detail
+    print('PASS: Go streams upload bytes into the shared store, Rust reads them, undo works, and both limit paths leave no staging files')

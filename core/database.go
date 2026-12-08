@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -45,6 +46,8 @@ var ErrListSort = store.ErrListSort
 var ErrDeleteInbox = store.ErrDeleteInbox
 var ErrFilterName = store.ErrFilterName
 var ErrFilterSpec = store.ErrFilterSpec
+var ErrFileLimit = store.ErrFileLimit
+var ErrTaskLimit = store.ErrTaskLimit
 var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
@@ -158,6 +161,10 @@ func ReadTaskDetail(ctx context.Context, db *sql.DB, root *os.Root, id string) (
 
 func OpenAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, id string) (store.Attachment, *os.File, error) {
 	return store.OpenAttachment(ctx, db, root, task, id)
+}
+
+func AddAttachmentStream(ctx context.Context, db *sql.DB, root *os.Root, task, name string, body io.Reader, length int64, now time.Time) (store.Attachment, error) {
+	return store.AddAttachmentStream(ctx, db, root, task, name, body, length, now)
 }
 
 func Tasks(ctx context.Context, db *sql.DB, scope string, now time.Time) ([]store.OpenTask, error) {

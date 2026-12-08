@@ -16,7 +16,8 @@ import (
 	"time"
 )
 
-var errFileLimit = errors.New("attachment exceeds file limit")
+var ErrFileLimit = errors.New("attachment exceeds file limit")
+var ErrTaskLimit = errors.New("attachment exceeds task limit")
 
 func RemoveAttachment(ctx context.Context, db *sql.DB, id string, now time.Time) error {
 	return writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
@@ -45,11 +46,19 @@ func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source,
 	if err != nil || !info.Mode().IsRegular() {
 		return "", errors.New("attachment source is not a readable regular file")
 	}
+	if strings.TrimSpace(name) == "" {
+		name = strings.ToValidUTF8(filepath.Base(source), "\uFFFD")
+	}
+	a, err := AddAttachmentStream(ctx, db, root, task, name, in, info.Size(), now)
+	return a.ID, err
+}
+
+func AddAttachmentStream(ctx context.Context, db *sql.DB, root *os.Root, task, name string, in io.Reader, length int64, now time.Time) (Attachment, error) {
 	var fileLimit, taskLimit sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT
 		(SELECT value FROM meta WHERE key='max_file_bytes'),
 		(SELECT value FROM meta WHERE key='max_task_bytes')`).Scan(&fileLimit, &taskLimit); err != nil {
-		return "", err
+		return Attachment{}, err
 	}
 	limit := func(value sql.NullString, fallback uint64) uint64 {
 		if n, err := strconv.ParseUint(value.String, 10, 64); err == nil {
@@ -58,28 +67,30 @@ func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source,
 		return fallback
 	}
 	maxFile, maxTask := limit(fileLimit, 512<<20), limit(taskLimit, 2<<30)
-	if maxFile != 0 && uint64(info.Size()) > maxFile {
-		return "", errFileLimit
+	expected := uint64(max(length, 0))
+	if maxFile != 0 && expected > maxFile {
+		return Attachment{}, ErrFileLimit
 	}
-	if err := checkAttachmentTask(db.QueryRowContext(ctx, attachmentTaskQuery, task), uint64(info.Size()), maxTask); err != nil {
-		return "", err
+	if err := checkAttachmentTask(db.QueryRowContext(ctx, attachmentTaskQuery, task), expected, maxTask); err != nil {
+		return Attachment{}, err
 	}
 	blobs, err := root.OpenRoot("blobs")
 	if err != nil {
-		return "", err
+		return Attachment{}, err
 	}
 	defer blobs.Close()
 	id := newTaskID(now)
 	part := ".upload-" + id + ".part"
 	size, digest, err := stageAttachmentBlob(blobs, part, in, maxFile)
 	if err != nil {
-		return "", err
+		return Attachment{}, err
 	}
 	defer blobs.Remove(part)
-	if strings.TrimSpace(name) == "" {
-		name = strings.ToValidUTF8(filepath.Base(source), "\uFFFD")
-	}
 	mime := attachmentMIME(name)
+	result := Attachment{ID: id, Name: name, MIME: mime, Size: uint64(size), Present: true, digest: digest}
+	if mime == unknownAttachmentMIME {
+		result.Name, result.MIME = sniffAttachment(blobs, part, name, mime)
+	}
 	err = writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
 		if err := checkAttachmentTask(tx.QueryRowContext(ctx, attachmentTaskQuery, task), uint64(size), maxTask); err != nil {
 			return err
@@ -98,9 +109,9 @@ func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source,
 		return publishAttachmentBlob(blobs, part, digest, size)
 	})
 	if err != nil {
-		return "", err
+		return Attachment{}, err
 	}
-	return id, nil
+	return result, nil
 }
 
 func stageAttachmentBlob(blobs *os.Root, part string, in io.Reader, maxFile uint64) (int64, string, error) {
@@ -115,7 +126,7 @@ func stageAttachmentBlob(blobs *os.Root, part string, in io.Reader, maxFile uint
 	}
 	size, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, int64(cap)+1))
 	if uint64(size) > cap {
-		err = errFileLimit
+		err = ErrFileLimit
 	}
 	if err == nil {
 		err = out.Sync()
@@ -162,11 +173,11 @@ func checkAttachmentTask(row *sql.Row, size, limit uint64) error {
 		return err
 	}
 	if subtask {
-		return errors.New("a subtask has a title only")
+		return ErrSubtaskField
 	}
 	total := uint64(max(0, used))
 	if limit != 0 && (total > limit || size > limit-total) {
-		return errors.New("attachment exceeds task limit")
+		return ErrTaskLimit
 	}
 	return nil
 }

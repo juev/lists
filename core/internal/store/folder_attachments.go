@@ -37,7 +37,7 @@ func ExchangeWebDAVAttachments(ctx context.Context, db *sql.DB, local *os.Root, 
 				return false, err
 			}
 			if info.Size() > limit {
-				return false, errFileLimit
+				return false, ErrFileLimit
 			}
 			check := func(name string) error {
 				body, err := remote.OpenRead(name)
@@ -166,7 +166,7 @@ func verifyBlob(dst io.Writer, src io.Reader, digest string, limit int64) error 
 		return err
 	}
 	if n > limit {
-		return errFileLimit
+		return ErrFileLimit
 	}
 	if fmt.Sprintf("%x", h.Sum(nil)) != digest {
 		return errors.New("attachment content does not match its digest")

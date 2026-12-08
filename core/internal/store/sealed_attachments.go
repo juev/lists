@@ -58,7 +58,7 @@ func exchangeSealedAttachments(ctx context.Context, db *sql.DB, local *os.Root, 
 		}
 		size := info.Size()
 		if size > limit {
-			return false, errFileLimit
+			return false, ErrFileLimit
 		}
 		sealedSize := int64(sealHeader) + size + sealTag*max(1, (size+sealChunk-1)/sealChunk)
 		check := func(nameOnRemote string) error {

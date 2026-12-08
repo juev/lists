@@ -61,6 +61,11 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 		if write && auth.needsPassword {
 			auth.writeDB = db
 			routes.HandleFunc("POST /api/call", writableCalls(db))
+			if root != nil {
+				routes.HandleFunc("POST /api/upload", func(w http.ResponseWriter, r *http.Request) {
+					uploadAttachment(w, r, db, root)
+				})
+			}
 		}
 		routes.HandleFunc("GET /api/tasks", func(w http.ResponseWriter, r *http.Request) {
 			scope := r.URL.Query().Get("scope")

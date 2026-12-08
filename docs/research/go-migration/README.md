@@ -176,7 +176,7 @@ On the disposable fixture, `emptyTrash` purges exactly the entries in the Rust t
 
 `createFilter`, `updateFilter` and `deleteFilter` use the Go saved-filter writer. Rust verifies the matching task set, an empty result after a valid edit, unchanged results after a refused edit, and a 404 after deletion. `setTodaySort` and `setKeepDone` write the same registers Rust reads; both overviews report the same values after seconds, minutes, the one-day cap and end-of-day retention, and refused inputs leave valid values in place.
 
-`removeAttachment` writes only the deletion register; the fixture checks that both servers refuse the download while the underlying blob remains intact. Session undo restores the metadata and serves the original bytes through both servers.
+`POST /api/upload` is enabled only in the password-protected write preview and requires `X-Lists`. It streams straight to the same private blob staging path as the CLI. The fixture verifies Rust metadata and byte readback, filename separator replacement, session undo, and rejection of over-limit fixed-length and chunked bodies without leaving staging files. `removeAttachment` writes only the deletion register; both servers refuse the download while the blob remains intact. Session undo restores the metadata and serves the original bytes through both servers.
 
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
