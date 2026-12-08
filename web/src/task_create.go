@@ -77,6 +77,53 @@ func createSubtaskTx(ctx context.Context, tx *sql.Tx, parent, title string, now 
 	return insertTask(ctx, tx, title, list, taskPosition(last, ""), parent, nil, now)
 }
 
+func createProject(ctx context.Context, db *sql.DB, title, scope string, now time.Time) (store.OpenTask, []taskEdit, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return store.OpenTask{}, nil, errInvalidTitle
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.OpenTask{}, nil, err
+	}
+	defer tx.Rollback()
+	list := "inbox"
+	kind, id, scoped := strings.Cut(scope, ":")
+	switch {
+	case scoped && kind == "list":
+		list = id
+	case scoped && kind == "project":
+		if err := tx.QueryRowContext(ctx, `SELECT eff_list FROM tasks WHERE id=? AND purged=0`, id).Scan(&list); err != nil {
+			return store.OpenTask{}, nil, err
+		}
+	case scope != "inbox":
+		var choice, hidden sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT
+			(SELECT value FROM fields WHERE kind='settings' AND id='app' AND field='new_task_list'),
+			(SELECT value FROM fields WHERE kind='settings' AND id='app' AND field='inbox_hidden')`).Scan(&choice, &hidden); err != nil {
+			return store.OpenTask{}, nil, err
+		}
+		var wanted string
+		_ = json.Unmarshal([]byte(choice.String), &wanted)
+		if wanted == "last" {
+			wanted = ""
+		}
+		var hide bool
+		_ = json.Unmarshal([]byte(hidden.String), &hide)
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(
+			(SELECT id FROM lists WHERE id=?1 AND id!='inbox' AND deleted=0 AND archived=0),
+			(SELECT id FROM lists WHERE ?2 AND id!='inbox' AND deleted=0 AND archived=0 ORDER BY pos,id LIMIT 1), 'inbox')`, wanted, hide).Scan(&list); err != nil {
+			return store.OpenTask{}, nil, err
+		}
+	}
+	var last string
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT max(pos) FROM tasks WHERE eff_list=l.id AND eff_parent IS NULL),'')
+		FROM lists l WHERE l.id=? AND l.deleted=0`, list).Scan(&last); err != nil {
+		return store.OpenTask{}, nil, err
+	}
+	return insertTask(ctx, tx, title, list, taskPosition(last, ""), "", []newTaskField{{"project", true}}, now)
+}
+
 func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string, extra []newTaskField, now time.Time) (store.OpenTask, []taskEdit, error) {
 	if title == "" {
 		return store.OpenTask{}, nil, errInvalidTitle

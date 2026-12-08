@@ -177,6 +177,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   view, a project, and a literal subtask. The checks also cover first position
   in a list and session undo to Trash. Separate date vectors cover weekdays,
   relative dates, time-only text and numeric dates.
+- Go `createProject` appends a top-level project in the selected list without
+  applying the list's default priority or due date. Its HTTP response matches
+  Rust apart from the new ID, and session undo puts the project in Trash.
 
 From the repository root, after building the Rust example as above:
 

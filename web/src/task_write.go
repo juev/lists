@@ -122,6 +122,8 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
 	case "deleted":
 		projection = `UPDATE tasks SET deleted=? WHERE id=? AND purged=0`
+	case "project":
+		projection = `UPDATE tasks SET project=? WHERE id=? AND purged=0`
 	case "list":
 		projection = `UPDATE tasks SET list_id=coalesce(?1,'inbox'),eff_list=coalesce((SELECT id FROM lists WHERE id=?1 AND deleted=0),'inbox') WHERE id=?2 AND purged=0`
 	case "pos":
@@ -207,7 +209,7 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 
 func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, value string) error {
 	var projected any
-	if field == "deleted" {
+	if field == "deleted" || field == "project" {
 		projected = strings.TrimSpace(value) == "true"
 	} else if field == "repeat" {
 		if value != "null" {

@@ -786,6 +786,58 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 		}
 	})
+	t.Run("create-project-matches-rust", func(t *testing.T) {
+		if _, err := db.ExecContext(t.Context(), `UPDATE lists SET default_priority=3,default_due=1 WHERE id=?`, list); err != nil {
+			t.Fatal(err)
+		}
+		input := map[string]any{"op": "createProject", "scope": "list:" + list, "title": "  Новый проект  "}
+		want := callRust(input)
+		if want["list"] != list || want["project"] != true || want["title"] != "Новый проект" || want["due"] != nil || want["priority"] != float64(0) {
+			t.Fatalf("unexpected Rust fixture: %+v", want)
+		}
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("Go createProject: HTTP %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var got map[string]any
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		id, ok := got["id"].(string)
+		if !ok || id == "" || id == want["id"] {
+			t.Fatal("createProject must create a distinct task")
+		}
+		var last string
+		if err := db.QueryRowContext(t.Context(), `SELECT id FROM tasks WHERE eff_list=? AND eff_parent IS NULL ORDER BY pos DESC,id DESC LIMIT 1`, list).Scan(&last); err != nil || last != id {
+			t.Fatalf("new project must append to the list: %v", err)
+		}
+		delete(want, "id")
+		delete(got, "id")
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("createProject JSON: Go %+v, Rust %+v", got, want)
+		}
+		r = httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"undo"}`))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w = httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		var status struct{ Changed int }
+		if err := json.NewDecoder(w.Body).Decode(&status); err != nil || w.Code != 200 || status.Changed != 1 {
+			t.Fatalf("createProject undo: HTTP %d, %+v, %v", w.Code, status, err)
+		}
+		var trashed bool
+		if err := db.QueryRowContext(t.Context(), `SELECT deleted FROM tasks WHERE id=?`, id).Scan(&trashed); err != nil || !trashed {
+			t.Fatalf("createProject undo did not trash the project: %v", err)
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
