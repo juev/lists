@@ -16,10 +16,6 @@ import (
 )
 
 func TestAllTasksMatchRustJSON(t *testing.T) {
-	web := os.Getenv("LISTS_RUST_WEB")
-	if web == "" {
-		t.Skip("set LISTS_RUST_WEB to the baseline lists-web executable")
-	}
 	db, cli, dir, id := taskStore(t)
 	const note = "Заметка 🌿\nSecond line"
 	if out, err := exec.CommandContext(t.Context(), cli, dir, "note", id, note).CombinedOutput(); err != nil {
@@ -30,27 +26,8 @@ func TestAllTasksMatchRustJSON(t *testing.T) {
 		t.Fatalf("seed tagged task: %v: %s", err, out)
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, web)
-	cmd.Env = []string{"LISTS_WEB_LISTEN=127.0.0.1:0", "LISTS_WEB_DATA=" + dir, "LISTS_SYNC=off"}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { cancel(); _ = cmd.Wait() }()
-	scanner := bufio.NewScanner(stdout)
-	if !scanner.Scan() {
-		t.Fatalf("Rust server did not announce its address: %v", scanner.Err())
-	}
-	base, ok := strings.CutPrefix(scanner.Text(), "lists-web: http://127.0.0.1:")
-	if !ok {
-		t.Fatalf("unexpected Rust listener: %q", scanner.Text())
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+base+"/api/tasks?scope=all", nil)
+	ctx, base := rustTaskServer(t, dir)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/tasks?scope=all", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,4 +69,33 @@ func TestAllTasksMatchRustJSON(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Go rows do not match the Rust API\nGot:  %#v\nWant: %#v", got, want)
 	}
+}
+
+func rustTaskServer(t *testing.T, dir string) (context.Context, string) {
+	t.Helper()
+	web := os.Getenv("LISTS_RUST_WEB")
+	if web == "" {
+		t.Skip("set LISTS_RUST_WEB to the baseline lists-web executable")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, web)
+	cmd.Env = []string{"LISTS_WEB_LISTEN=127.0.0.1:0", "LISTS_WEB_DATA=" + dir, "LISTS_SYNC=off"}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); _ = cmd.Wait() })
+	scanner := bufio.NewScanner(stdout)
+	if !scanner.Scan() {
+		t.Fatalf("Rust server did not announce its address: %v", scanner.Err())
+	}
+	addr, ok := strings.CutPrefix(scanner.Text(), "lists-web: http://127.0.0.1:")
+	if !ok {
+		t.Fatalf("unexpected Rust listener: %q", scanner.Text())
+	}
+	return ctx, "http://127.0.0.1:" + addr
 }

@@ -79,6 +79,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   an unknown bearer token. Oversized login bodies and excessive attempts are
   refused. The partial Go server starts only on loopback, with a password and an
   existing data directory; it refuses active sync, OIDC and trusted-proxy mode.
+- Authenticated Go `completed`, `wontdo` and `trash` responses match the live
+  Rust API after Rust completes, declines and deletes fixture tasks. The test
+  compares the full ordered JSON rows and verifies membership before comparing;
+  it does not verify that these mutations already work through the Go API.
 
 From the repository root, after building the Rust example as above:
 

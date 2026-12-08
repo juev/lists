@@ -157,7 +157,8 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks":
-			if r.URL.Query().Get("scope") != "all" {
+			scope := r.URL.Query().Get("scope")
+			if scope != "all" && scope != "completed" && scope != "wontdo" && scope != "trash" {
 				apiError(w, 400, "bad scope")
 				return
 			}
@@ -169,7 +170,16 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
 				now = now.In(time.FixedZone("browser", zone*60))
 			}
-			rows, err := store.AllTasks(r.Context(), db, now)
+			var rows []store.OpenTask
+			var err error
+			switch scope {
+			case "completed", "wontdo":
+				rows, err = store.CompletedTasks(r.Context(), db, scope == "wontdo")
+			case "trash":
+				rows, err = store.TrashTasks(r.Context(), db)
+			default:
+				rows, err = store.AllTasks(r.Context(), db, now)
+			}
 			if err != nil {
 				apiError(w, 500, "could not read tasks")
 				return
