@@ -83,6 +83,12 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   match the live Rust API after Rust completes, declines, deletes and schedules
   fixture tasks. The test compares the full ordered JSON rows and verifies
   membership before comparing; it does not verify these mutations in Go.
+- Inbox and named-list reads preserve list visibility and ordering. The parity
+  fixture checks the manual Inbox and a due-sorted list with a dated and an
+  undated task. Missing lists return 404. Title sorting is refused explicitly
+  until the Rust ICU collation can be matched; it does not fall back to byte
+  ordering. Start and priority ordering are implemented but not covered by this
+  fixture.
 
 From the repository root, after building the Rust example as above:
 

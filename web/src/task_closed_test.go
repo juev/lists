@@ -13,6 +13,10 @@ import (
 
 func TestTaskScopesMatchRust(t *testing.T) {
 	db, cli, dir, completed := taskStore(t)
+	var original string
+	if err := db.QueryRowContext(t.Context(), `SELECT id FROM tasks WHERE title='Keep this task'`).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
 	add := func(title string) string {
 		t.Helper()
 		out, err := exec.CommandContext(t.Context(), cli, dir, "add", title).CombinedOutput()
@@ -23,15 +27,12 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	}
 	declined, deleted := add("Declined 🌿"), add("Deleted 🌿")
 	future := add("Future task")
+	undated := add("Undated task")
+	inbox := add("Still in Inbox")
 	ctx, base := rustTaskServer(t, dir)
 	client := http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
-	for _, action := range []map[string]string{
-		{"op": "complete", "id": completed},
-		{"op": "wontDo", "id": declined},
-		{"op": "delete", "id": deleted},
-		{"op": "setDue", "id": future, "value": "2099-12-31"},
-	} {
+	callRust := func(action map[string]any) map[string]any {
 		body, err := json.Marshal(action)
 		if err != nil {
 			t.Fatal(err)
@@ -45,11 +46,33 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res.Body.Close()
+		defer res.Body.Close()
 		if res.StatusCode != 200 {
-			t.Fatalf("fixture mutation %s: %s", action["op"], res.Status)
+			t.Fatalf("fixture mutation %v: %s", action["op"], res.Status)
 		}
+		var data map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&data); err != nil {
+			t.Fatal(err)
+		}
+		return data
 	}
+	list, ok := callRust(map[string]any{"op": "createList", "name": "Fixture"})["id"].(string)
+	if !ok || list == "" {
+		t.Fatal("Rust did not create the list")
+	}
+	for _, action := range []map[string]any{
+		{"op": "setKeepDone", "value": 0},
+		{"op": "complete", "id": completed},
+		{"op": "wontDo", "id": declined},
+		{"op": "delete", "id": deleted},
+		{"op": "setDue", "id": future, "value": "2099-12-31"},
+		{"op": "moveToList", "id": future, "list": list},
+		{"op": "moveToList", "id": undated, "list": list},
+		{"op": "setListSort", "id": list, "value": "due"},
+	} {
+		callRust(action)
+	}
+
 	goWeb := webRoutes("test", db, "fixture-only", false)
 	login := httptest.NewRecorder()
 	goWeb.ServeHTTP(login, httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"fixture-only"}`)))
@@ -67,6 +90,8 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"wontdo", []string{declined}},
 		{"trash", []string{deleted}},
 		{"upcoming", []string{future}},
+		{"list:" + list, []string{future, undated}},
+		{"inbox", []string{original, inbox}},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
 			path := "/api/tasks?scope=" + scope.name
@@ -90,6 +115,9 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 			if len(want) != len(scope.ids) {
 				t.Fatalf("Rust fixture %s: got %d rows, want %d", scope.name, len(want), len(scope.ids))
+			}
+			if scope.name == "list:"+list && want[0]["id"] != future {
+				t.Fatal("Rust fixture does not put the dated task before the undated task")
 			}
 			for _, id := range scope.ids {
 				present := false
@@ -118,5 +146,15 @@ func TestTaskScopesMatchRust(t *testing.T) {
 				t.Errorf("Go rows differ from Rust\nGot: %#v\nWant: %#v", got, want)
 			}
 		})
+	}
+	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
+	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/api/tasks?scope="+path, nil)
+		r.AddCookie(cookies[0])
+		goWeb.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Errorf("Go %s: HTTP %d, want %d", path, w.Code, status)
+		}
 	}
 }

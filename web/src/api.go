@@ -177,8 +177,22 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 				rows, err = store.UpcomingTasks(r.Context(), db, now)
 			case "all":
 				rows, err = store.AllTasks(r.Context(), db, now)
+			case "inbox":
+				rows, err = store.ListTasks(r.Context(), db, now, "inbox")
 			default:
-				apiError(w, 400, "bad scope")
+				id, ok := strings.CutPrefix(scope, "list:")
+				if !ok {
+					apiError(w, 400, "bad scope")
+					return
+				}
+				rows, err = store.ListTasks(r.Context(), db, now, id)
+			}
+			if errors.Is(err, sql.ErrNoRows) {
+				apiError(w, 404, "list "+strings.TrimPrefix(scope, "list:"))
+				return
+			}
+			if errors.Is(err, store.ErrTitleSort) {
+				apiError(w, 501, err.Error())
 				return
 			}
 			if err != nil {
