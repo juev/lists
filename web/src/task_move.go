@@ -62,7 +62,7 @@ func moveTask(ctx context.Context, db *sql.DB, id, target string, intoProject bo
 	fields := [][2]string{{"parent", parent}, {"list", string(listJSON)}, {"pos", string(posJSON)}}
 	edits := make([]taskEdit, 0, len(fields))
 	for _, field := range fields {
-		edit, err := writeFieldTx(ctx, tx, id, field[0], field[1], "", now)
+		edit, err := writeFieldTx(ctx, tx, "task", id, field[0], field[1], "", now)
 		if err != nil {
 			return nil, err
 		}

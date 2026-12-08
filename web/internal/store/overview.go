@@ -104,28 +104,41 @@ func sortOr(sort, fallback string) string {
 	return fallback
 }
 
-func overviewLists(ctx context.Context, tx *sql.Tx) ([]map[string]any, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT l.id,l.name,l.color,l.icon,l.sort,l.show_done,l.default_priority,l.default_due,l.archived,
+const listColumns = `l.id,l.name,l.color,l.icon,l.sort,l.show_done,l.default_priority,l.default_due,l.archived,
 		(SELECT count(*) FROM tasks t WHERE t.eff_list=l.id AND t.eff_parent IS NULL AND t.done IS NULL
-		AND t.eff_deleted=0 AND t.log_of IS NULL AND t.project=0)
-		FROM lists l WHERE l.deleted=0 ORDER BY l.id!='inbox',l.pos,l.id`)
+		AND t.eff_deleted=0 AND t.log_of IS NULL AND t.project=0)`
+
+func List(ctx context.Context, tx *sql.Tx, id string) (map[string]any, error) {
+	return scanList(tx.QueryRowContext(ctx, `SELECT `+listColumns+` FROM lists l WHERE l.id=? AND l.deleted=0`, id))
+}
+
+func scanList(row interface{ Scan(...any) error }) (map[string]any, error) {
+	var id, name, color, icon, sort string
+	var showDone, defaultDue, archived bool
+	var priority, open int
+	if err := row.Scan(&id, &name, &color, &icon, &sort, &showDone, &priority, &defaultDue, &archived, &open); err != nil {
+		return nil, err
+	}
+	if priority < 1 || priority > 3 {
+		priority = 0
+	}
+	return map[string]any{"id": id, "name": name, "color": color, "icon": icon, "sort": sortOr(sort, "manual"),
+		"showDone": showDone, "defaultPriority": priority, "defaultDueToday": defaultDue, "archived": archived, "open": open}, nil
+}
+
+func overviewLists(ctx context.Context, tx *sql.Tx) ([]map[string]any, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+listColumns+` FROM lists l WHERE l.deleted=0 ORDER BY l.id!='inbox',l.pos,l.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	result := []map[string]any{}
 	for rows.Next() {
-		var id, name, color, icon, sort string
-		var showDone, defaultDue, archived bool
-		var priority, open int
-		if err := rows.Scan(&id, &name, &color, &icon, &sort, &showDone, &priority, &defaultDue, &archived, &open); err != nil {
+		list, err := scanList(rows)
+		if err != nil {
 			return nil, err
 		}
-		if priority < 1 || priority > 3 {
-			priority = 0
-		}
-		result = append(result, map[string]any{"id": id, "name": name, "color": color, "icon": icon, "sort": sortOr(sort, "manual"),
-			"showDone": showDone, "defaultPriority": priority, "defaultDueToday": defaultDue, "archived": archived, "open": open})
+		result = append(result, list)
 	}
 	return result, rows.Err()
 }

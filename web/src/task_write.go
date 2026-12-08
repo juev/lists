@@ -52,8 +52,8 @@ func parseTaskMoment(text string) (time.Time, bool) {
 }
 
 type taskEdit struct {
-	id, field, before, previousStamp, written string
-	keepOnUndo, deleteOnUndo                  bool
+	kind, id, field, before, previousStamp, written string
+	keepOnUndo, deleteOnUndo                        bool
 }
 
 func renameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time) error {
@@ -71,17 +71,17 @@ func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now t
 	switch field {
 	case "start", "due", "remind":
 		if text == "" {
-			return writeField(ctx, db, id, field, "null", "", now)
+			return writeField(ctx, db, "task", id, field, "null", "", now)
 		}
 		if taskMomentDay(text) == 0 {
 			return taskEdit{}, errInvalidMoment
 		}
 	}
 	value, _ := json.Marshal(text)
-	return writeField(ctx, db, id, field, string(value), "", now)
+	return writeField(ctx, db, "task", id, field, string(value), "", now)
 }
 
-func writeField(ctx context.Context, db *sql.DB, id, field, value, expected string, now time.Time) (taskEdit, error) {
+func writeField(ctx context.Context, db *sql.DB, kind, id, field, value, expected string, now time.Time) (taskEdit, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return taskEdit{}, err
@@ -93,56 +93,65 @@ func writeField(ctx context.Context, db *sql.DB, id, field, value, expected stri
 			return taskEdit{}, err
 		}
 	}
-	edit, err := writeFieldTx(ctx, tx, id, field, value, expected, now)
+	edit, err := writeFieldTx(ctx, tx, kind, id, field, value, expected, now)
 	if err != nil || edit.written == "" {
 		return edit, err
 	}
 	return edit, tx.Commit()
 }
 
-func writeFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expected string, now time.Time) (taskEdit, error) {
+func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expected string, now time.Time) (taskEdit, error) {
 	var edit taskEdit
 	if id == "" || len(id) > 200 || !utf8.ValidString(id) {
 		return edit, errInvalidTaskID
 	}
 	tag, isTag := strings.CutPrefix(field, "tag:")
-	kind := "task"
 	var projection string
-	switch field {
-	case "title":
-		projection = `UPDATE tasks SET title=? WHERE id=? AND purged=0`
-	case "notes":
-		projection = `UPDATE tasks SET notes=? WHERE id=? AND purged=0`
-	case "priority":
-		projection = `UPDATE tasks SET priority=? WHERE id=? AND purged=0`
-	case "start":
-		projection = `UPDATE tasks SET start=? WHERE id=? AND purged=0`
-	case "due":
-		projection = `UPDATE tasks SET due=? WHERE id=? AND purged=0`
-	case "remind":
-		projection = `UPDATE tasks SET remind=? WHERE id=? AND purged=0`
-	case "repeat":
-		projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
-	case "deleted":
-		projection = `UPDATE tasks SET deleted=? WHERE id=? AND purged=0`
-	case "project":
-		projection = `UPDATE tasks SET project=? WHERE id=? AND purged=0`
-	case "list":
-		projection = `UPDATE tasks SET list_id=coalesce(?1,'inbox') WHERE id=?2 AND purged=0`
-	case "pos":
-		projection = `UPDATE tasks SET pos=coalesce(?,'') WHERE id=? AND purged=0`
-	case "parent":
-		projection = `UPDATE tasks SET parent_id=?1,eff_parent=(SELECT id FROM tasks WHERE id=?1 AND id!=?2),
+	if kind == "list" {
+		switch field {
+		case "name":
+			projection = `UPDATE lists SET name=? WHERE id=? AND deleted=0`
+		case "pos":
+			projection = `UPDATE lists SET pos=? WHERE id=? AND deleted=0`
+		case "today_sort", "today_order_current", "today_order_overdue":
+		default:
+			return edit, errors.New("unsupported list field")
+		}
+	} else {
+		switch field {
+		case "title":
+			projection = `UPDATE tasks SET title=? WHERE id=? AND purged=0`
+		case "notes":
+			projection = `UPDATE tasks SET notes=? WHERE id=? AND purged=0`
+		case "priority":
+			projection = `UPDATE tasks SET priority=? WHERE id=? AND purged=0`
+		case "start":
+			projection = `UPDATE tasks SET start=? WHERE id=? AND purged=0`
+		case "due":
+			projection = `UPDATE tasks SET due=? WHERE id=? AND purged=0`
+		case "remind":
+			projection = `UPDATE tasks SET remind=? WHERE id=? AND purged=0`
+		case "repeat":
+			projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
+		case "deleted":
+			projection = `UPDATE tasks SET deleted=? WHERE id=? AND purged=0`
+		case "project":
+			projection = `UPDATE tasks SET project=? WHERE id=? AND purged=0`
+		case "list":
+			projection = `UPDATE tasks SET list_id=coalesce(?1,'inbox') WHERE id=?2 AND purged=0`
+		case "pos":
+			projection = `UPDATE tasks SET pos=coalesce(?,'') WHERE id=? AND purged=0`
+		case "parent":
+			projection = `UPDATE tasks SET parent_id=?1,eff_parent=(SELECT id FROM tasks WHERE id=?1 AND id!=?2),
 			parent_stamp=(SELECT stamp FROM fields WHERE kind='task' AND id=?2 AND field='parent') WHERE id=?2 AND purged=0`
-	case "log_of":
-		projection = `UPDATE tasks SET log_of=? WHERE id=? AND purged=0`
-	case "today_sort", "today_order_current", "today_order_overdue":
-		kind = "list" // Today order, like occurrence undo, is register-only.
-	case "undo":
-	case "done", "wont":
-	default:
-		if !isTag {
-			return edit, errors.New("unsupported task field")
+		case "log_of":
+			projection = `UPDATE tasks SET log_of=? WHERE id=? AND purged=0`
+		case "undo":
+		case "done", "wont":
+		default:
+			if !isTag {
+				return edit, errors.New("unsupported task field")
+			}
 		}
 	}
 	var schema, derived, device, last string
@@ -159,7 +168,7 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expected st
 	if !hlc.Valid("000000000000-0000-"+device) || (last != "" && !hlc.Valid(last)) {
 		return edit, errors.New("invalid stored clock")
 	}
-	edit.id, edit.field, edit.before = id, field, "null"
+	edit.kind, edit.id, edit.field, edit.before = kind, id, field, "null"
 	err := tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind=? AND id=? AND field=?`, kind, id, field).Scan(&edit.before, &edit.previousStamp)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return taskEdit{}, err

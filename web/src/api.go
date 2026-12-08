@@ -303,6 +303,37 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
+			case "renameList":
+				var id, name string
+				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 || json.Unmarshal(fields["value"], &name) != nil {
+					apiError(w, 400, "invalid list id or name")
+					return
+				}
+				switch err := renameList(r.Context(), db, id, name, time.Now()); {
+				case errors.Is(err, errListName):
+					apiError(w, 400, err.Error())
+				case errors.Is(err, sql.ErrNoRows):
+					apiError(w, 404, "list not found")
+				case err != nil:
+					apiError(w, 500, "could not rename list")
+				default:
+					apiJSON(w, 200, map[string]bool{"ok": true})
+				}
+			case "createList":
+				var name string
+				if json.Unmarshal(fields["name"], &name) != nil {
+					apiError(w, 400, "missing name")
+					return
+				}
+				list, err := createList(r.Context(), db, name, time.Now())
+				switch {
+				case errors.Is(err, errListName):
+					apiError(w, 400, err.Error())
+				case err != nil:
+					apiError(w, 500, "could not create list")
+				default:
+					apiJSON(w, 200, list)
+				}
 			case "addSubtask", "quickAdd", "createProject":
 				var target, text string
 				var task store.OpenTask
@@ -371,26 +402,26 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 						apiError(w, 400, "a tag is longer than 196 bytes")
 						return
 					}
-					edit, err = writeField(r.Context(), db, id, field, strconv.FormatBool(op == "addTag"), "", time.Now())
+					edit, err = writeField(r.Context(), db, "task", id, field, strconv.FormatBool(op == "addTag"), "", time.Now())
 				} else if op == "delete" || op == "restore" {
 					field = "deleted"
-					edit, err = writeField(r.Context(), db, id, field, strconv.FormatBool(op == "delete"), "", time.Now())
+					edit, err = writeField(r.Context(), db, "task", id, field, strconv.FormatBool(op == "delete"), "", time.Now())
 				} else if field == "repeat" {
 					value := string(fields["value"])
 					if value == "" {
 						value = "null"
 					}
-					edit, err = writeField(r.Context(), db, id, field, value, "", time.Now())
+					edit, err = writeField(r.Context(), db, "task", id, field, value, "", time.Now())
 				} else if field == "project" {
 					var project bool
 					_ = json.Unmarshal(fields["value"], &project)
-					edit, err = writeField(r.Context(), db, id, field, strconv.FormatBool(project), "", time.Now())
+					edit, err = writeField(r.Context(), db, "task", id, field, strconv.FormatBool(project), "", time.Now())
 				} else if field == "priority" {
 					var priority int64
 					if json.Unmarshal(fields["value"], &priority) != nil || priority < 1 || priority > 3 {
 						priority = 0
 					}
-					edit, err = writeField(r.Context(), db, id, field, strconv.FormatInt(priority, 10), "", time.Now())
+					edit, err = writeField(r.Context(), db, "task", id, field, strconv.FormatInt(priority, 10), "", time.Now())
 				} else {
 					var text string
 					if err := json.Unmarshal(fields["value"], &text); err != nil && field == "title" {
@@ -430,7 +461,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					apiError(w, 400, "value")
 					return
 				}
-				if _, err := writeField(r.Context(), db, "inbox", "today_sort", strconv.Quote(mode), "", time.Now()); err != nil {
+				if _, err := writeField(r.Context(), db, "list", "inbox", "today_sort", strconv.Quote(mode), "", time.Now()); err != nil {
 					apiError(w, 500, "could not change Today sort")
 					return
 				}

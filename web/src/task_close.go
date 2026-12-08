@@ -104,7 +104,7 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 	}
 	edits := make([]taskEdit, 0, len(targets))
 	for _, target := range targets {
-		edit, err := writeFieldTx(ctx, tx, target.id, "done", moment, "", now)
+		edit, err := writeFieldTx(ctx, tx, "task", target.id, "done", moment, "", now)
 		if err != nil {
 			return task, nil, err
 		}
@@ -114,7 +114,7 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 			if op == "wontDo" {
 				wont = moment
 			}
-			edit, err := writeFieldTx(ctx, tx, target.id, "wont", wont, "", now)
+			edit, err := writeFieldTx(ctx, tx, "task", target.id, "wont", wont, "", now)
 			if err != nil {
 				return task, nil, err
 			}
@@ -161,13 +161,13 @@ func undoTaskEdits(ctx context.Context, db *sql.DB, edits []taskEdit, now time.T
 				return nil, err
 			}
 			if step.deleteOnUndo {
-				if _, err := writeFieldTx(ctx, tx, step.id, "deleted", "true", "", now); err != nil {
+				if _, err := writeFieldTx(ctx, tx, "task", step.id, "deleted", "true", "", now); err != nil {
 					return nil, err
 				}
 			}
 			continue
 		}
-		edit, err := writeFieldTx(ctx, tx, step.id, step.field, step.before, step.written, now)
+		edit, err := writeFieldTx(ctx, tx, step.kind, step.id, step.field, step.before, step.written, now)
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errNestedProject) || errors.Is(err, errProjectHasTasks) || errors.Is(err, errMoveCycle) {
 			return nil, nil
 		}

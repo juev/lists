@@ -72,7 +72,7 @@ func advanceOccurrence(ctx context.Context, tx *sql.Tx, task store.OpenTask, fro
 		if err != nil {
 			return err
 		}
-		edit, err := writeFieldTx(ctx, tx, target, field, string(value), "", now)
+		edit, err := writeFieldTx(ctx, tx, "task", target, field, string(value), "", now)
 		if err != nil {
 			return fmt.Errorf("write occurrence %s: %w", field, err)
 		}

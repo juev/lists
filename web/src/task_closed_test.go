@@ -1119,6 +1119,115 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 		}
 	})
+	t.Run("create-list-matches-rust-and-appends", func(t *testing.T) {
+		want := callRust(map[string]any{"op": "createList", "name": "  Новый список  "})
+		r := httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"createList","name":"  Новый список  "}`))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("Go createList: HTTP %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var got map[string]any
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		id, ok := got["id"].(string)
+		if !ok || len(id) != 36 || id[14] != '7' || id == want["id"] {
+			t.Fatal("createList must create a distinct UUIDv7")
+		}
+		delete(want, "id")
+		delete(got, "id")
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("Go list %+v, Rust %+v", got, want)
+		}
+		request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/overview", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var data struct{ Lists []map[string]any }
+		if err := json.NewDecoder(response.Body).Decode(&data); err != nil || response.StatusCode != 200 || len(data.Lists) == 0 || data.Lists[len(data.Lists)-1]["id"] != id {
+			t.Fatalf("Rust did not read the appended Go list: %v", err)
+		}
+		var fields int
+		if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM fields WHERE kind='list' AND id=? AND field IN ('name','pos') AND dirty=1`, id).Scan(&fields); err != nil || fields != 2 {
+			t.Fatalf("new list needs two dirty registers, got %d: %v", fields, err)
+		}
+	})
+	t.Run("create-list-rolls-back-on-projection-error", func(t *testing.T) {
+		if _, err := db.ExecContext(t.Context(), `CREATE TRIGGER reject_list_pos BEFORE UPDATE OF pos ON lists
+			BEGIN SELECT raise(ABORT,'fixture: reject list position'); END`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_list_pos`); err != nil {
+				t.Error(err)
+			}
+		})
+		readCounts := func() [2]int {
+			t.Helper()
+			var counts [2]int
+			if err := db.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM lists),(SELECT count(*) FROM fields)`).Scan(&counts[0], &counts[1]); err != nil {
+				t.Fatal(err)
+			}
+			return counts
+		}
+		before := readCounts()
+		r := httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"createList","name":"Rollback fixture"}`))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 500 || readCounts() != before {
+			t.Fatalf("failed position write must not leave the list or registers: HTTP %d", w.Code)
+		}
+	})
+	t.Run("rename-list-is-readable-by-rust", func(t *testing.T) {
+		id := callRust(map[string]any{"op": "createList", "name": "Old name"})["id"]
+		for _, tc := range []struct {
+			id     any
+			name   string
+			status int
+		}{{id, "  Новый список  ", 200}, {id, "  ", 400}, {"missing-list", "Other", 404}} {
+			body, err := json.Marshal(map[string]any{"op": "renameList", "id": tc.id, "value": tc.name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("Go renameList: HTTP %d, want %d: %s", w.Code, tc.status, w.Body.String())
+			}
+		}
+		request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/overview", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var data struct{ Lists []map[string]any }
+		if err := json.NewDecoder(response.Body).Decode(&data); err != nil || response.StatusCode != 200 {
+			t.Fatalf("Rust overview: HTTP %d: %v", response.StatusCode, err)
+		}
+		for _, item := range data.Lists {
+			if item["id"] == id && item["name"] == "Новый список" {
+				return
+			}
+		}
+		t.Fatal("Rust did not read the trimmed name written by Go")
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)

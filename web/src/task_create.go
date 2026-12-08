@@ -124,20 +124,27 @@ func createProject(ctx context.Context, db *sql.DB, title, scope string, now tim
 	return insertTask(ctx, tx, title, list, taskPosition(last, ""), "", []newTaskField{{"project", true}}, now)
 }
 
-func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string, extra []newTaskField, now time.Time) (store.OpenTask, []taskEdit, error) {
-	if title == "" {
-		return store.OpenTask{}, nil, errInvalidTitle
-	}
+func newID(now time.Time) (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return store.OpenTask{}, nil, err
+		return "", err
 	}
 	var timestamp [8]byte
 	binary.BigEndian.PutUint64(timestamp[:], uint64(now.UnixMilli()))
 	copy(raw[:6], timestamp[2:])
 	raw[6] = raw[6]&0x0f | 0x70
 	raw[8] = raw[8]&0x3f | 0x80
-	id := formatTaskID(raw[:])
+	return formatTaskID(raw[:]), nil
+}
+
+func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string, extra []newTaskField, now time.Time) (store.OpenTask, []taskEdit, error) {
+	if title == "" {
+		return store.OpenTask{}, nil, errInvalidTitle
+	}
+	id, err := newID(now)
+	if err != nil {
+		return store.OpenTask{}, nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(id) VALUES(?)`, id); err != nil {
 		return store.OpenTask{}, nil, err
 	}
@@ -151,7 +158,7 @@ func insertTask(ctx context.Context, tx *sql.Tx, title, list, pos, parent string
 		if err != nil {
 			return store.OpenTask{}, nil, err
 		}
-		edit, err := writeFieldTx(ctx, tx, id, field.key, string(value), "", now)
+		edit, err := writeFieldTx(ctx, tx, "task", id, field.key, string(value), "", now)
 		if err != nil {
 			return store.OpenTask{}, nil, err
 		}

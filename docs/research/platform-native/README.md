@@ -200,6 +200,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Go saves the Today sort setting for manual, due, start and priority modes;
   Rust reads each of them back. It refuses title sort without changing the
   stored setting until a compatible Unicode comparator is available.
+- Go creates and renames lists using the same stamped name and position
+  registers as Rust. Rust sees the appended list and the trimmed name;
+  a failed position write rolls back both the new list and its registers.
 
 From the repository root, after building the Rust example as above:
 

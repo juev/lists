@@ -59,7 +59,7 @@ func moveTodayTasks(ctx context.Context, db *sql.DB, group string, ids []string,
 		return taskEdit{}, nil
 	}
 	value, _ := json.Marshal(order)
-	edit, err := writeFieldTx(ctx, tx, "inbox", "today_order_"+group, string(value), "", now)
+	edit, err := writeFieldTx(ctx, tx, "list", "inbox", "today_order_"+group, string(value), "", now)
 	if err != nil {
 		return taskEdit{}, err
 	}
