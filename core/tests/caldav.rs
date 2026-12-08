@@ -1622,6 +1622,14 @@ fn read_go_round_trip_fixture() {
     assert_eq!(edited.due.as_deref(), Some("2099-01-31T18:30"));
     assert_eq!(edited.remind.as_deref(), Some("2099-01-31T17:00"));
     assert_eq!(edited.notes, "Concurrent CalDAV edit");
+    let list = d
+        .lists()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.name == "Go list & <calendar>")
+        .unwrap();
+    assert_eq!(list.color, "#00AAFF");
+    assert_eq!(list.sort, SortMode::Priority);
 }
 
 /// The same exchange against a real server, which the test server only imitates:

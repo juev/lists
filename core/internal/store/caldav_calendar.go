@@ -4,13 +4,56 @@ import (
 	"context"
 	"crypto/sha1"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 
 	"github.com/juev/lists/core/internal/caldav"
 	"github.com/juev/lists/core/internal/ordering"
 )
+
+func createCalDAVCalendar(ctx context.Context, db *sql.DB, address, user, password, home, id string) (string, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	fields, err := loadFields(ctx, tx, "list", id)
+	if err != nil {
+		return "", err
+	}
+	if len(fields) == 0 || fields.flag("deleted") {
+		return "", sql.ErrNoRows
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	regs, err := calDAVRegisters(fields)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(regs)
+	if err != nil {
+		return "", err
+	}
+	state := base64.StdEncoding.EncodeToString(raw)
+	slug, name := id, fields.text("name")
+	if id == "inbox" {
+		slug, name = "lists-inbox", "Inbox"
+	}
+	href, err := caldav.CreateCalendar(ctx, address, user, password, home, slug, name, calDAVColor(fields.text("color")), state)
+	if err != nil {
+		return "", err
+	}
+	err = writeTransaction(ctx, db, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO caldav_calendars(href,list_id,sent) VALUES(?,?,?)
+			ON CONFLICT(href) DO UPDATE SET list_id=excluded.list_id,sent=excluded.sent`, href, id, state)
+		return err
+	})
+	return href, err
+}
 
 func mergeCalDAVCalendar(ctx context.Context, db *sql.DB, remote caldav.Calendar, now time.Time) (string, error) {
 	id := calDAVListID(remote.Href)

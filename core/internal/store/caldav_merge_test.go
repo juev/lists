@@ -29,7 +29,7 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	db, _, now := undoFixture(t)
 	ctx := t.Context()
 	user, pass := os.Getenv("LISTS_CALDAV_USER"), os.Getenv("LISTS_CALDAV_PASSWORD")
-	_, calendars, err := caldav.Discover(ctx, address, user, pass)
+	home, calendars, err := caldav.Discover(ctx, address, user, pass)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,6 +165,29 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	}
 	if _, err := caldav.PutObject(ctx, address, user, pass, inbox+created+".ics", "", newBody); err != nil {
 		t.Fatalf("conditional create: %v", err)
+	}
+	list, _, err := CreateList(ctx, db, "Go list & <calendar>", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetListField(ctx, db, list, "color", "#00AAFF", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetListField(ctx, db, list, "sort", "priority", now); err != nil {
+		t.Fatal(err)
+	}
+	href, err = createCalDAVCalendar(ctx, db, address, user, pass, home, list)
+	if err != nil || href != home+list+"/" {
+		t.Fatalf("Go calendar was not created at its list ID: %q (%v)", href, err)
+	}
+	_, refreshed, err := caldav.Discover(ctx, address, user, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(refreshed, func(c caldav.Calendar) bool {
+		return c.Href == href && c.Name == "Go list & <calendar>" && c.Color == "#00AAFF" && c.State != ""
+	}) {
+		t.Fatal("Radicale did not retain the Go calendar properties")
 	}
 }
 
