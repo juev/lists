@@ -8,29 +8,29 @@ import (
 )
 
 type OpenTask struct {
-	ID             string   `json:"id"`
-	ListID         string   `json:"list"`
-	ParentID       *string  `json:"parent"`
-	ParentTitle    *string  `json:"parentTitle"`
-	Title          string   `json:"title"`
-	Notes          string   `json:"notes"`
-	Start          *string  `json:"start"`
-	Due            *string  `json:"due"`
-	EffectiveStart *string  `json:"effectiveStart"`
-	EffectiveDue   *string  `json:"effectiveDue"`
-	Priority       int64    `json:"priority"`
-	Tags           []string `json:"tags"`
-	Repeat         *repeat  `json:"repeat"`
-	Remind         *string  `json:"remind"`
-	Done           *string  `json:"done"`
-	Wont           bool     `json:"wont"`
-	Deleted        bool     `json:"deleted"`
-	Log            bool     `json:"log"`
-	Undoable       bool     `json:"undoable"`
-	Project        bool     `json:"project"`
-	Subtasks       uint32   `json:"subtasks"`
-	SubtasksDone   uint32   `json:"subtasksDone"`
-	Attachments    uint32   `json:"attachments"`
+	ID             string      `json:"id"`
+	ListID         string      `json:"list"`
+	ParentID       *string     `json:"parent"`
+	ParentTitle    *string     `json:"parentTitle"`
+	Title          string      `json:"title"`
+	Notes          string      `json:"notes"`
+	Start          *string     `json:"start"`
+	Due            *string     `json:"due"`
+	EffectiveStart *string     `json:"effectiveStart"`
+	EffectiveDue   *string     `json:"effectiveDue"`
+	Priority       int64       `json:"priority"`
+	Tags           []string    `json:"tags"`
+	Repeat         *RepeatRule `json:"repeat"`
+	Remind         *string     `json:"remind"`
+	Done           *string     `json:"done"`
+	Wont           bool        `json:"wont"`
+	Deleted        bool        `json:"deleted"`
+	Log            bool        `json:"log"`
+	Undoable       bool        `json:"undoable"`
+	Project        bool        `json:"project"`
+	Subtasks       uint32      `json:"subtasks"`
+	SubtasksDone   uint32      `json:"subtasksDone"`
+	Attachments    uint32      `json:"attachments"`
 }
 
 func (t OpenTask) DueText() string {
@@ -40,7 +40,7 @@ func (t OpenTask) DueText() string {
 	return *t.Due
 }
 
-type repeat struct {
+type RepeatRule struct {
 	Freq       string   `json:"freq"`
 	Interval   *uint32  `json:"interval"`
 	Weekdays   []uint32 `json:"weekdays,omitempty"`
@@ -126,7 +126,7 @@ func queryTasks(ctx context.Context, db taskQuerier, tail string, args ...any) (
 			task.Tags = strings.Split(tags.String, "\x1f")
 		}
 		if rule.Valid {
-			var r repeat
+			var r RepeatRule
 			if err := json.Unmarshal([]byte(rule.String), &r); err == nil && r.Interval != nil {
 				switch r.Freq {
 				case "daily", "weekly", "monthly", "yearly":

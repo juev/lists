@@ -147,6 +147,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   Rust reads back independent Cyrillic and Greek tags, including final sigma;
   the fixture rejects multiword additions and names beyond the register's
   byte limit, and restores an individually removed tag.
+- The Go call endpoint saves, clears and undoes recurrence rules. The Rust API
+  reads back a monthly rule anchored on the original 31st, an interval raised
+  from zero to one, and a weekly rule with weekdays and a remaining count.
+  This does not exercise completing or advancing a recurring task in Go.
 
 From the repository root, after building the Rust example as above:
 

@@ -291,7 +291,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
-			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind", "addTag", "removeTag":
+			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind", "setRepeat", "addTag", "removeTag":
 				field := strings.ToLower(strings.TrimPrefix(op, "set"))
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil {
@@ -317,6 +317,12 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 						return
 					}
 					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatBool(op == "addTag"), "", time.Now())
+				} else if field == "repeat" {
+					value := string(fields["value"])
+					if value == "" {
+						value = "null"
+					}
+					edit, err = writeTaskField(r.Context(), db, id, field, value, "", time.Now())
 				} else if field == "priority" {
 					var priority int64
 					if json.Unmarshal(fields["value"], &priority) != nil || priority < 1 || priority > 3 {
@@ -332,7 +338,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					edit, err = editTaskText(r.Context(), db, id, field, text, time.Now())
 				}
 				switch {
-				case errors.Is(err, errInvalidTaskID), errors.Is(err, errInvalidTitle), errors.Is(err, errInvalidMoment), errors.Is(err, errSubtaskField):
+				case errors.Is(err, errInvalidTaskID), errors.Is(err, errInvalidTitle), errors.Is(err, errInvalidMoment), errors.Is(err, errInvalidRepeat), errors.Is(err, errSubtaskField):
 					apiError(w, 400, err.Error())
 				case errors.Is(err, sql.ErrNoRows):
 					apiError(w, 404, "task "+id)

@@ -178,4 +178,29 @@ func TestTaskEditsUndoPerSession(t *testing.T) {
 	read("tags", []any{"тег"})
 	undo(a, 1)
 	read("tags", []any{})
+
+	post(a, "setDue", "2024-01-31T09:05", true, 200)
+	post(a, "setRepeat", map[string]any{"freq": "monthly", "interval": 0}, true, 200)
+	monthly := map[string]any{"freq": "monthly", "interval": float64(1), "monthday": float64(31), "from_done": false}
+	read("repeat", monthly)
+	for _, invalid := range []any{
+		map[string]any{"freq": "weekly"},
+		map[string]any{"freq": "invalid", "interval": 1},
+		map[string]any{"freq": "weekly", "interval": 1, "weekdays": []any{nil}},
+		map[string]any{"freq": "weekly", "interval": 1, "from_done": nil},
+	} {
+		post(a, "setRepeat", invalid, true, 400)
+		read("repeat", monthly)
+	}
+	weekly := map[string]any{"freq": "weekly", "interval": float64(2), "weekdays": []any{float64(1), float64(5)}, "count": float64(3), "from_done": true}
+	post(a, "setRepeat", weekly, true, 200)
+	read("repeat", weekly)
+	undo(a, 1)
+	read("repeat", monthly)
+	post(a, "setRepeat", nil, true, 200)
+	read("repeat", nil)
+	undo(a, 1)
+	read("repeat", monthly)
+	undo(a, 1)
+	read("repeat", nil)
 }

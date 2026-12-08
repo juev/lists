@@ -26,10 +26,10 @@ var taskMoment = regexp.MustCompile(`^([+-]?)` + momentPadding + `([0-9]{1,4})-`
 	momentPadding + `([0-9]{1,2})-` + momentPadding + `([0-9]{1,2})` +
 	`(?:T` + momentPadding + `([0-9]{1,2}):` + momentPadding + `([0-9]{1,2}))?$`)
 
-func validTaskMoment(text string) bool {
+func taskMomentDay(text string) uint32 {
 	parts := taskMoment.FindStringSubmatch(text)
 	if parts == nil || (parts[5] == "" && len(text) != 10) {
-		return false
+		return 0
 	}
 	year, _ := strconv.Atoi(parts[1] + parts[2])
 	month, _ := strconv.Atoi(parts[3])
@@ -37,7 +37,10 @@ func validTaskMoment(text string) bool {
 	hour, _ := strconv.Atoi(parts[5])
 	minute, _ := strconv.Atoi(parts[6])
 	y, m, d := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC).Date()
-	return y == year && int(m) == month && d == day && hour < 24 && minute < 60
+	if y != year || int(m) != month || d != day || hour >= 24 || minute >= 60 {
+		return 0
+	}
+	return uint32(day)
 }
 
 type taskEdit struct {
@@ -61,7 +64,7 @@ func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now t
 		if text == "" {
 			return writeTaskField(ctx, db, id, field, "null", "", now)
 		}
-		if !validTaskMoment(text) {
+		if taskMomentDay(text) == 0 {
 			return taskEdit{}, errInvalidMoment
 		}
 	}
@@ -89,6 +92,8 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		projection = `UPDATE tasks SET due=? WHERE id=? AND purged=0`
 	case "remind":
 		projection = `UPDATE tasks SET remind=? WHERE id=? AND purged=0`
+	case "repeat":
+		projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
 	default:
 		if !isTag {
 			return edit, errors.New("unsupported task field")
@@ -128,11 +133,17 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
 			return edit, err
 		}
-		if subtask {
+		if subtask && !(field == "repeat" && value == "null") {
 			if expected != "" {
 				return taskEdit{}, nil
 			}
 			return edit, errSubtaskField
+		}
+	}
+	if field == "repeat" && value != "null" && expected == "" {
+		value, err = normalizeRepeat(ctx, tx, id, value)
+		if err != nil {
+			return edit, err
 		}
 	}
 	clock := hlc.New(device, last)
@@ -166,7 +177,11 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 
 func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, value string) error {
 	var projected any
-	if field == "priority" {
+	if field == "repeat" {
+		if value != "null" {
+			projected = value
+		}
+	} else if field == "priority" {
 		var n int64
 		if err := json.Unmarshal([]byte(value), &n); err != nil {
 			return err
