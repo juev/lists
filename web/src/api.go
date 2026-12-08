@@ -418,6 +418,28 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					pushEdit(cookie.Value, []taskEdit{edit})
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
+			case "moveToList":
+				var id, list string
+				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
+					apiError(w, 400, errInvalidTaskID.Error())
+					return
+				}
+				if json.Unmarshal(fields["list"], &list) != nil || list == "" {
+					apiError(w, 400, "missing list")
+					return
+				}
+				edits, err := moveToList(r.Context(), db, id, list, time.Now())
+				switch {
+				case errors.Is(err, errMoveSubtask):
+					apiError(w, 400, err.Error())
+				case errors.Is(err, sql.ErrNoRows):
+					apiError(w, 404, "move target not found")
+				case err != nil:
+					apiError(w, 500, "could not move task")
+				default:
+					pushEdit(cookie.Value, edits)
+					apiJSON(w, 200, map[string]bool{"ok": true})
+				}
 			case "complete", "wontDo", "reopen", "undoClose":
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {

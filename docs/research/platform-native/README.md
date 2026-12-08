@@ -184,6 +184,11 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   full tasks to. The R32 guard refuses to turn it back while it has tasks,
   including trashed children, and applies to session undo as well. Undo
   restores the project mark when the project is empty.
+- Go `moveToList` appends a task to the destination list and recomputes the
+  effective list of its descendants in the same transaction. Rust reads both
+  the moved subtree and the restored subtree after session undo. Undo can
+  restore a former project parent but refuses if it is no longer a project,
+  to avoid demoting the task to a title-only subtask.
 
 From the repository root, after building the Rust example as above:
 

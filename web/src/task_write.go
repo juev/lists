@@ -127,14 +127,12 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 	case "project":
 		projection = `UPDATE tasks SET project=? WHERE id=? AND purged=0`
 	case "list":
-		projection = `UPDATE tasks SET list_id=coalesce(?1,'inbox'),eff_list=coalesce((SELECT id FROM lists WHERE id=?1 AND deleted=0),'inbox') WHERE id=?2 AND purged=0`
+		projection = `UPDATE tasks SET list_id=coalesce(?1,'inbox') WHERE id=?2 AND purged=0`
 	case "pos":
 		projection = `UPDATE tasks SET pos=coalesce(?,'') WHERE id=? AND purged=0`
 	case "parent":
-		projection = `UPDATE tasks SET parent_id=?1,eff_parent=?1,
-			parent_stamp=(SELECT stamp FROM fields WHERE kind='task' AND id=?2 AND field='parent'),
-			eff_list=(SELECT eff_list FROM tasks WHERE id=?1),eff_deleted=(SELECT eff_deleted FROM tasks WHERE id=?1)
-			WHERE id=?2 AND purged=0`
+		projection = `UPDATE tasks SET parent_id=?1,eff_parent=(SELECT id FROM tasks WHERE id=?1 AND id!=?2),
+			parent_stamp=(SELECT stamp FROM fields WHERE kind='task' AND id=?2 AND field='parent') WHERE id=?2 AND purged=0`
 	case "log_of":
 		projection = `UPDATE tasks SET log_of=? WHERE id=? AND purged=0`
 	case "undo": // Occurrence metadata has no projected column.
@@ -165,6 +163,13 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 	}
 	if expected != "" && edit.previousStamp != expected {
 		return taskEdit{}, nil
+	}
+	if field == "parent" && expected != "" && value != "null" {
+		// Restoring a former project as an ordinary parent would demote the task to a subtask.
+		var project bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=json_extract(?,'$') AND project=1 AND purged=0)`, value).Scan(&project); err != nil || !project {
+			return taskEdit{}, err
+		}
 	}
 	if field == "project" {
 		var nested, hasTasks bool
@@ -243,6 +248,17 @@ func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, va
 		}
 		projected = text
 	}
+	if field == "parent" && projected != nil {
+		var cycle bool
+		if err := tx.QueryRowContext(ctx, `WITH RECURSIVE ancestors(id) AS (
+			SELECT ?1 UNION SELECT t.eff_parent FROM tasks t JOIN ancestors a ON t.id=a.id WHERE t.eff_parent IS NOT NULL
+		) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?2)`, projected, id).Scan(&cycle); err != nil {
+			return err
+		}
+		if cycle {
+			return errMoveCycle
+		}
+	}
 	updated, err := tx.ExecContext(ctx, projection, projected, id)
 	if err != nil {
 		return err
@@ -254,14 +270,15 @@ func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, va
 	if count != 1 {
 		return sql.ErrNoRows
 	}
-	if field == "deleted" {
-		// Parent links do not change, so only this subtree's visibility needs recomputing.
-		_, err := tx.ExecContext(ctx, `WITH RECURSIVE subtree(id,gone) AS (
-			SELECT t.id, t.deleted OR t.purged OR coalesce(p.eff_deleted,0)
-			FROM tasks t LEFT JOIN tasks p ON p.id=t.eff_parent WHERE t.id=?
+	if field == "deleted" || field == "parent" || field == "list" {
+		_, err := tx.ExecContext(ctx, `WITH RECURSIVE subtree(id,list,gone) AS (
+			SELECT t.id, coalesce(p.eff_list,l.id,'inbox'), t.deleted OR t.purged OR coalesce(p.eff_deleted,0)
+			FROM tasks t LEFT JOIN tasks p ON p.id=t.eff_parent
+			LEFT JOIN lists l ON l.id=t.list_id AND l.deleted=0 WHERE t.id=?
 			UNION
-			SELECT t.id, t.deleted OR t.purged OR s.gone FROM tasks t JOIN subtree s ON t.eff_parent=s.id
-		) UPDATE tasks SET eff_deleted=s.gone FROM subtree s WHERE tasks.id=s.id AND tasks.eff_deleted!=s.gone`, id)
+			SELECT t.id, s.list, t.deleted OR t.purged OR s.gone FROM tasks t JOIN subtree s ON t.eff_parent=s.id
+		) UPDATE tasks SET eff_list=s.list,eff_deleted=s.gone FROM subtree s
+		WHERE tasks.id=s.id AND (tasks.eff_list!=s.list OR tasks.eff_deleted!=s.gone)`, id)
 		return err
 	}
 	return nil

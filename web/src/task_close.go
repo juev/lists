@@ -168,7 +168,7 @@ func undoTaskEdits(ctx context.Context, db *sql.DB, edits []taskEdit, now time.T
 			continue
 		}
 		edit, err := writeTaskFieldTx(ctx, tx, step.id, step.field, step.before, step.written, now)
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errNestedProject) || errors.Is(err, errProjectHasTasks) {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errNestedProject) || errors.Is(err, errProjectHasTasks) || errors.Is(err, errMoveCycle) {
 			return nil, nil
 		}
 		if err != nil || edit.written == "" {
