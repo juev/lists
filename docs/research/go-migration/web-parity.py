@@ -28,17 +28,17 @@ with ExitStack() as stack:
                    ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value''')
     db.close()
 
-    def serve(binary, folder=None, password=None, write=False):
+    def serve(binary, folder=None, password=None, write=False, store=data):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             addr = f'127.0.0.1:{sock.getsockname()[1]}'
-        env = {'TZ': 'UTC', 'TMPDIR': str(scratch), 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
+        env = {'TZ': 'UTC', 'TMPDIR': str(scratch), 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(store), 'LISTS_SYNC': 'off'}
         if folder is not None:
             env.update(LISTS_SYNC='folder', LISTS_SYNC_PATH=str(folder))
         if password is not None:
             env.update(LISTS_WEB_PASSWORD=password, LISTS_WEB_URL='https://lists.example.org')
         if binary == go:
-            env['LISTS_GO_PREVIEW_DATA'] = str(data)
+            env['LISTS_GO_PREVIEW_DATA'] = str(store)
             if write:
                 env['LISTS_GO_PREVIEW_WRITE'] = '1'
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL)
@@ -49,6 +49,8 @@ with ExitStack() as stack:
             proc.wait(timeout=5)
         stack.callback(stop)
         for _ in range(25):
+            if proc.poll() is not None:
+                break
             if subprocess.run([binary, 'healthcheck'], env=env, capture_output=True).returncode == 0:
                 return addr, stop
             time.sleep(.1)
@@ -57,6 +59,57 @@ with ExitStack() as stack:
     def read(addr, path):
         with urllib.request.urlopen(f'http://{addr}{path}', timeout=3) as reply:
             return reply.status, [reply.headers.get_all(key) for key in headers], reply.read()
+
+    fresh = scratch / 'fresh'
+    fresh.mkdir(mode=0o700)
+    _, stop_fresh = serve(go, password=uuid.uuid4().hex, write=True, store=fresh)
+    stop_fresh()
+    with closing(sqlite3.connect(f'file:{fresh}/lists.sqlite?mode=ro', uri=True)) as db:
+        assert db.execute('PRAGMA journal_mode').fetchone() == ('wal',)
+        assert db.execute('SELECT id FROM lists').fetchall() == [('inbox',)]
+        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() == ('2',)
+    fresh_rust, stop_fresh_rust = serve(rust, store=fresh)
+    assert json.loads(read(fresh_rust, '/api/tasks?scope=inbox')[2]) == []
+    stop_fresh_rust()
+    print('PASS: Go initializes a private empty volume; Rust reopens the WAL database and reads Inbox')
+
+    legacy = scratch / 'legacy'
+    shutil.copytree(demo_fixture, legacy)
+    with closing(sqlite3.connect(legacy / 'lists.sqlite')) as db:
+        device = db.execute("SELECT value FROM meta WHERE key='device'").fetchone()
+        db.executescript("UPDATE meta SET value='0' WHERE key='schema_version'; "
+                         "DELETE FROM meta WHERE key='derived_version'; DROP TABLE tasks")
+    password = uuid.uuid4().hex
+    blocked = legacy / 'backups'
+    blocked.write_bytes(b'not a backup directory')
+    refused = subprocess.run([go], capture_output=True, timeout=5, env={
+        'LISTS_WEB_LISTEN': '127.0.0.1:0', 'LISTS_GO_PREVIEW_DATA': str(legacy),
+        'LISTS_GO_PREVIEW_WRITE': '1', 'LISTS_WEB_PASSWORD': password})
+    assert refused.returncode != 0 and b'backup before migration' in refused.stderr, refused.stderr
+    with closing(sqlite3.connect(legacy / 'lists.sqlite')) as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() == ('0',)
+        assert db.execute("SELECT count(*) FROM sqlite_schema WHERE name='tasks'").fetchone() == (0,)
+    blocked.unlink()
+    _, stop_legacy = serve(go, password=password, write=True, store=legacy)
+    stop_legacy()
+    with closing(sqlite3.connect(legacy / 'lists.sqlite')) as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() == ('2',), 'legacy startup did not migrate before readiness'
+        assert db.execute("SELECT value FROM meta WHERE key='device'").fetchone() == device
+        assert db.execute('SELECT count(*) FROM tasks').fetchone()[0] > 0
+    backups = list((legacy / 'backups').glob('*.listsbackup'))
+    assert len(backups) == 1, backups
+    _, stop_legacy = serve(go, password=password, write=True, store=legacy)
+    stop_legacy()
+    assert list((legacy / 'backups').glob('*.listsbackup')) == backups
+    restored_store = scratch / 'restored-legacy'
+    subprocess.run([go_cli, restored_store, 'init'], check=True, timeout=5)
+    subprocess.run([go_cli, restored_store, 'restore-backup', backups[0]], check=True, timeout=5)
+    restored_addr, stop_restored = serve(rust, store=restored_store)
+    legacy_addr, stop_migrated = serve(rust, store=legacy)
+    assert json.loads(read(restored_addr, '/api/tasks?scope=all')[2]) == json.loads(read(legacy_addr, '/api/tasks?scope=all')[2])
+    stop_restored()
+    stop_migrated()
+    print('PASS: startup upgrades legacy projections before readiness, backs up once, and Rust reads the restored tasks')
 
     old, stop_old = serve(rust)
     new, stop_new = serve(go)

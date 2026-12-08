@@ -289,6 +289,27 @@ func serve(addr string) error {
 		mode := "ro"
 		if write {
 			mode = "rw"
+			info, err := root.Lstat("lists.sqlite")
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				if err := core.InitializeDatabase(context.Background(), data, time.Now()); err != nil {
+					return err
+				}
+			case err != nil:
+				return err
+			case !info.Mode().IsRegular():
+				return errors.New("the Lists database must be a regular file")
+			}
+		}
+		db, err = core.OpenDatabase(data, mode)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if write {
+			if err := core.MigrateDatabase(context.Background(), db, root, time.Now()); err != nil {
+				return err
+			}
 			auth.tokens, err = openTokens(root)
 			if err != nil {
 				return err
@@ -303,13 +324,7 @@ func serve(addr string) error {
 					break
 				}
 			}
-		}
-		db, err = core.OpenDatabase(data, mode)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		if err := db.Ping(); err != nil {
+		} else if err := db.Ping(); err != nil {
 			return err
 		}
 	}

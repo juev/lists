@@ -190,6 +190,8 @@ The authenticated write preview can manage Web Push subscriptions and send an on
 
 The writable Go server checks for due notifications every 30 seconds. The Rust `due-notifications` example and Go return the same ordered window, including explicit reminder precedence, timed and all-day due dates, duplicate leads, archive exclusion, summary count, and the exact start/end boundaries. A separate fixture drives the Go worker at fixed instants after Berlin's clock change: it uses the current IANA offset instead of the saved summer offset, sends the task at its due minute once, and does not send a task already due before the first tick. Delivery to a real browser push service remains unverified.
 
+Before listening, the authenticated writable preview initializes an empty private data directory or runs the same migration as `lists-go migrate` on an existing database. The live fixture starts on an empty volume, checks WAL and Inbox with Rust, and upgrades a legacy fixture with missing projections. When backing up the old schema is blocked, startup fails before serving and leaves the old schema intact. A repeated startup creates no new backup, and Rust reads the same task projection from the migrated database and the restored archive. The read-only preview does not initialize or migrate.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |
@@ -207,6 +209,8 @@ LISTS_WEB_LISTEN=127.0.0.1:8080 "$scratch/lists-web-preview" healthcheck
 CGO_ENABLED=0 go build -o "$scratch/lists-go" ./core/cmd/lists-go
 python3 docs/research/go-migration/web-parity.py /path/to/rust/lists-web "$scratch/lists-web-preview" /path/to/demo-data "$scratch/lists-go"
 ```
+
+To build and smoke-test the Linux Go artifact without publishing it, run `bash docs/research/go-migration/check-go-image.sh "$scratch/lists-web-preview"` on a Docker host of the matching architecture. It starts a nonroot scratch image with a read-only root, creates a fresh volume, uploads an attachment after password login, and checks the task and bytes after replacing the container with a new one on the same volume. It uses Docker's init and host networking with the existing loopback listener; this is not a replacement for the Rust Compose deployment, and the root `Dockerfile` remains unchanged. The migration workflow runs this check without a registry push.
 
 ## Reproduce the first checkpoint
 

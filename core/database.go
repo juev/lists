@@ -19,6 +19,14 @@ import (
 	"golang.org/x/text/language"
 )
 
+func InitializeDatabase(ctx context.Context, dir string, now time.Time) error {
+	return store.Initialize(ctx, dir, now)
+}
+
+func MigrateDatabase(ctx context.Context, db *sql.DB, root *os.Root, now time.Time) error {
+	return store.Migrate(ctx, db, root, now)
+}
+
 func OpenDatabase(dir, mode string) (*sql.DB, error) {
 	if mode != "ro" && mode != "rw" {
 		return nil, errors.New("invalid database mode")

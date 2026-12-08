@@ -53,6 +53,8 @@ jobs:
           go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/go-web" ./web/src
           go build -o "$RUNNER_TEMP/lists-go" ./core/cmd/lists-go
           python3 docs/research/go-migration/web-parity.py "$CARGO_TARGET_DIR/release/lists-web" "$RUNNER_TEMP/go-web" "$RUNNER_TEMP/data" "$RUNNER_TEMP/lists-go"
+      - name: Run the experimental Go OCI image
+        run: bash docs/research/go-migration/check-go-image.sh "$RUNNER_TEMP/go-web"
   macos:
     name: macOS Lists debug app
     runs-on: macos-latest
