@@ -217,6 +217,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   transactional projections. Rust reads the generated filter and applies
   its conditions, sees updated name and date window, and no longer sees it
   after deletion. Invalid criteria are refused without changing the filter.
+- Go empties Trash and clears Completed with durable purge registers in a
+  single transaction. Rust sees both views cleared; a blocked write rolls
+  back the entire purge. A Completed cutoff excludes tasks finished on that
+  day, and an invalid cutoff never falls back to deleting everything.
 
 From the repository root, after building the Rust example as above:
 

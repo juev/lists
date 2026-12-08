@@ -36,12 +36,13 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	ctx, base := rustTaskServer(t, dir)
 	client := http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
-	callRust := func(action map[string]any) map[string]any {
+	callRustAt := func(t *testing.T, base string, action map[string]any) map[string]any {
+		t.Helper()
 		body, err := json.Marshal(action)
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := http.NewRequestWithContext(ctx, "POST", base+"/api/call", bytes.NewReader(body))
+		r, err := http.NewRequestWithContext(t.Context(), "POST", base+"/api/call", bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,6 +61,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		}
 		return data
 	}
+	callRust := func(action map[string]any) map[string]any { return callRustAt(t, base, action) }
 	list, ok := callRust(map[string]any{"op": "createList", "name": "Fixture"})["id"].(string)
 	if !ok || list == "" {
 		t.Fatal("Rust did not create the list")
@@ -1307,7 +1309,9 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 		}
 		checkTree(true)
-		callRust(map[string]any{"op": "restore", "id": root})
+		// Reopen the legacy writer so it seeds its clock from the Go tombstones.
+		_, reopened := rustTaskServer(t, dir)
+		callRustAt(t, reopened, map[string]any{"op": "restore", "id": root})
 		checkTree(false)
 		var unrelatedDeleted bool
 		if err := db.QueryRowContext(ctx, `SELECT eff_deleted FROM tasks WHERE id=?`, inbox).Scan(&unrelatedDeleted); err != nil || unrelatedDeleted {
@@ -1498,6 +1502,113 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		defer res.Body.Close()
 		if res.StatusCode != 404 {
 			t.Fatalf("Rust sees deleted filter: HTTP %d", res.StatusCode)
+		}
+	})
+	t.Run("empty-trash-persists-root-tombstones", func(t *testing.T) {
+		root := callRust(map[string]any{"op": "quickAdd", "scope": "inbox", "text": "Disposable trash fixture"})["id"].(string)
+		child := callRust(map[string]any{"op": "addSubtask", "parent": root, "title": "Inherited trash"})["id"].(string)
+		callRust(map[string]any{"op": "delete", "id": root})
+		other := callRust(map[string]any{"op": "quickAdd", "scope": "inbox", "text": "Second trash fixture"})["id"].(string)
+		explicit := callRust(map[string]any{"op": "addSubtask", "parent": other, "title": "Explicit trash"})["id"].(string)
+		callRust(map[string]any{"op": "delete", "id": explicit})
+		var want int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM tasks WHERE deleted=1 AND purged=0`).Scan(&want); err != nil || want == 0 {
+			t.Fatalf("trash fixture not ready: %v", err)
+		}
+		call := func() *httptest.ResponseRecorder {
+			r := httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"emptyTrash"}`))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			return w
+		}
+		if want < 2 {
+			t.Fatal("rollback fixture requires at least two trash roots")
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TRIGGER refuse_second_purge BEFORE UPDATE OF purged ON tasks
+			WHEN NEW.purged=1 AND EXISTS(SELECT 1 FROM tasks WHERE purged=1)
+			BEGIN SELECT RAISE(ABORT,'purge refused'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if w := call(); w.Code != 500 {
+			t.Fatalf("blocked purge: HTTP %d, want 500", w.Code)
+		}
+		var remaining, written int
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM tasks WHERE deleted=1 AND purged=0),
+			(SELECT count(*) FROM fields WHERE field='purged' AND dirty=1)`).Scan(&remaining, &written); err != nil || remaining != want || written != 0 {
+			t.Fatalf("partial purge: remaining=%d, registers=%d: %v", remaining, written, err)
+		}
+		if _, err := db.ExecContext(ctx, `DROP TRIGGER refuse_second_purge`); err != nil {
+			t.Fatal(err)
+		}
+		w := call()
+		var got struct{ Removed int }
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil || w.Code != 200 || got.Removed != want {
+			t.Fatalf("emptyTrash: HTTP %d, removed %d want %d: %v", w.Code, got.Removed, want, err)
+		}
+		var rootPurged, childGone, dirty bool
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT purged FROM tasks WHERE id=?1), (SELECT eff_deleted FROM tasks WHERE id=?2),
+			EXISTS(SELECT 1 FROM fields WHERE kind='task' AND id=?1 AND field='purged' AND value='true' AND dirty=1)`, root, child).Scan(&rootPurged, &childGone, &dirty); err != nil || !rootPurged || !childGone || !dirty {
+			t.Fatalf("root tombstone or inherited deletion missing: %v", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", base+"/api/tasks?scope=trash", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var trash []map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&trash); err != nil || res.StatusCode != 200 || len(trash) != 0 {
+			t.Fatalf("Rust trash: HTTP %d, %v, %v", res.StatusCode, trash, err)
+		}
+	})
+	t.Run("clear-completed-honors-exclusive-cutoff", func(t *testing.T) {
+		root := callRust(map[string]any{"op": "quickAdd", "scope": "inbox", "text": "Disposable completed fixture"})["id"].(string)
+		callRust(map[string]any{"op": "complete", "id": root})
+		var day string
+		if err := db.QueryRowContext(ctx, `SELECT substr(done,1,10) FROM tasks WHERE id=?`, root).Scan(&day); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			before any
+			code   int
+			purge  bool
+		}{
+			{"", 400, false}, {42, 400, false}, {"2098-02-30", 400, false}, {day, 200, false}, {"9999-12-31", 200, true},
+		} {
+			body, err := json.Marshal(map[string]any{"op": "clearCompleted", "before": tc.before})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != tc.code {
+				t.Fatalf("clearCompleted(%v): HTTP %d want %d: %s", tc.before, w.Code, tc.code, w.Body.String())
+			}
+			var gone, trash bool
+			if err := db.QueryRowContext(ctx, `SELECT purged,deleted FROM tasks WHERE id=?`, root).Scan(&gone, &trash); err != nil || gone != tc.purge || trash {
+				t.Fatalf("cutoff %v: purged=%v trash=%v: %v", tc.before, gone, trash, err)
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", base+"/api/tasks?scope=completed", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var rows []map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&rows); err != nil || res.StatusCode != 200 || len(rows) != 0 {
+			t.Fatalf("Rust completed: HTTP %d, %v, %v", res.StatusCode, rows, err)
 		}
 	})
 	t.Run("overview-configured-sync", func(t *testing.T) {

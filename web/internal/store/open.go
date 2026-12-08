@@ -57,14 +57,17 @@ func OpenTasks(ctx context.Context, db *sql.DB) ([]OpenTask, error) {
 	return queryTasks(ctx, db, allTaskTail, "", "", "", "")
 }
 
+const CompletedPredicate = `t.eff_deleted=0 AND t.done IS NOT NULL AND (t.eff_parent IS NULL OR t.log_of IS NOT NULL)`
+const TrashPredicate = `t.deleted=1 AND t.purged=0`
+
 func CompletedTasks(ctx context.Context, db *sql.DB, wontOnly bool) ([]OpenTask, error) {
-	return queryTasks(ctx, db, `WHERE t.eff_deleted=0 AND t.done IS NOT NULL AND (t.eff_parent IS NULL OR t.log_of IS NOT NULL)
+	return queryTasks(ctx, db, `WHERE `+CompletedPredicate+`
 		AND (NOT ?1 OR t.wont=1)
 		ORDER BY t.done DESC, t.id`, wontOnly)
 }
 
 func TrashTasks(ctx context.Context, db *sql.DB) ([]OpenTask, error) {
-	return queryTasks(ctx, db, `WHERE t.deleted=1 AND t.purged=0 ORDER BY t.title, t.id`)
+	return queryTasks(ctx, db, `WHERE `+TrashPredicate+` ORDER BY t.title, t.id`)
 }
 
 type taskQuerier interface {

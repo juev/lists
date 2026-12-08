@@ -386,6 +386,31 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					return
 				}
 				apiJSON(w, 200, map[string]string{"id": id})
+			case "emptyTrash", "clearCompleted":
+				predicate := store.TrashPredicate
+				var args []any
+				if op == "clearCompleted" {
+					predicate = store.CompletedPredicate
+					if raw := fields["before"]; len(raw) != 0 && string(raw) != "null" {
+						var before string
+						if json.Unmarshal(raw, &before) != nil || len(before) != len(time.DateOnly) {
+							apiError(w, 400, "invalid cutoff date")
+							return
+						}
+						if _, err := time.Parse(time.DateOnly, before); err != nil {
+							apiError(w, 400, "invalid cutoff date")
+							return
+						}
+						predicate += ` AND substr(t.done,1,10) < ?`
+						args = []any{before}
+					}
+				}
+				removed, err := purgeTasks(r.Context(), db, time.Now(), predicate, args...)
+				if err != nil {
+					apiError(w, 500, "could not purge tasks")
+					return
+				}
+				apiJSON(w, 200, map[string]int{"removed": removed})
 			case "deleteFilter":
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {

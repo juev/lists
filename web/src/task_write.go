@@ -160,6 +160,8 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 			projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
 		case "deleted":
 			projection = `UPDATE tasks SET deleted=? WHERE id=? AND purged=0`
+		case "purged":
+			projection = `UPDATE tasks SET purged=? WHERE id=? AND purged=0`
 		case "project":
 			projection = `UPDATE tasks SET project=? WHERE id=? AND purged=0`
 		case "list":
@@ -221,7 +223,7 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 		if strings.TrimSpace(value) != "true" && hasTasks {
 			return edit, errProjectHasTasks
 		}
-	} else if kind == "task" && field != "title" && field != "deleted" && field != "done" && field != "wont" {
+	} else if kind == "task" && field != "title" && field != "deleted" && field != "purged" && field != "done" && field != "wont" {
 		var subtask bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
@@ -266,7 +268,7 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 
 func projectField(ctx context.Context, tx *sql.Tx, kind, field, projection, id, value string) error {
 	var projected any
-	if field == "deleted" || field == "project" || field == "show_done" {
+	if field == "deleted" || field == "purged" || field == "project" || field == "show_done" {
 		projected = strings.TrimSpace(value) == "true"
 	} else if field == "repeat" || field == "spec" {
 		if value != "null" {
@@ -307,7 +309,7 @@ func projectField(ctx context.Context, tx *sql.Tx, kind, field, projection, id, 
 	if count != 1 {
 		return sql.ErrNoRows
 	}
-	if kind == "task" && (field == "deleted" || field == "parent" || field == "list") {
+	if kind == "task" && (field == "deleted" || field == "purged" || field == "parent" || field == "list") {
 		_, err := tx.ExecContext(ctx, `WITH RECURSIVE subtree(id,list,gone) AS (
 			SELECT t.id, coalesce(p.eff_list,l.id,'inbox'), t.deleted OR t.purged OR coalesce(p.eff_deleted,0)
 			FROM tasks t LEFT JOIN tasks p ON p.id=t.eff_parent
