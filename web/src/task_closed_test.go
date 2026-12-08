@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -70,6 +71,8 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	if !ok || child == "" {
 		t.Fatal("Rust did not create the project task")
 	}
+	subtask := callRust(map[string]any{"op": "addSubtask", "parent": original, "title": "МОЛОКО"})["id"]
+	callRust(map[string]any{"op": "addSubtask", "parent": original, "title": "ХЛЕБ"})
 	for _, action := range []map[string]any{
 		{"op": "setKeepDone", "value": 0},
 		{"op": "complete", "id": completed},
@@ -82,6 +85,8 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"op": "setDue", "id": project, "value": "2000-01-01"},
 		{"op": "setStart", "id": inbox, "value": "2000-02-01"},
 		{"op": "setStart", "id": later, "value": "2000-03-01"},
+		{"op": "setNotes", "id": child, "value": "ΟΣ and İSTANBUL + 100%"},
+		{"op": "setNotes", "id": deleted, "value": "ΟΣ and İSTANBUL + 100%"},
 	} {
 		callRust(action)
 	}
@@ -108,6 +113,10 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"project:" + project, []string{child}},
 		{"today", []string{child, inbox, later}},
 		{"today-manual", []string{child, later, inbox}},
+		{"search:KEEP THIS TASK", []string{original}},
+		{"search:  молоко  ", []string{original}},
+		{"search:ος and i\u0307stanbul + 100%", []string{child}},
+		{"search:  ", nil},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
 			query := scope.name
@@ -116,7 +125,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 				callRust(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{later}})
 				query = "today"
 			}
-			path := "/api/tasks?scope=" + query
+			path := "/api/tasks?scope=" + url.QueryEscape(query)
 			r, err := http.NewRequestWithContext(ctx, "GET", base+path, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -149,6 +158,15 @@ func TestTaskScopesMatchRust(t *testing.T) {
 				if want[0]["id"] != child || want[0]["todayGroup"] != "overdue" || want[1]["id"] != scope.ids[1] ||
 					want[1]["todayGroup"] != "current" || want[2]["id"] != scope.ids[2] || want[2]["todayGroup"] != "current" {
 					t.Fatal("Rust fixture returned the wrong Today groups or order")
+				}
+			}
+			if strings.Contains(query, "молоко") {
+				found, ok := want[0]["found"].([]any)
+				if !ok || len(found) != 1 {
+					t.Fatal("Rust fixture did not include just the matching subtask")
+				}
+				if row, ok := found[0].(map[string]any); !ok || subtask == nil || row["id"] != subtask {
+					t.Fatal("Rust fixture returned the wrong subtask")
 				}
 			}
 			for _, id := range scope.ids {

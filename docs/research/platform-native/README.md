@@ -103,6 +103,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   a task within the current group in Rust and verifies that Go reads that order.
   Go writes to the manual order are not part of this check. Title ordering
   still returns a deliberate refusal.
+- Search (R22) matches the live Rust API on task titles, Unicode notes, blank
+  input, exclusion of deleted tasks, and a Cyrillic subtask returned under its
+  parent. It uses lowercase substring matching, not the unported title
+  collation. The fixture includes Greek final sigma and dotted capital I.
 
 From the repository root, after building the Rust example as above:
 

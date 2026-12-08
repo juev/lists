@@ -192,6 +192,8 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 					rows, err = store.ListTasks(r.Context(), db, now, id)
 				case "project":
 					rows, err = store.ProjectTasks(r.Context(), db, now, id)
+				case "search":
+					rows, err = store.SearchTasks(r.Context(), db, id)
 				default:
 					apiError(w, 400, "bad scope")
 					return
