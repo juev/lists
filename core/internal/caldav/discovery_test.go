@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,5 +109,83 @@ func TestDiscoverRadicale(t *testing.T) {
 	}
 	if _, _, err := Discover(t.Context(), base, user, "wrong-"+password); err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), password) {
 		t.Fatal("missing redacted authentication refusal")
+	}
+	for _, fixture := range []struct{ calendar, kind, details string }{
+		{"Tasks", "VTODO", "DUE;VALUE=DATE:20271209\r\n"},
+		{"Events", "VEVENT", "DTSTART:20271209T120000Z\r\n"},
+	} {
+		const item = "read%20back.ics"
+		href := home + fixture.calendar + "/"
+		body := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Lists test//EN\r\nBEGIN:" + fixture.kind +
+			"\r\nUID:discovery-fixture\r\nDTSTAMP:20271201T120000Z\r\nSUMMARY:Calendar fixture\r\n" + fixture.details +
+			"END:" + fixture.kind + "\r\nEND:VCALENDAR\r\n"
+		req, err := http.NewRequestWithContext(t.Context(), "PUT", strings.TrimSuffix(base, "/")+href+item, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth(user, password)
+		req.Header.Set("Content-Type", "text/calendar")
+		fixtureHTTP := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		res, err := fixtureHTTP.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 201 {
+			t.Fatalf("seeding %s: HTTP %d", fixture.kind, res.StatusCode)
+		}
+		objects, err := ListObjects(t.Context(), base, user, password, href)
+		if err != nil || len(objects) != 1 || objects[0].Href != href+item || objects[0].ETag == "" {
+			t.Fatalf("listing %s: %+v (%v)", fixture.kind, objects, err)
+		}
+		got, etag, err := GetObject(t.Context(), base, user, password, objects[0].Href)
+		if err != nil || etag != objects[0].ETag || !strings.Contains(got, "BEGIN:"+fixture.kind+"\r\n") || !strings.Contains(got, fixture.details) {
+			t.Fatalf("reading %s: ETag %q (%v)", fixture.kind, etag, err)
+		}
+		_, _, err = GetObject(t.Context(), base, user, password, href+"missing.ics")
+		if !os.IsNotExist(err) {
+			t.Fatalf("missing object in %s: %v", fixture.calendar, err)
+		}
+	}
+}
+
+func TestGetObjectRejectsOversizeAndInvalidText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad.ics":
+			w.Write([]byte{0xff})
+		case "/large.ics":
+			block := slices.Repeat([]byte{'x'}, 1<<20)
+			for range 33 {
+				if _, err := w.Write(block); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer server.Close()
+	for _, tc := range []struct{ path, problem string }{{"/bad.ics", "UTF-8"}, {"/large.ics", "size limit"}} {
+		got, _, err := GetObject(t.Context(), server.URL, "", "", tc.path)
+		if got != "" || err == nil || !strings.Contains(err.Error(), tc.problem) {
+			t.Fatalf("did not reject %s: length %d, %v", tc.path, len(got), err)
+		}
+	}
+}
+
+func TestListObjectsDoesNotTreatRefusedEntriesAsMissing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" || r.Header.Get("Depth") != "1" || r.URL.Path != "/cal/" {
+			t.Error("collection was not listed with depth-one PROPFIND")
+		}
+		w.WriteHeader(http.StatusMultiStatus)
+		fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/cal/visible.ics</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"visible"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/cal/forbidden.ics</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>
+</d:multistatus>`)
+	}))
+	defer server.Close()
+	got, err := ListObjects(t.Context(), server.URL, "", "", "/cal/")
+	if err == nil || len(got) != 0 {
+		t.Fatalf("incomplete listing was reported as success: %+v (%v)", got, err)
 	}
 }

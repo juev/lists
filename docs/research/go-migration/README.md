@@ -169,6 +169,8 @@ python3 docs/research/go-migration/caldav-oracle.py "$scratch/venv/bin/radicale"
 
 The read-only discovery code accepts an empty home, then finds the VTODO calendar but not the VEVENT-only calendar on a disposable authenticated Radicale 3.9.3 instance. A wrong password is reported as HTTP 401 without the credential. The normal Go test suite also covers principal indirection, successful versus forbidden property sets, a Unicode display name and calendar colour, and refusal to follow cross-origin links or redirects. This is the discovery part of C1/C26, not an implementation of task exchange, cached C18 discovery or a web settings route.
 
+The same Radicale fixture also checks the object read path. A depth-one `PROPFIND` lists object paths with ETags; `GET` returns the corresponding ETag and UTF-8 iCalendar body. The fixture reads both VTODO and VEVENT bytes, preserves an escaped object name and distinguishes HTTP 404 from an empty body. The unit suite rejects an incomplete listing instead of silently treating a refused entry as deleted, and checks the 32 MiB object limit and invalid UTF-8. No task materialization or write-back is wired to these reads.
+
 ## Rust artifact baseline
 
 APK and DMG are the actual files downloaded from the [non-publishing release rehearsal](https://github.com/juev/lists/actions/runs/47796655512) on the frozen SHA, not the sizes of GitHub's artifact ZIPs.

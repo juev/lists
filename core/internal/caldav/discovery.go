@@ -5,7 +5,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,16 +20,19 @@ type hrefProperty struct {
 }
 
 type response struct {
-	Href  string `xml:"DAV: href"`
-	Props []struct {
+	Href   string `xml:"DAV: href"`
+	Status string `xml:"DAV: status"`
+	Props  []struct {
 		Status string `xml:"DAV: status"`
 		Prop   struct {
 			Principal hrefProperty `xml:"DAV: current-user-principal"`
 			Home      hrefProperty `xml:"urn:ietf:params:xml:ns:caldav calendar-home-set"`
 			Name      string       `xml:"DAV: displayname"`
 			Color     string       `xml:"http://apple.com/ns/ical/ calendar-color"`
+			ETag      string       `xml:"DAV: getetag"`
 			Type      struct {
-				Calendar *struct{} `xml:"urn:ietf:params:xml:ns:caldav calendar"`
+				Collection *struct{} `xml:"DAV: collection"`
+				Calendar   *struct{} `xml:"urn:ietf:params:xml:ns:caldav calendar"`
 			} `xml:"DAV: resourcetype"`
 			Components []struct {
 				Name string `xml:"name,attr"`
@@ -42,58 +44,76 @@ type response struct {
 const discoverProps = `<d:current-user-principal/><c:calendar-home-set/>`
 const calendarProps = `<d:resourcetype/><d:displayname/><a:calendar-color/><c:supported-calendar-component-set/>`
 
-// Discover performs the read-only CalDAV settings check and returns VTODO collections.
-func Discover(ctx context.Context, address, user, password string) (string, []Calendar, error) {
+type davClient struct {
+	base           *url.URL
+	client         http.Client
+	user, password string
+}
+
+func openDAV(address, user, password string) (*davClient, error) {
 	base, err := url.Parse(strings.TrimSpace(address))
 	if err != nil || base.Hostname() == "" || (base.Scheme != "http" && base.Scheme != "https") || !safeReference(base) {
-		return "", nil, errors.New("expected a CalDAV HTTP(S) URL without credentials, query or fragment")
+		return nil, errors.New("expected a CalDAV HTTP(S) URL without credentials, query or fragment")
 	}
 	if base.Scheme == "http" && user != "" && !net.ParseIP(base.Hostname()).IsLoopback() && base.Hostname() != "localhost" {
-		return "", nil, errors.New("CalDAV credentials require HTTPS outside loopback")
+		return nil, errors.New("CalDAV credentials require HTTPS outside loopback")
 	}
 	asDirectory(base)
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	propfind := func(target *url.URL, depth, props string) ([]response, error) {
-		body := `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:prop>` + props + `</d:prop></d:propfind>`
-		req, err := http.NewRequestWithContext(ctx, "PROPFIND", target.String(), strings.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
+	return &davClient{base: base, client: client, user: user, password: password}, nil
+}
+
+func (c *davClient) request(ctx context.Context, method string, target *url.URL, depth, body string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	if depth != "" {
 		req.Header.Set("Depth", depth)
 		req.Header.Set("Content-Type", "application/xml; charset=utf-8")
-		if user != "" {
-			req.SetBasicAuth(user, password)
-		}
-		r, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer r.Body.Close()
-		if r.StatusCode != http.StatusMultiStatus {
-			return nil, fmt.Errorf("CalDAV PROPFIND: HTTP %d", r.StatusCode)
-		}
-		// shortcut: bound buffered discovery XML, stream it before supporting unusually large home collections.
-		const limit = 4 << 20
-		data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-		if err != nil {
-			return nil, err
-		}
-		if len(data) > limit {
-			return nil, errors.New("CalDAV discovery response exceeds size limit")
-		}
-		var doc struct {
-			XMLName   xml.Name   `xml:"DAV: multistatus"`
-			Responses []response `xml:"DAV: response"`
-		}
-		if err := xml.Unmarshal(data, &doc); err != nil {
-			return nil, fmt.Errorf("invalid CalDAV discovery response: %w", err)
-		}
-		return doc.Responses, nil
 	}
+	if c.user != "" {
+		req.SetBasicAuth(c.user, c.password)
+	}
+	return c.client.Do(req)
+}
+
+func (c *davClient) propfind(ctx context.Context, target *url.URL, depth, props string) ([]response, error) {
+	body := `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:prop>` + props + `</d:prop></d:propfind>`
+	r, err := c.request(ctx, "PROPFIND", target, depth, body)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != http.StatusMultiStatus {
+		return nil, fmt.Errorf("CalDAV PROPFIND: HTTP %d", r.StatusCode)
+	}
+	// shortcut: bound buffered PROPFIND XML, stream it before supporting unusually large collections.
+	data, err := readLimited(r.Body, 4<<20)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		XMLName   xml.Name   `xml:"DAV: multistatus"`
+		Responses []response `xml:"DAV: response"`
+	}
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("invalid CalDAV PROPFIND response: %w", err)
+	}
+	return doc.Responses, nil
+}
+
+// Discover performs the read-only CalDAV settings check and returns VTODO collections.
+func Discover(ctx context.Context, address, user, password string) (string, []Calendar, error) {
+	c, err := openDAV(address, user, password)
+	if err != nil {
+		return "", nil, err
+	}
+	base := c.base
 	findHome := func(target *url.URL) (home, principal string, err error) {
-		rows, err := propfind(target, "0", discoverProps)
+		rows, err := c.propfind(ctx, target, "0", discoverProps)
 		if err != nil {
 			return "", "", err
 		}
@@ -140,7 +160,7 @@ func Discover(ctx context.Context, address, user, password string) (string, []Ca
 			return "", nil, err
 		}
 	}
-	rows, err := propfind(collection, "1", calendarProps)
+	rows, err := c.propfind(ctx, collection, "1", calendarProps)
 	if err != nil {
 		return "", nil, err
 	}
@@ -193,12 +213,20 @@ func safeReference(u *url.URL) bool {
 }
 
 func directory(base *url.URL, href string) (*url.URL, error) {
+	u, err := reference(base, href)
+	if err != nil {
+		return nil, err
+	}
+	asDirectory(u)
+	return u, nil
+}
+
+func reference(base *url.URL, href string) (*url.URL, error) {
 	href = strings.TrimSpace(href)
 	u, err := base.Parse(href)
 	if err != nil || href == "" || !safeReference(u) || u.Scheme != base.Scheme || !strings.EqualFold(u.Host, base.Host) {
 		return nil, errors.New("invalid or cross-origin CalDAV href")
 	}
-	asDirectory(u)
 	return u, nil
 }
 
