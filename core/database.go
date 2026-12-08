@@ -35,6 +35,9 @@ func OpenDatabase(dir, mode string) (*sql.DB, error) {
 var ErrBadScope = errors.New("bad scope")
 var ErrTaskDate = store.ErrTaskDate
 var ErrSubtaskField = store.ErrSubtaskField
+var ErrTaskTag = store.ErrTaskTag
+var ErrTaskRepeat = store.ErrTaskRepeat
+var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
 
@@ -56,8 +59,24 @@ func SetTaskPriority(ctx context.Context, db *sql.DB, id string, priority int, n
 	return store.SetTaskPriority(ctx, db, id, priority, now)
 }
 
+func SetTaskTag(ctx context.Context, db *sql.DB, id, tag string, add bool, now time.Time) error {
+	return store.SetTaskTag(ctx, db, id, tag, add, now)
+}
+
+func SetTaskRepeat(ctx context.Context, db *sql.DB, id, raw string, now time.Time) error {
+	return store.SetTaskRepeat(ctx, db, id, raw, now)
+}
+
+func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, now time.Time) error {
+	return store.SetTaskDeleted(ctx, db, id, deleted, now)
+}
+
 func CompleteTask(ctx context.Context, db *sql.DB, id string, wont bool, now time.Time) (store.OpenTask, error) {
 	return store.CompleteTask(ctx, db, id, wont, now)
+}
+
+func UndoCloseTask(ctx context.Context, db *sql.DB, id string, now time.Time) error {
+	return store.UndoCloseTask(ctx, db, id, now)
 }
 
 func ReadOverview(ctx context.Context, db *sql.DB, root *os.Root, now time.Time) (map[string]any, error) {

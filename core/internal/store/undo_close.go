@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var ErrOccurrenceCannotReopen = errors.New("a completed occurrence cannot be reopened")
+
 // UndoCloseTask reopens an ordinary closure or restores a recorded occurrence.
 func UndoCloseTask(ctx context.Context, db *sql.DB, id string, now time.Time) error {
 	return writeTasks(ctx, db, now, func(tx *sql.Tx) ([]taskWrite, error) {
@@ -73,7 +75,7 @@ func undoOccurrence(ctx context.Context, tx *sql.Tx, id string) ([]taskWrite, er
 	}
 	var undo map[string]json.RawMessage
 	if !original.Valid || json.Unmarshal([]byte(payload.String), &undo) != nil || undo == nil {
-		return nil, errors.New("a completed occurrence cannot be reopened")
+		return nil, ErrOccurrenceCannotReopen
 	}
 	found, err := queryTasks(ctx, tx, `WHERE t.id=? AND t.purged=0`, original.String)
 	if err != nil || len(found) == 0 {

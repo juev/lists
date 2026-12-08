@@ -577,3 +577,49 @@ with ExitStack() as stack:
     assert edit('undo')[::2] == (200, {'changed': 1})
     assert rust_task(task_id) == before_task
     print('PASS: Go returns the advanced recurring task and Rust reads it before and after session undo')
+
+    task_id = go_mutation('add', 'inbox', 'Go HTTP tag fixture')
+    assert edit('addTag', task_id, value='#СРОЧНО')[::2] == (200, {'ok': True}), 'addTag'
+    assert rust_task(task_id)['tags'] == ['срочно']
+    assert edit('addTag', task_id, value='two words')[0] == 400
+    assert rust_task(task_id)['tags'] == ['срочно']
+    assert edit('removeTag', task_id, value='СРОЧНО')[::2] == (200, {'ok': True})
+    assert rust_task(task_id)['tags'] == []
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(task_id)['tags'] == ['срочно']
+    print('PASS: Go tag mutations normalize Unicode, reject invalid names, and undo is visible in Rust')
+
+    task_id = go_mutation('add', 'inbox', 'Go HTTP repeat fixture')
+    go_mutation('due', task_id, '2099-01-31')
+    rule = {'freq': 'monthly', 'interval': 1}
+    assert edit('setRepeat', task_id, value=rule)[::2] == (200, {'ok': True}), 'setRepeat'
+    anchored = rust_task(task_id)['repeat']
+    assert anchored['freq'] == 'monthly' and anchored['monthday'] == 31
+    assert edit('setRepeat', task_id, value='monthly')[0] == 400
+    assert rust_task(task_id)['repeat'] == anchored
+    assert edit('setRepeat', task_id, value=None)[0] == 200
+    assert rust_task(task_id)['repeat'] is None
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(task_id)['repeat'] == anchored
+    print('PASS: Go repeat edits preserve the monthly anchor and reject invalid rules; clear and undo are visible in Rust')
+
+    task_id = go_mutation('add', 'inbox', 'Go HTTP trash fixture')
+    baseline = rust_task(task_id)
+    assert edit('delete', task_id)[::2] == (200, {'ok': True}), 'delete to trash'
+    assert rust_task(task_id) == dict(baseline, deleted=True)
+    assert edit('restore', task_id)[::2] == (200, {'ok': True})
+    assert rust_task(task_id) == baseline
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(task_id) == dict(baseline, deleted=True)
+    print('PASS: Go soft delete, restore and undo preserve task data in Rust')
+
+    task_id = go_mutation('add', 'inbox', 'Go HTTP undo close fixture')
+    go_mutation('due', task_id, '2099-02-01')
+    go_mutation('repeat', task_id, '{"freq":"daily","interval":1}')
+    baseline = rust_task(task_id)
+    assert auth_request(old, '/api/call', json.dumps(dict(op='complete', id=task_id)).encode(),
+                        Cookie=rust_cookie, **{'X-Lists': '1'})[0] == 200
+    assert rust_task(task_id)['due'] == '2099-02-02'
+    assert edit('undoClose', task_id)[::2] == (200, {'ok': True}), 'undoClose of Rust recurrence'
+    assert rust_task(task_id) == baseline
+    print('PASS: Go HTTP undoClose restores the occurrence closed by the Rust server')

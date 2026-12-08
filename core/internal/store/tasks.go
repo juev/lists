@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -37,6 +38,8 @@ func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, no
 
 var ErrTaskDate = errors.New("invalid task date")
 var ErrSubtaskField = errors.New("a subtask has a title only")
+var ErrTaskTag = errors.New("invalid tag")
+var ErrTaskRepeat = errors.New("invalid repeat rule")
 
 func SetTaskDate(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
 	if field != "start" && field != "due" && field != "remind" {
@@ -91,7 +94,7 @@ func SetTaskTag(ctx context.Context, db *sql.DB, id, tag string, add bool, now t
 	}
 	field, err := registers.TagField(cleanTag(tag), add)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrTaskTag, err)
 	}
 	return setTaskField(ctx, db, id, field, add, now)
 }
@@ -102,7 +105,7 @@ func SetTaskRepeat(ctx context.Context, db *sql.DB, id, raw string, now time.Tim
 	}
 	var rule repeat
 	if err := json.Unmarshal([]byte(raw), &rule); err != nil || !validImportRepeat(&rule) {
-		return errors.New("invalid repeat rule")
+		return ErrTaskRepeat
 	}
 	*rule.Interval = max(1, *rule.Interval)
 	return writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
@@ -114,7 +117,7 @@ func SetTaskRepeat(ctx context.Context, db *sql.DB, id, raw string, now time.Tim
 			return nil, err
 		}
 		if subtask {
-			return nil, errors.New("a subtask has a title only")
+			return nil, ErrSubtaskField
 		}
 		if rule.Freq == "monthly" && rule.Monthday == nil && rule.Nth == nil && !rule.FromDone && len(anchor) >= len(dateLayout) {
 			if date, err := time.Parse(dateLayout, anchor[:len(dateLayout)]); err == nil {

@@ -64,10 +64,14 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		_ = json.Unmarshal(call.Value, &text)
 		var reply any = map[string]bool{"ok": true}
 		switch op {
-		case "setTitle":
+		case "setTitle", "addTag", "removeTag":
 			if text == nil {
 				authError(w, http.StatusBadRequest, "invalid: missing value")
 				return
+			}
+			if op != "setTitle" {
+				err = core.SetTaskTag(ctx, db, id, *text, op == "addTag", now)
+				break
 			}
 			if strings.TrimSpace(*text) == "" {
 				authError(w, http.StatusBadRequest, "invalid: title is empty")
@@ -84,8 +88,18 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 				priority = 0
 			}
 			err = core.SetTaskPriority(ctx, db, id, priority, now)
+		case "setRepeat":
+			raw := string(call.Value)
+			if raw == "null" {
+				raw = ""
+			}
+			err = core.SetTaskRepeat(ctx, db, id, raw, now)
 		case "complete", "wontDo":
 			reply, err = core.CompleteTask(ctx, db, id, op == "wontDo", now)
+		case "undoClose":
+			err = core.UndoCloseTask(ctx, db, id, now)
+		case "delete", "restore":
+			err = core.SetTaskDeleted(ctx, db, id, op == "delete", now)
 		default:
 			authError(w, http.StatusBadRequest, "invalid: unknown operation "+op)
 			return
@@ -95,7 +109,8 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			jsonReply(w, http.StatusOK, reply)
 		case errors.Is(err, sql.ErrNoRows):
 			authError(w, http.StatusNotFound, "not found: task "+id)
-		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField):
+		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField), errors.Is(err, core.ErrTaskTag),
+			errors.Is(err, core.ErrTaskRepeat), errors.Is(err, core.ErrOccurrenceCannotReopen):
 			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
 		default:
 			authError(w, http.StatusInternalServerError, "could not edit task")
