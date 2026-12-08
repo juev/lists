@@ -315,6 +315,75 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("Go detail differs from Rust\nGo: %#v\nRust: %#v", got, want)
 		}
+		files, ok := want["attachments"].([]any)
+		if !ok || len(files) != 1 {
+			t.Fatal("Rust detail did not include the uploaded attachment")
+		}
+		file, ok := files[0].(map[string]any)
+		attachment, _ := file["id"].(string)
+		if !ok || attachment == "" {
+			t.Fatal("Rust detail did not identify the uploaded attachment")
+		}
+		filePath := "/api/file?task=" + url.QueryEscape(original) + "&id=" + url.QueryEscape(attachment)
+		for _, check := range []struct {
+			path   string
+			cookie *http.Cookie
+			status int
+		}{
+			{filePath, nil, 401},
+			{"/api/file?task=" + url.QueryEscape(inbox) + "&id=" + url.QueryEscape(attachment), cookies[0], 404},
+		} {
+			r := httptest.NewRequest("GET", check.path, nil)
+			if check.cookie != nil {
+				r.AddCookie(check.cookie)
+			}
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != check.status {
+				t.Fatalf("Go file guard: HTTP %d, want %d", w.Code, check.status)
+			}
+		}
+		for _, tc := range []struct {
+			name, method, query, rangeHeader, body string
+			status                                 int
+		}{
+			{"download", "GET", "", "", "%PDF-1.4\n", 200},
+			{"partial preview", "GET", "&view=1", "bytes=0-3", "%PDF", 206},
+			{"head", "HEAD", "", "", "", 200},
+			{"unsatisfiable", "GET", "", "bytes=99-", "", 416},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r, err := http.NewRequestWithContext(ctx, tc.method, base+filePath+tc.query, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header.Set("Range", tc.rangeHeader)
+				res, err := client.Do(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				if res.StatusCode != tc.status {
+					t.Fatalf("Rust file: %s, want HTTP %d", res.Status, tc.status)
+				}
+				r = httptest.NewRequest(tc.method, filePath+tc.query, nil)
+				r.AddCookie(cookies[0])
+				r.Header.Set("Range", tc.rangeHeader)
+				w := httptest.NewRecorder()
+				goWeb.ServeHTTP(w, r)
+				if w.Code != tc.status {
+					t.Fatalf("Go file: HTTP %d, want %d", w.Code, tc.status)
+				}
+				for _, key := range []string{"Accept-Ranges", "Content-Range", "Content-Disposition", "Content-Type", "Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "Cache-Control"} {
+					if value := res.Header.Get(key); w.Header().Get(key) != value {
+						t.Errorf("%s = %q, Rust: %q", key, w.Header().Get(key), value)
+					}
+				}
+				if tc.status != 416 && w.Body.String() != tc.body {
+					t.Errorf("Go body = %q, want %q", w.Body.String(), tc.body)
+				}
+			})
+		}
 	})
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
 	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404, "filter:missing": 404} {

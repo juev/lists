@@ -121,7 +121,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - The authenticated task card matches Rust on a task with two subtasks, a local
   PDF, and a note with an emoji, bold text, a link and a table. The Go renderer
   reuses the earlier migration's Goldmark-based layout, emitting the existing
-  UTF-16 ranges rather than HTML. Go upload and download are not tested here.
+  UTF-16 ranges rather than HTML. Download matches Rust for a local PDF,
+  sandboxed range preview, HEAD, and unsatisfiable ranges. Go upload and
+  retrieval from sync storage are not ported here.
 
 From the repository root, after building the Rust example as above:
 
