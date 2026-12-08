@@ -23,7 +23,7 @@ func uploadAttachment(w http.ResponseWriter, r *http.Request, db *sql.DB, root *
 		authError(w, http.StatusUnauthorized, "login required")
 		return
 	}
-	if r.Header.Get("X-Lists") == "" {
+	if missingWriteMarker(r) {
 		authError(w, http.StatusBadRequest, "missing X-Lists header")
 		return
 	}

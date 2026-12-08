@@ -182,6 +182,8 @@ On the disposable fixture, `emptyTrash` purges exactly the entries in the Rust t
 
 `GET /api/export` is also available without write opt-in. The live comparison checks full and Inbox-only JSON values (apart from the generation minute), Markdown bytes, download names and cache headers. It verifies authentication and the existing missing-list distinction: JSON returns 404, Markdown returns an export with no lists.
 
+In the password-protected write preview, browser sessions can create, list and revoke API tokens. The one-time secret is not kept: the owner-only `api-tokens.json` uses the Rust format (including creation and last-use minutes). The live test verifies restart, Rust reading the file and authenticating the same token, read/write scopes, separate undo, denial on browser-only routes, immediate revocation and both rate limits. Use one server at a time for a given token file: its in-memory state is not coordinated between processes.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

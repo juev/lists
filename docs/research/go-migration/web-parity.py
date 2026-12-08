@@ -498,9 +498,9 @@ with ExitStack() as stack:
     assert auth_request(new, '/api/import', b'{}', **{'Cookie': cookie, 'X-Lists': '1'})[0] == 404
     assert auth_request(new, '/api/export?list=inbox', Cookie=cookie)[0] == 200
     stop_new()
-    new, _ = serve(go, password=login_phrase, write=True)
+    new, stop_new = serve(go, password=login_phrase, write=True)
     stop_old()
-    old, _ = serve(rust, password=login_phrase)
+    old, stop_old = serve(rust, password=login_phrase)
     assert auth_request(new, '/api/call', rename, **{'X-Lists': '1'})[::2] == (401, {'error': 'login required'})
 
     def signed_in(addr):
@@ -947,3 +947,85 @@ with ExitStack() as stack:
         assert auth_request(server, '/api/export?list=missing-list', Cookie=cookie)[::2] == (404, {'error': 'not found: list missing-list'})
     assert auth_request(new, '/api/export')[0] == 401
     print('PASS: Go and Rust return matching JSON/Markdown exports and download headers, with the same missing-list behavior')
+
+    token_request = json.dumps({'name': ' script ', 'scope': 'read'}).encode()
+    status, _, made = auth_request(new, '/api/tokens', token_request, **writes)
+    assert status == 200 and isinstance(made, dict), ('create API token', status)
+    assert made['scope'] == 'read' and made['name'] == 'script' and made['used'] is None
+    secret = made.pop('token')
+    assert secret.startswith('lists_') and len(secret) == 70
+    token_path = data / 'api-tokens.json'
+    saved = token_path.read_bytes()
+    assert secret.encode() not in saved and token_path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(saved) == {'tokens': [{**made, 'hash': hashlib.sha256(secret.encode()).hexdigest()}]}
+    assert auth_request(new, '/api/tokens', Cookie=importer)[::2] == (200, [made])
+    assert auth_request(new, '/api/tokens', token_request, Cookie=importer)[0] == 400
+    assert auth_request(new, '/api/tokens', token_request, **{'X-Lists': '1'})[0] == 401
+    assert auth_request(new, '/api/tokens', b'{"name":"a","scope":"admin"}', **writes)[0] == 400
+    assert auth_request(new, '/api/tokens', b'{"name":"a\\nb","scope":"read"}', **writes)[0] == 400
+    assert token_path.read_bytes() == saved
+    stop_old()
+    old, stop_old = serve(rust, password=login_phrase)
+    rust_cookie = signed_in(old)
+    assert auth_request(old, '/api/tokens', Cookie=rust_cookie)[::2] == (200, [made])
+    stop_new()
+    new, stop_new = serve(go, password=login_phrase, write=True)
+    importer = signed_in(new)
+    writes = {'Cookie': importer, 'X-Lists': '1'}
+    assert auth_request(new, '/api/tokens', Cookie=importer)[::2] == (200, [made])
+    revoke = json.dumps({'id': made['id']}).encode()
+    for known in (True, False):
+        assert auth_request(new, '/api/tokens/revoke', revoke, **writes)[::2] == (200, {'ok': True, 'known': known})
+    assert auth_request(new, '/api/tokens', Cookie=importer)[::2] == (200, [])
+    assert json.loads(token_path.read_bytes()) == {'tokens': []}
+    print('PASS: Go token management protects the one-time secret, survives restart, is readable in Rust and persists revocation')
+
+    def issue_token(scope):
+        params = json.dumps({'name': 'fixture ' + scope, 'scope': scope}).encode()
+        status, _, token = auth_request(new, '/api/tokens', params, **writes)
+        assert status == 200 and isinstance(token, dict)
+        return token['id'], {'Authorization': 'Bearer ' + token['token']}
+
+    reader_id, reader_auth = issue_token('read')
+    writer_id, writer_auth = issue_token('write')
+    assert auth_request(new, '/api/overview', **reader_auth)[0] == 200, 'Bearer read access'
+    op = json.dumps({'op': 'setTitle', 'id': item, 'value': 'Token title'}).encode()
+    assert auth_request(new, '/api/call', op, **reader_auth)[::2] == (403, {'error': 'this token may only read'})
+    assert auth_request(new, '/api/call', op, **writer_auth)[::2] == (200, {'ok': True})
+    assert rust_task()['title'] == 'Token title'
+    assert edit('undo')[::2] == (200, {'changed': 0})
+    assert auth_request(new, '/api/call', b'{"op":"undo"}', **writer_auth)[::2] == (200, {'changed': 1})
+    assert rust_task()['title'] == detail['task']['title']
+    for path, payload in (('/api/tokens', None), ('/api/tokens', token_request),
+                          ('/api/tokens/revoke', b'{}'), ('/api/logout', b'{}'), ('/api/notifications/subscribe', b'{}')):
+        assert auth_request(new, path, payload, **writer_auth)[::2] == (403, {'error': 'this needs a session of the web interface'})
+    current = auth_request(new, '/api/tokens', Cookie=importer)[2]
+    assert isinstance(current, list) and len(current) == 2 and all(isinstance(t['used'], str) for t in current)
+    stop_new()
+    stop_old()
+    old, stop_old = serve(rust, password=login_phrase)
+    assert auth_request(old, '/api/overview', **reader_auth)[0] == 200
+    assert auth_request(old, '/api/call', op, **reader_auth)[0] == 403
+    rust_cookie = signed_in(old)
+    status, _, rust_token = auth_request(old, '/api/tokens', token_request, **{'Cookie': rust_cookie, 'X-Lists': '1'})
+    assert status == 200 and isinstance(rust_token, dict)
+    stop_old()
+    new, stop_new = serve(go, password=login_phrase, write=True)
+    importer = signed_in(new)
+    writes = {'Cookie': importer, 'X-Lists': '1'}
+    assert auth_request(new, '/api/overview', Authorization='Bearer ' + rust_token['token'])[0] == 200
+    for _ in range(600):
+        assert auth_request(new, '/api/tasks?scope=list:missing-list', **reader_auth)[0] == 404
+    status, limited_headers, _ = auth_request(new, '/api/overview', **reader_auth)
+    assert status == 429 and 1 <= int(limited_headers['Retry-After']) <= 61
+    assert auth_request(new, '/api/overview', **writer_auth)[0] == 200
+    for token_id in (reader_id, writer_id, rust_token['id']):
+        revoke = json.dumps({'id': token_id}).encode()
+        assert auth_request(new, '/api/tokens/revoke', revoke, **writes)[::2] == (200, {'ok': True, 'known': True})
+    assert auth_request(new, '/api/overview', **writer_auth)[0] == 401
+    for _ in range(4):
+        assert auth_request(new, '/api/overview', **writer_auth)[0] == 401
+    status, limited_headers, _ = auth_request(new, '/api/overview', **writer_auth)
+    assert status == 429 and 1 <= int(limited_headers['Retry-After']) <= 61
+    assert auth_request(new, '/api/login', login)[0] == 429
+    print('PASS: Go Bearer scopes and undo are isolated, Rust accepts the stored token, and revocation and both rate limits work')

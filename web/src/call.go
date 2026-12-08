@@ -14,7 +14,7 @@ import (
 
 func writableCalls(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Values("X-Lists") == nil {
+		if missingWriteMarker(r) {
 			authError(w, http.StatusBadRequest, "missing X-Lists header")
 			return
 		}
@@ -23,7 +23,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			authError(w, http.StatusUnauthorized, "login required")
 			return
 		}
-		body, ok := readRequestBody(w, r)
+		body, ok := readRequestBody(w, r, maxRequestBody)
 		if !ok {
 			return
 		}

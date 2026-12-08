@@ -64,6 +64,11 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 		if write && auth.needsPassword {
 			auth.writeDB = db
 			routes.HandleFunc("POST /api/call", writableCalls(db))
+			if auth.tokens != nil {
+				routes.HandleFunc("GET /api/tokens", auth.tokens.manage)
+				routes.HandleFunc("POST /api/tokens", auth.tokens.manage)
+				routes.HandleFunc("POST /api/tokens/revoke", auth.tokens.manage)
+			}
 			if root != nil {
 				routes.HandleFunc("POST /api/upload", func(w http.ResponseWriter, r *http.Request) {
 					uploadAttachment(w, r, db, root)
@@ -130,12 +135,12 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 	})
 }
 
-func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	if r.ContentLength > maxRequestBody {
+func readRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	if r.ContentLength > limit {
 		authError(w, http.StatusRequestEntityTooLarge, "too large")
 		return nil, false
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -149,11 +154,11 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 }
 
 func importFile(w http.ResponseWriter, r *http.Request, db *sql.DB, root *os.Root) {
-	if r.Header.Values("X-Lists") == nil {
+	if missingWriteMarker(r) {
 		authError(w, http.StatusBadRequest, "missing X-Lists header")
 		return
 	}
-	body, ok := readRequestBody(w, r)
+	body, ok := readRequestBody(w, r, maxRequestBody)
 	if !ok {
 		return
 	}
@@ -277,6 +282,10 @@ func serve(addr string) error {
 		mode := "ro"
 		if write {
 			mode = "rw"
+			auth.tokens, err = openTokens(root)
+			if err != nil {
+				return err
+			}
 		}
 		db, err = core.OpenDatabase(data, mode)
 		if err != nil {

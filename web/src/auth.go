@@ -36,6 +36,7 @@ type previewAuth struct {
 	attempts              map[string][]time.Time
 	sessions              map[string]previewSession
 	writeDB               *sql.DB
+	tokens                *tokenRegistry
 }
 
 type previewSession struct {
@@ -44,6 +45,11 @@ type previewSession struct {
 }
 
 type sessionHistoryKey struct{}
+type tokenRequestKey struct{}
+
+func missingWriteMarker(r *http.Request) bool {
+	return r.Header.Values("X-Lists") == nil && r.Context().Value(tokenRequestKey{}) == nil
+}
 
 func newPreviewAuth(password string, secure bool) *previewAuth {
 	return &previewAuth{needsPassword: password != "", secure: secure, digest: sha256.Sum256([]byte(password)), attempts: map[string][]time.Time{}, sessions: map[string]previewSession{}}
@@ -72,8 +78,10 @@ func (a *previewAuth) guard(next http.Handler) http.HandlerFunc {
 			a.login(w, r)
 			return
 		}
-		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-			authError(w, http.StatusUnauthorized, "unknown or revoked token")
+		if secret, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			if request := a.bearer(w, r, strings.TrimSpace(secret)); request != nil {
+				next.ServeHTTP(w, request)
+			}
 			return
 		}
 		var token string
@@ -111,6 +119,72 @@ func (a *previewAuth) guard(next http.Handler) http.HandlerFunc {
 	}
 }
 
+func (a *previewAuth) bearer(w http.ResponseWriter, r *http.Request, secret string) *http.Request {
+	if a.tokens == nil {
+		authError(w, http.StatusUnauthorized, "unknown or revoked token")
+		return nil
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	times := recentAttempts(a.attempts[host], now)
+	if len(times) >= loginLimit {
+		replyLimited(w, loginWindow-now.Sub(times[0]), "too many requests")
+		return nil
+	}
+	caller, history, wait := a.tokens.use(secret, now, a.writeDB)
+	if caller.ID == "" {
+		a.noteLoginFailure(host, times, now)
+		authError(w, http.StatusUnauthorized, "unknown or revoked token")
+		return nil
+	}
+	if wait > 0 {
+		replyLimited(w, wait, "too many requests")
+		return nil
+	}
+	path := r.URL.Path
+	if path == "/api/logout" || strings.HasPrefix(path, "/api/tokens") || strings.HasPrefix(path, "/api/notifications") {
+		authError(w, http.StatusForbidden, "this needs a session of the web interface")
+		return nil
+	}
+	if caller.Scope == "read" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		authError(w, http.StatusForbidden, "this token may only read")
+		return nil
+	}
+	ctx := context.WithValue(r.Context(), tokenRequestKey{}, true)
+	if history != nil {
+		ctx = context.WithValue(ctx, sessionHistoryKey{}, history)
+	}
+	return r.WithContext(ctx)
+}
+
+func recentAttempts(times []time.Time, now time.Time) []time.Time {
+	for len(times) > 0 && now.Sub(times[0]) >= loginWindow {
+		times = times[1:]
+	}
+	return times
+}
+
+func replyLimited(w http.ResponseWriter, wait time.Duration, message string) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))
+	authError(w, http.StatusTooManyRequests, message)
+}
+
+func (a *previewAuth) noteLoginFailure(host string, times []time.Time, now time.Time) {
+	if len(a.attempts) >= maxAuthEntries && len(times) == 0 {
+		oldest := now
+		var key string
+		for ip, attempts := range a.attempts {
+			if last := attempts[len(attempts)-1]; last.Before(oldest) {
+				key, oldest = ip, last
+			}
+		}
+		delete(a.attempts, key)
+	}
+	a.attempts[host] = append(times, now)
+}
+
 func (a *previewAuth) login(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength > loginBodyLimit {
 		authError(w, http.StatusRequestEntityTooLarge, "too large")
@@ -133,13 +207,9 @@ func (a *previewAuth) login(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
-	times := a.attempts[host]
-	for len(times) > 0 && now.Sub(times[0]) >= loginWindow {
-		times = times[1:]
-	}
+	times := recentAttempts(a.attempts[host], now)
 	if len(times) >= loginLimit {
-		w.Header().Set("Retry-After", strconv.Itoa(int((loginWindow-now.Sub(times[0]))/time.Second)+1))
-		authError(w, http.StatusTooManyRequests, "too many failed logins")
+		replyLimited(w, loginWindow-now.Sub(times[0]), "too many failed logins")
 		return
 	}
 	if a.needsPassword {
@@ -148,17 +218,7 @@ func (a *previewAuth) login(w http.ResponseWriter, r *http.Request) {
 			received = sha256.Sum256([]byte(*given))
 		}
 		if subtle.ConstantTimeCompare(received[:], a.digest[:]) != 1 || !valid {
-			if len(a.attempts) >= maxAuthEntries && len(times) == 0 {
-				oldest := now
-				var key string
-				for ip, attempts := range a.attempts {
-					if last := attempts[len(attempts)-1]; last.Before(oldest) {
-						key, oldest = ip, last
-					}
-				}
-				delete(a.attempts, key)
-			}
-			a.attempts[host] = append(times, now)
+			a.noteLoginFailure(host, times, now)
 			authError(w, http.StatusUnauthorized, "wrong password")
 			return
 		}
