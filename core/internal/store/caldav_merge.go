@@ -166,7 +166,7 @@ func validCalDAVUID(id string) bool {
 	return registers.ValidKey(id) && !strings.ContainsFunc(id, unicode.IsControl)
 }
 
-// applyCalDAVTaskRegisters merges only the private task registers, not foreign edits or attachments.
+// applyCalDAVTaskRegisters applies the private state before comparing foreign properties.
 func applyCalDAVTaskRegisters(ctx context.Context, tx *sql.Tx, remote *caldav.RemoteTask) (int, error) {
 	if remote == nil || remote.State == nil {
 		return 0, nil
@@ -176,25 +176,39 @@ func applyCalDAVTaskRegisters(ctx context.Context, tx *sql.Tx, remote *caldav.Re
 		return 0, errors.New("invalid CalDAV task UID")
 	}
 	count := 0
-	for field, pair := range remote.State.Fields {
-		var stamp string
-		if err := json.Unmarshal(pair[1], &stamp); err != nil {
-			return 0, err
+	apply := func(kind, id string, fields caldav.TaskRegisters) error {
+		before := count
+		for field, pair := range fields {
+			var stamp string
+			if err := json.Unmarshal(pair[1], &stamp); err != nil {
+				return err
+			}
+			changed, err := registers.Apply(ctx, tx, registers.Change{Kind: kind, ID: id, Field: field, Value: pair[0], Stamp: stamp}, false)
+			if err != nil {
+				return err
+			}
+			if changed {
+				count++
+			}
 		}
-		changed, err := registers.Apply(ctx, tx, registers.Change{Kind: "task", ID: id, Field: field, Value: pair[0], Stamp: stamp}, false)
-		if err != nil {
-			return 0, err
+		if count != before {
+			return materializeEntity(ctx, tx, kind, id)
 		}
-		if changed {
-			count++
-		}
+		return nil
+	}
+	if err := apply("task", id, remote.State.Fields); err != nil {
+		return 0, err
 	}
 	if count != 0 {
-		if err := materializeEntity(ctx, tx, "task", id); err != nil {
-			return 0, err
-		}
 		if err := rebuildTree(ctx, tx); err != nil {
 			return 0, err
+		}
+	}
+	for id, fields := range remote.State.Attachments {
+		if validCalDAVUID(id) {
+			if err := apply("attachment", id, fields); err != nil {
+				return 0, err
+			}
 		}
 	}
 	return count, nil

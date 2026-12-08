@@ -1,14 +1,18 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"errors"
+	"os"
 	"time"
 
 	"github.com/juev/lists/core/internal/caldav"
 )
 
-func mergeCalDAVObject(ctx context.Context, db *sql.DB, list, calendar, href, etag, body string, now time.Time) (bool, error) {
+func mergeCalDAVObject(ctx context.Context, db *sql.DB, root *os.Root, list, calendar, href, etag, body string, now time.Time) (bool, error) {
 	parsed, err := caldav.ParseCalendar(body)
 	if err != nil {
 		return false, err
@@ -34,6 +38,9 @@ func mergeCalDAVObject(ctx context.Context, db *sql.DB, list, calendar, href, et
 		default:
 			return err
 		}
+		if err := saveCalDAVBlobs(root, caldav.AttachmentBlobs(parsed)); err != nil {
+			return err
+		}
 		if err := mergeCalDAVTaskFields(ctx, tx, list, remote, now); err != nil {
 			return err
 		}
@@ -44,4 +51,34 @@ func mergeCalDAVObject(ctx context.Context, db *sql.DB, list, calendar, href, et
 		return err
 	})
 	return applied && err == nil, err
+}
+
+func saveCalDAVBlobs(root *os.Root, data map[string][]byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if root == nil {
+		return errors.New("missing local blob store for CalDAV attachment")
+	}
+	blobs, err := root.OpenRoot("blobs")
+	if err != nil {
+		return err
+	}
+	defer blobs.Close()
+	for digest, body := range data {
+		part := ".caldav-" + rand.Text() + ".part"
+		size, actual, err := stageAttachmentBlob(blobs, part, bytes.NewReader(body), uint64(len(body)))
+		if err != nil {
+			return err
+		}
+		if actual == digest {
+			err = publishAttachmentBlob(blobs, part, digest, size)
+		} else {
+			err = errors.New("CalDAV attachment does not match its digest")
+		}
+		if err := errors.Join(err, blobs.Remove(part)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

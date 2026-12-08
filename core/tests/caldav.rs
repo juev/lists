@@ -1591,6 +1591,11 @@ fn seed_go_round_trip_fixture() {
         })
         .unwrap();
     d.set_remind(task.id, Some("2099-01-31T17:00".into())).unwrap();
+    let attached = add(&d, "Rust CalDAV attachment fixture");
+    let file = d.dir().join("radicale-attachment.txt");
+    std::fs::write(&file, b"Rust CalDAV attachment bytes").unwrap();
+    d.add_attachment(attached.id, file.to_string_lossy().into_owned(), None)
+        .unwrap();
     d.sync_now().unwrap();
 }
 
@@ -1602,8 +1607,14 @@ fn read_go_round_trip_fixture() {
     let d = real_device();
     d.sync_now().unwrap();
     let tasks = d.tasks(Scope::Inbox).unwrap();
-    assert_eq!(tasks.len(), 2);
-    assert!(tasks.iter().any(|t| t.title == "Created in Go"));
+    assert_eq!(tasks.len(), 3);
+    let created = tasks.iter().find(|t| t.title == "Created in Go").unwrap();
+    let files = d.attachments(created.id.clone()).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(files[0].local_path.as_ref().unwrap()).unwrap(),
+        "Go CalDAV attachment bytes"
+    );
     let edited = tasks.iter().find(|t| t.title == "Go CalDAV fixture edit").unwrap();
     assert_eq!(edited.due.as_deref(), Some("2099-01-31T18:30"));
     assert_eq!(edited.remind.as_deref(), Some("2099-01-31T17:00"));

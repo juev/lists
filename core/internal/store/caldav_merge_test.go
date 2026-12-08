@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -42,52 +43,87 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 		t.Fatal("Rust did not publish the Inbox calendar")
 	}
 	objects, err := caldav.ListObjects(ctx, address, user, pass, inbox)
-	if err != nil || len(objects) != 1 {
-		t.Fatalf("expected one Rust VTODO: %v (%v)", objects, err)
+	if err != nil || len(objects) != 2 {
+		t.Fatalf("expected two Rust VTODOs: %v (%v)", objects, err)
 	}
-	body, etag, err := caldav.GetObject(ctx, address, user, pass, objects[0].Href)
-	if err != nil || etag == "" || etag != objects[0].ETag {
-		t.Fatalf("Rust object GET did not match the listing ETag: %v", err)
+	var file string
+	if err := db.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&file); err != nil {
+		t.Fatal(err)
 	}
-	calendar, err := caldav.ParseCalendar(body)
+	root, err := os.OpenRoot(filepath.Dir(file))
 	if err != nil {
 		t.Fatal(err)
 	}
-	remote := caldav.ReadTask(calendar, time.UTC)
-	if remote == nil || remote.State == nil {
-		t.Fatal("Rust object has no Lists state")
+	defer root.Close()
+	var body, etag, href, uid string
+	for _, object := range objects {
+		raw, version, err := caldav.GetObject(ctx, address, user, pass, object.Href)
+		if err != nil || version == "" || version != object.ETag {
+			t.Fatalf("Rust object GET did not match the listing ETag: %v", err)
+		}
+		calendar, err := caldav.ParseCalendar(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := caldav.ReadTask(calendar, time.UTC)
+		if remote == nil || remote.State == nil {
+			t.Fatal("Rust object has no Lists state")
+		}
+		if applied, err := mergeCalDAVObject(ctx, db, root, "inbox", inbox, object.Href, version, raw, now); err != nil || !applied {
+			t.Fatalf("first Rust object pull: %v (%v)", applied, err)
+		}
+		switch remote.Title {
+		case "Rust CalDAV fixture":
+			body, etag, href, uid = raw, version, object.Href, remote.UID
+		case "Rust CalDAV attachment fixture":
+			files, err := Attachments(ctx, db, root, remote.UID)
+			if err != nil || len(files) != 1 || !files[0].Present || files[0].Name != "radicale-attachment.txt" {
+				t.Fatalf("Rust attachment did not materialize: %+v (%v)", files, err)
+			}
+			_, data, err := OpenAttachment(ctx, db, root, remote.UID, files[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := io.ReadAll(data)
+			if err := errors.Join(err, data.Close()); err != nil || string(payload) != "Rust CalDAV attachment bytes" {
+				t.Fatalf("Rust attachment bytes differ: %v", err)
+			}
+		default:
+			t.Fatalf("unexpected fixture task %q", remote.Title)
+		}
 	}
-	if applied, err := mergeCalDAVObject(ctx, db, "inbox", inbox, objects[0].Href, etag, body, now); err != nil || !applied {
-		t.Fatalf("first Rust object pull: %v (%v)", applied, err)
-	}
-	if applied, err := mergeCalDAVObject(ctx, db, "inbox", inbox, objects[0].Href, etag, body, now); err != nil || applied {
+	if applied, err := mergeCalDAVObject(ctx, db, root, "inbox", inbox, href, etag, body, now); err != nil || applied {
 		t.Fatalf("same Rust object replay: %v (%v)", applied, err)
 	}
-	got, err := ReadTask(ctx, db, remote.UID)
+	got, err := ReadTask(ctx, db, uid)
 	if err != nil || got.Title != "Rust CalDAV fixture" || got.DueText() != "2099-01-31T18:30" ||
 		got.Remind == nil || *got.Remind != "2099-01-31T17:00" {
 		t.Fatalf("materialized Rust VTODO: %+v (%v)", got, err)
 	}
-	if err := RenameTask(ctx, db, remote.UID, "Go CalDAV fixture edit", now); err != nil {
+	if err := RenameTask(ctx, db, uid, "Go CalDAV fixture edit", now); err != nil {
 		t.Fatal(err)
 	}
-	updated, err := renderCalDAVTask(ctx, db, remote.UID, body, now)
+	updated, err := renderCalDAVTask(ctx, db, root, uid, body, now)
 	if err != nil {
 		t.Fatalf("render Go store state: %v", err)
 	}
-	if _, err := caldav.PutObject(ctx, address, user, pass, objects[0].Href, etag, updated); err != nil {
+	if _, err := caldav.PutObject(ctx, address, user, pass, href, etag, updated); err != nil {
 		t.Fatalf("conditional update: %v", err)
 	}
-	if _, err := caldav.PutObject(ctx, address, user, pass, objects[0].Href, etag, body); !errors.Is(err, caldav.ErrConflict) {
+	if _, err := caldav.PutObject(ctx, address, user, pass, href, etag, body); !errors.Is(err, caldav.ErrConflict) {
 		t.Fatalf("stale PUT did not return a version conflict: %v", err)
 	}
 	created, err := CreateTask(ctx, db, "inbox", "Created in Go", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	newBody, err := renderCalDAVTask(ctx, db, created, "", now)
-	if err != nil {
+	const outgoing = "Go CalDAV attachment bytes"
+	if _, err := AddAttachmentStream(ctx, db, root, created, "go-caldav.txt", strings.NewReader(outgoing), int64(len(outgoing)), now); err != nil {
 		t.Fatal(err)
+	}
+	newBody, err := renderCalDAVTask(ctx, db, root, created, "", now)
+	if err != nil {
+		t.Fatalf("render Go task with attachment: %v", err)
 	}
 	if _, err := caldav.PutObject(ctx, address, user, pass, inbox+created+".ics", "", newBody); err != nil {
 		t.Fatalf("conditional create: %v", err)
@@ -103,14 +139,75 @@ func TestRenderCalDAVTaskRefusesToDropAttachmentState(t *testing.T) {
 	}
 	encoded := base64.StdEncoding.EncodeToString([]byte(`{"f":{},"a":{"attachment":{}}}`))
 	previous := "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:" + uid + "\nX-LISTS-STATE:" + encoded + "\nEND:VTODO\nEND:VCALENDAR\n"
-	if body, err := renderCalDAVTask(ctx, db, uid, previous, now); err == nil || body != "" {
+	if body, err := renderCalDAVTask(ctx, db, nil, uid, previous, now); err == nil || body != "" {
 		t.Fatal("render discarded the remote attachment state")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO attachments(id,task_id) VALUES ('attachment',?)`, uid); err != nil {
 		t.Fatal(err)
 	}
-	if body, err := renderCalDAVTask(ctx, db, uid, "", now); err == nil || body != "" {
+	if body, err := renderCalDAVTask(ctx, db, nil, uid, "", now); err == nil || body != "" {
 		t.Fatal("render discarded the local attachment state")
+	}
+}
+
+func TestCalDAVRenderKeepsRemoteBytesUntilAttachmentIsRemoved(t *testing.T) {
+	ctx, dir, now := t.Context(), filepath.Join(t.TempDir(), "data"), time.Now()
+	if err := Initialize(ctx, dir, now); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", filepath.Join(dir, "lists.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	uid, err := CreateTask(ctx, db, "inbox", "Attachment task", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const content = "remote content"
+	att, err := AddAttachmentStream(ctx, db, root, uid, "remote.txt", strings.NewReader(content), int64(len(content)), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const foreign = "ATTACH:https://example.com/keep.pdf"
+	base := "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:" + uid + "\n" + foreign + "\nEND:VTODO\nEND:VCALENDAR\n"
+	body, err := renderCalDAVTask(ctx, db, root, uid, base, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := blobPath(att.digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []bool{false, true} {
+		if removed {
+			if err := RemoveAttachment(ctx, db, att.ID, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		next, err := renderCalDAVTask(ctx, db, root, uid, body, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(next, "\r\n"+foreign+"\r\n") {
+			t.Fatal("render dropped the foreign attachment")
+		}
+		parsed, err := caldav.ParseCalendar(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobs := caldav.AttachmentBlobs(parsed)
+		if removed && len(blobs) != 0 || !removed && string(blobs[att.digest]) != content {
+			t.Fatalf("unexpected managed bytes (removed=%v): %v", removed, blobs)
+		}
 	}
 }
 

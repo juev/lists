@@ -3,6 +3,7 @@ package caldav
 import (
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,7 +15,7 @@ import (
 var escapeText = strings.NewReplacer(`\`, `\\`, ";", `\;`, ",", `\,`, "\n", `\n`, "\r", "")
 
 // RenderTask replaces the managed VTODO properties and leaves other components intact.
-func RenderTask(uid string, state TaskState, base *Component, now time.Time) (*Component, error) {
+func RenderTask(uid string, state TaskState, base *Component, now time.Time, blobs map[string][]byte) (*Component, error) {
 	if !registers.ValidKey(uid) || strings.ContainsFunc(uid, unicode.IsControl) {
 		return nil, errInvalidCalendar
 	}
@@ -113,6 +114,14 @@ func RenderTask(uid string, state TaskState, base *Component, now time.Time) (*C
 	})
 	if parent := text("parent"); parent != "" {
 		todo.Properties = append(todo.Properties, Property{Name: "RELATED-TO", Value: parent, Params: []Parameter{{"RELTYPE", "PARENT"}}})
+	}
+	todo.Properties = slices.DeleteFunc(todo.Properties, func(p Property) bool {
+		_, managed := attachmentDigest(p)
+		return managed
+	})
+	for _, digest := range slices.Sorted(maps.Keys(blobs)) {
+		todo.Properties = append(todo.Properties, Property{Name: "ATTACH", Value: base64.StdEncoding.EncodeToString(blobs[digest]),
+			Params: []Parameter{{"ENCODING", "BASE64"}, {"VALUE", "BINARY"}, {"X-LISTS-SHA256", digest}}})
 	}
 	if state.Fields == nil {
 		state.Fields = TaskRegisters{}

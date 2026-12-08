@@ -14,7 +14,7 @@ func TestCalDAVObjectCachesOnlyCommittedChanges(t *testing.T) {
 	const body = "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:repeat\nSUMMARY:Daily\nDUE:20990130\nRRULE:FREQ=DAILY;COUNT=3\nSTATUS:CANCELLED\nEND:VTODO\nEND:VCALENDAR\n"
 	const etag = `"fixture-v1"`
 	apply := func() (bool, error) {
-		return mergeCalDAVObject(ctx, db, "inbox", calendar, href, etag, body, now)
+		return mergeCalDAVObject(ctx, db, nil, "inbox", calendar, href, etag, body, now)
 	}
 	if _, err := db.Exec(`CREATE TRIGGER reject_caldav_item BEFORE INSERT ON caldav_items BEGIN SELECT RAISE(ABORT,'fixture cache failure'); END`); err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func TestCalDAVObjectCachesOnlyCommittedChanges(t *testing.T) {
 		t.Fatalf("same ETag was replayed: %v (%v)", changed, err)
 	}
 	for _, replacement := range []string{"", etag} {
-		applied, err := mergeCalDAVObject(ctx, db, "inbox", calendar, href, replacement, body, now)
+		applied, err := mergeCalDAVObject(ctx, db, nil, "inbox", calendar, href, replacement, body, now)
 		if err != nil || applied {
 			t.Fatalf("unchanged content applied after ETag changed: %v (%v)", applied, err)
 		}

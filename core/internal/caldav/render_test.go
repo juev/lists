@@ -25,7 +25,7 @@ func TestRenderTaskKeepsForeignCalendarData(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2099, 1, 30, 9, 0, 0, 0, time.UTC)
-	got, err := RenderTask("one", state, base, now)
+	got, err := RenderTask("one", state, base, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
