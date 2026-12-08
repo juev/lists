@@ -18,7 +18,7 @@ func TestCLIOmniFocusCSVMatchesRust(t *testing.T) {
 	}
 	fixture := filepath.Join("..", "..", "tests", "data", "OmniFocus.csv")
 	t.Run("export", func(t *testing.T) {
-		checkCSVImport(t, reader, fixture, "OmniFocus: 1 lists, 64 tasks", "Project 1", "Action 10.1.1.3.2", "2018-11-20T12:00", `Note 10.1 line 1\nNote 10.1 line 2`)
+		checkFileImport(t, reader, "import-csv", fixture, "OmniFocus: 1 lists, 64 tasks", "Project 1", "Action 10.1.1.3.2", "2018-11-20T12:00", `Note 10.1 line 1\nNote 10.1 line 2`)
 	})
 	t.Run("newer columns", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "Work.csv")
@@ -29,7 +29,7 @@ func TestCLIOmniFocusCSVMatchesRust(t *testing.T) {
 		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
-		checkCSVImport(t, reader, file, "OmniFocus: 1 lists, 3 tasks", `"Call back","",null,null,null,0,null,0,"inbox",3,"home,phone"`,
+		checkFileImport(t, reader, "import-csv", file, "OmniFocus: 1 lists, 3 tasks", `"Call back","",null,null,null,0,null,0,"inbox",3,"home,phone"`,
 			`"Garden","",null,null,"2024-10-04T11:00",1,null,1,"Work"`, `"Buy seeds","","2024-09-07T07:00"`)
 	})
 }
@@ -39,7 +39,7 @@ func TestCLITickTickCSVMatchesRust(t *testing.T) {
 	if reader == "" {
 		t.Skip("set LISTS_RUST_READER to the Rust CLI")
 	}
-	checkCSVImport(t, reader, filepath.Join("..", "..", "tests", "data", "ticktick-backup.csv"), "TickTick: 7 lists, 22 tasks",
+	checkFileImport(t, reader, "import-csv", filepath.Join("..", "..", "tests", "data", "ticktick-backup.csv"), "TickTick: 7 lists, 22 tasks",
 		`"Task 2","",null,"2024-08-06","2024-08-13T05:10"`, `"2024-08-05T22:00"`, `"weekly",1,[1,3,5]`, `"monthly",1`,
 		`"Task 12","Note 12 line 1","2026-06-07T04:30","2026-06-07T06:30"`, `"2026-06-07T04:00"`, `"Item 4.6"`)
 	file := filepath.Join(t.TempDir(), "ticktick-old.csv")
@@ -49,12 +49,12 @@ func TestCLITickTickCSVMatchesRust(t *testing.T) {
 	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	checkCSVImport(t, reader, file, "TickTick: 1 lists, 4 tasks", `Before leaving\nTickTick repeat: FREQ=HOURLY;INTERVAL=2`,
+	checkFileImport(t, reader, "import-csv", file, "TickTick: 1 lists, 4 tasks", `Before leaving\nTickTick repeat: FREQ=HOURLY;INTERVAL=2`,
 		`"Passport","",null,null,"2024-04-22T12:00"`, `"monthly",2,null,null,-1,5,5,"2028-12-10"`)
 }
 
-func TestCLIImportCSVChild(t *testing.T) {
-	if os.Getenv("LISTS_CSV_TEST_CHILD") != "1" {
+func TestCLIFileImportChild(t *testing.T) {
+	if os.Getenv("LISTS_FILE_IMPORT_TEST_CHILD") != "1" {
 		return
 	}
 	if err := run(context.Background(), os.Stdout, os.Args[3:]); err != nil {
@@ -64,7 +64,7 @@ func TestCLIImportCSVChild(t *testing.T) {
 	os.Exit(0)
 }
 
-func checkCSVImport(t *testing.T, reader, file, report string, samples ...string) {
+func checkFileImport(t *testing.T, reader, command, file, report string, samples ...string) {
 	t.Helper()
 	legacy, candidate := t.TempDir(), filepath.Join(t.TempDir(), "fresh")
 	rust := exec.CommandContext(t.Context(), reader, legacy, "import", file)
@@ -82,7 +82,7 @@ func checkCSVImport(t *testing.T, reader, file, report string, samples ...string
 		defer db.Close()
 		var result string
 		if err := db.QueryRow(`SELECT json_group_array(json_array(t.id,t.title,t.notes,t.start,t.due,
-			CASE WHEN t.done>='2025' THEN 'completed at import' ELSE t.done END,t.wont,t.eff_parent,t.project,
+			CASE WHEN substr(t.done,1,10)=date('now') THEN 'completed at import' ELSE t.done END,t.wont,t.eff_parent,t.project,
 			CASE WHEN l.id='inbox' THEN l.id ELSE l.name END,t.priority,
 			(SELECT group_concat(tag,',' ORDER BY tag) FROM task_tags WHERE task_id=t.id),t.remind,
 			json_extract(t.repeat,'$.freq'),json_extract(t.repeat,'$.interval'),json_extract(t.repeat,'$.weekdays'),
@@ -104,8 +104,8 @@ func checkCSVImport(t *testing.T, reader, file, report string, samples ...string
 	}
 	for range 2 {
 		// Both engines must read the same timezone at process startup.
-		goCLI := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCLIImportCSVChild$", "--", candidate, "import-csv", file)
-		goCLI.Env = append(goCLI.Environ(), "TZ=UTC", "LISTS_CSV_TEST_CHILD=1")
+		goCLI := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCLIFileImportChild$", "--", candidate, command, file)
+		goCLI.Env = append(goCLI.Environ(), "TZ=UTC", "LISTS_FILE_IMPORT_TEST_CHILD=1")
 		if got, err := goCLI.CombinedOutput(); err != nil || !bytes.Equal(got, wantReport) {
 			t.Fatalf("Go import: %v %s; Rust: %s", err, got, wantReport)
 		}
