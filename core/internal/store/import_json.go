@@ -15,6 +15,7 @@ import (
 )
 
 type ImportReport struct {
+	Source       string
 	Lists, Tasks int
 	Notes        []string
 }
@@ -46,35 +47,56 @@ func (r importRow) array(name string) []json.RawMessage {
 	return values
 }
 
-// ImportJSON adds or updates the entities in a Lists v1 interchange document.
+type importDocument struct {
+	Lists, Tasks, Filters []importRow
+}
+
+// ImportJSON adds or updates entities from a Lists v1 document or Trello board.
 func ImportJSON(ctx context.Context, db *sql.DB, data []byte, now time.Time) (ImportReport, error) {
-	var report ImportReport
-	var doc struct {
-		Format                string
-		Version               uint64
-		Lists, Tasks, Filters []importRow
+	var header struct {
+		Format  string
+		Version json.RawMessage
 	}
 	if !utf8.Valid(data) {
-		return report, errors.New("Lists export is not UTF-8")
+		return ImportReport{}, errors.New("JSON import is not UTF-8")
 	}
-	if err := json.Unmarshal([]byte(strings.TrimLeft(string(data), "\ufeff")), &doc); err != nil {
-		return report, err
+	data = []byte(strings.TrimLeft(string(data), "\ufeff"))
+	if err := json.Unmarshal(data, &header); err != nil {
+		return ImportReport{}, err
 	}
-	if doc.Format != "lists" {
-		return report, errors.New("not a Lists export")
+	if header.Format != "lists" {
+		var board importRow
+		if err := json.Unmarshal(data, &board); err != nil || board["cards"] == nil || board["lists"] == nil {
+			return ImportReport{}, errors.New("not a Lists or Trello export")
+		}
+		doc, notes, err := trelloImport(board, now)
+		if err != nil {
+			return ImportReport{}, err
+		}
+		return writeImport(ctx, db, "Trello", doc, notes, now)
 	}
-	if doc.Version != 1 {
-		return report, errors.New("unsupported Lists export version")
+	var version uint64
+	if err := json.Unmarshal(header.Version, &version); err != nil || version != 1 {
+		return ImportReport{}, errors.New("unsupported Lists export version")
 	}
+	var doc importDocument
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return ImportReport{}, err
+	}
+	return writeImport(ctx, db, "Lists", doc, nil, now)
+}
+
+func writeImport(ctx context.Context, db *sql.DB, source string, doc importDocument, notes []string, now time.Time) (ImportReport, error) {
+	report := ImportReport{Source: source, Notes: notes}
 	lists, tasks := map[string]string{}, map[string]string{}
 	for _, list := range doc.Lists {
-		if key := list.text("id"); key != nil && *key != "inbox" {
-			lists[*key] = importID("list", *key)
+		if key := list.text("id"); key != nil && (source != "Lists" || *key != "inbox") {
+			lists[*key] = importID(source, "list", *key)
 		}
 	}
 	for _, task := range doc.Tasks {
 		if key := task.text("id"); key != nil {
-			tasks[*key] = importID("task", *key)
+			tasks[*key] = importID(source, "task", *key)
 		}
 	}
 	var files, longTags, filters int
@@ -104,7 +126,7 @@ func ImportJSON(ctx context.Context, db *sql.DB, data []byte, now time.Time) (Im
 		}
 		for _, list := range doc.Lists {
 			key := list.text("id")
-			if key == nil || *key == "inbox" {
+			if key == nil || lists[*key] == "" {
 				continue
 			}
 			id := lists[*key]
@@ -212,7 +234,7 @@ func ImportJSON(ctx context.Context, db *sql.DB, data []byte, now time.Time) (Im
 			if key == nil || name == nil || !valid {
 				continue
 			}
-			id := importID("filter", *key)
+			id := importID(source, "filter", *key)
 			mapped := spec.ListIDs[:0]
 			for _, l := range spec.ListIDs {
 				if l == "inbox" {
@@ -264,10 +286,10 @@ func ImportJSON(ctx context.Context, db *sql.DB, data []byte, now time.Time) (Im
 	return report, nil
 }
 
-func importID(kind, key string) string {
+func importID(source, kind, key string) string {
 	// UUIDv5, URL namespace; re-imports and mixed Rust/Go devices share the same IDs.
 	const namespaceURL = "\x6b\xa7\xb8\x11\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8"
-	sum := sha1.Sum([]byte(namespaceURL + "lists-import:Lists:" + kind + ":" + key))
+	sum := sha1.Sum([]byte(namespaceURL + "lists-import:" + source + ":" + kind + ":" + key))
 	sum[6], sum[8] = sum[6]&0x0f|0x50, sum[8]&0x3f|0x80
 	return formatUUID([16]byte(sum[:16]))
 }

@@ -144,7 +144,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(out, "Lists: %d lists, %d tasks, 0 attachments\n", report.Lists, report.Tasks); err != nil {
+		if _, err := fmt.Fprintf(out, "%s: %d lists, %d tasks, 0 attachments\n", report.Source, report.Lists, report.Tasks); err != nil {
 			return err
 		}
 		for _, note := range report.Notes {
