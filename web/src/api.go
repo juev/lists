@@ -201,7 +201,7 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 				apiError(w, 404, "list "+strings.TrimPrefix(scope, "list:"))
 				return
 			}
-			if errors.Is(err, store.ErrTitleSort) || errors.Is(err, store.ErrManualTodaySort) {
+			if errors.Is(err, store.ErrTitleSort) {
 				apiError(w, 501, err.Error())
 				return
 			}

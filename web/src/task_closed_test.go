@@ -29,6 +29,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	future := add("Future task")
 	undated := add("Undated task")
 	inbox := add("Still in Inbox")
+	later := add("Later in due order")
 
 	ctx, base := rustTaskServer(t, dir)
 	client := http.Client{Transport: &http.Transport{}}
@@ -80,6 +81,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"op": "setListSort", "id": list, "value": "due"},
 		{"op": "setDue", "id": project, "value": "2000-01-01"},
 		{"op": "setStart", "id": inbox, "value": "2000-02-01"},
+		{"op": "setStart", "id": later, "value": "2000-03-01"},
 	} {
 		callRust(action)
 	}
@@ -102,12 +104,19 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"trash", []string{deleted}},
 		{"upcoming", []string{future}},
 		{"list:" + list, []string{future, undated}},
-		{"inbox", []string{original, inbox}},
+		{"inbox", []string{original, inbox, later}},
 		{"project:" + project, []string{child}},
-		{"today", []string{child, inbox}},
+		{"today", []string{child, inbox, later}},
+		{"today-manual", []string{child, later, inbox}},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
-			path := "/api/tasks?scope=" + scope.name
+			query := scope.name
+			if query == "today-manual" {
+				callRust(map[string]any{"op": "setTodaySort", "value": "manual"})
+				callRust(map[string]any{"op": "moveTodayTasks", "group": "current", "ids": []string{later}})
+				query = "today"
+			}
+			path := "/api/tasks?scope=" + query
 			r, err := http.NewRequestWithContext(ctx, "GET", base+path, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -136,9 +145,11 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			if scope.name == "project:"+project && (want[0]["due"] != nil || want[0]["effectiveDue"] != "2000-01-01") {
 				t.Fatal("Rust fixture does not inherit the project's due date")
 			}
-			if scope.name == "today" && (want[0]["id"] != child || want[0]["todayGroup"] != "overdue" ||
-				want[1]["id"] != inbox || want[1]["todayGroup"] != "current") {
-				t.Fatal("Rust fixture must group the overdue project task before the start-only task")
+			if query == "today" {
+				if want[0]["id"] != child || want[0]["todayGroup"] != "overdue" || want[1]["id"] != scope.ids[1] ||
+					want[1]["todayGroup"] != "current" || want[2]["id"] != scope.ids[2] || want[2]["todayGroup"] != "current" {
+					t.Fatal("Rust fixture returned the wrong Today groups or order")
+				}
 			}
 			for _, id := range scope.ids {
 				present := false
@@ -170,8 +181,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		})
 	}
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
-	callRust(map[string]any{"op": "setTodaySort", "value": "manual"})
-	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404, "today": 501} {
+	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "/api/tasks?scope="+path, nil)
 		r.AddCookie(cookies[0])

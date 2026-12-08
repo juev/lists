@@ -99,7 +99,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Today with default due ordering matches Rust on the overdue/current split,
   including the inherited due date and a start-only task. The Go read path
   also implements start and priority ordering, not covered by this fixture.
-  Manual Today ordering and title ordering still return a deliberate refusal.
+  Saved manual order is read separately for each Today group; the fixture moves
+  a task within the current group in Rust and verifies that Go reads that order.
+  Go writes to the manual order are not part of this check. Title ordering
+  still returns a deliberate refusal.
 
 From the repository root, after building the Rust example as above:
 

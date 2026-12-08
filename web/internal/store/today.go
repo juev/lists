@@ -1,14 +1,13 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
+	"slices"
 	"time"
 )
-
-var ErrManualTodaySort = errors.New("manual Today ordering is not available")
 
 type TodayTask struct {
 	OpenTask
@@ -35,8 +34,7 @@ func TodayTasks(ctx context.Context, db *sql.DB, now time.Time) ([]TodayTask, er
 		order = `t.priority DESC, ` + effectiveDate
 	case "title":
 		return nil, ErrTitleSort
-	case "manual":
-		return nil, ErrManualTodaySort
+
 	}
 	window, err := taskCompletionWindow(ctx, tx, now)
 	if err != nil {
@@ -61,5 +59,50 @@ func TodayTasks(ctx context.Context, db *sql.DB, now time.Time) ([]TodayTask, er
 			current = append(current, TodayTask{row, "current"})
 		}
 	}
+	if mode == "manual" {
+		if err := applyTodayRanks(ctx, tx, "today_order_overdue", overdue); err != nil {
+			return nil, err
+		}
+		if err := applyTodayRanks(ctx, tx, "today_order_current", current); err != nil {
+			return nil, err
+		}
+	}
 	return append(overdue, current...), nil
+}
+
+func applyTodayRanks(ctx context.Context, tx *sql.Tx, field string, tasks []TodayTask) error {
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT value FROM fields WHERE kind='list' AND id='inbox' AND field=?), '')`, field).Scan(&raw); err != nil {
+		return err
+	}
+	var order []any
+	if json.Unmarshal([]byte(raw), &order) != nil || len(order) == 0 {
+		return nil
+	}
+	ranks := make(map[string]int, len(order))
+	for i, value := range order {
+		if id, ok := value.(string); ok {
+			ranks[id] = i
+		}
+	}
+	for _, task := range tasks {
+		if _, ranked := ranks[task.ID]; ranked || !task.Log {
+			continue
+		}
+		var original sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT log_of FROM tasks WHERE id=?`, task.ID).Scan(&original); err != nil {
+			return err
+		}
+		if rank, ok := ranks[original.String]; original.Valid && ok {
+			ranks[task.ID] = rank
+		}
+	}
+	rank := func(id string) int {
+		if i, ok := ranks[id]; ok {
+			return i
+		}
+		return len(order)
+	}
+	slices.SortStableFunc(tasks, func(a, b TodayTask) int { return cmp.Compare(rank(a.ID), rank(b.ID)) })
+	return nil
 }
