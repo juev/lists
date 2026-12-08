@@ -172,6 +172,8 @@ On a disposable store only, `LISTS_GO_PREVIEW_WRITE=1` enables selected `POST /a
 
 The `reopen` fixture checks that reopening an ordinary parent leaves its children closed, while reopening a completed recurrence record restores the source task. This is distinct from `undoClose` and session `undo`. `deleteList` refuses Inbox; in matching disposable lists both servers trash the root task and preserve its child data without purging either task.
 
+On the disposable fixture, `emptyTrash` purges exactly the entries in the Rust trash view. `clearCompleted` shares the Completed query's selection, purges rather than moving to trash, and leaves completions on the cutoff day intact. Go rejects malformed cutoffs, including non-string JSON values, rather than widening the purge. Neither purge is a session-undo action.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

@@ -763,3 +763,42 @@ with ExitStack() as stack:
     assert isinstance(overview, dict)
     assert {'inbox', doomed_list, reference_list} & {l['id'] for l in overview['lists']} == {'inbox'}
     print('PASS: Go deleteList protects Inbox and trashes the root without purging child data')
+
+    def rust_scope(scope):
+        result = auth_request(old, f'/api/tasks?scope={scope}', Cookie=rust_cookie)[2]
+        assert isinstance(result, list)
+        return result
+
+    trashed = {row['id'] for row in rust_scope('trash')}
+    live = go_mutation('add', 'inbox', 'Keep this live task')
+    assert trashed and doomed in trashed
+    assert edit('emptyTrash')[::2] == (200, {'removed': len(trashed)}), 'emptyTrash'
+    assert rust_scope('trash') == []
+    assert all(auth_request(old, f'/api/task?id={id_}', Cookie=rust_cookie)[0] == 404 for id_ in trashed)
+    assert rust_task(live)['title'] == 'Keep this live task'
+    assert edit('emptyTrash')[::2] == (200, {'removed': 0})
+    print('PASS: Go emptyTrash removes exactly the Rust trash entries and preserves active tasks')
+
+    def close_in_zone(zone):
+        id_ = go_mutation('add', 'inbox', 'Go completed cutoff fixture')
+        status, _, result = auth_request(new, '/api/call', json.dumps(dict(op='complete', id=id_)).encode(),
+                                         **writes, **{'X-Lists-Zone': str(zone)})
+        assert status == 200 and isinstance(result, dict)
+        return id_, result['done'][:10]
+
+    earlier, first_day = close_in_zone(-840)
+    same_day, cutoff = close_in_zone(840)
+    assert first_day < cutoff
+    before = rust_scope('completed')
+    for malformed in ('', '2099-02-30', 123):
+        assert edit('clearCompleted', before=malformed)[0] == 400
+        assert rust_scope('completed') == before
+    eligible = {row['id'] for row in before if row['done'][:10] < cutoff}
+    assert earlier in eligible and same_day not in eligible
+    assert edit('clearCompleted', before=cutoff)[::2] == (200, {'removed': len(eligible)}), 'clearCompleted'
+    retained = rust_scope('completed')
+    assert retained == [row for row in before if row['id'] not in eligible]
+    assert edit('clearCompleted')[::2] == (200, {'removed': len(retained)})
+    assert rust_scope('completed') == [] and rust_scope('trash') == []
+    assert rust_task(live)['title'] == 'Keep this live task'
+    print('PASS: Go clearCompleted validates the cutoff, preserves the boundary day, and bypasses trash')

@@ -36,6 +36,42 @@ func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, no
 	return setTaskField(ctx, db, id, "deleted", deleted, now)
 }
 
+func EmptyTrash(ctx context.Context, db *sql.DB, now time.Time) (int, error) {
+	return purgeTasks(ctx, db, now, `t.deleted=1 AND t.purged=0`)
+}
+
+func ClearCompleted(ctx context.Context, db *sql.DB, before *string, now time.Time) (int, error) {
+	if before != nil {
+		day, err := time.Parse(dateLayout, *before)
+		if err != nil || day.Format(dateLayout) != *before {
+			return 0, fmt.Errorf("%w: bad date: %s", ErrTaskDate, *before)
+		}
+	}
+	return purgeTasks(ctx, db, now, completedCondition+` AND (?1 IS NULL OR substr(t.done,1,10)<?1)`, before)
+}
+
+func purgeTasks(ctx context.Context, db *sql.DB, now time.Time, where string, args ...any) (int, error) {
+	var removed int
+	err := writeTransaction(ctx, db, func(tx *sql.Tx) error {
+		return applyTaskWrites(ctx, tx, nil, now, func(tx *sql.Tx) ([]taskWrite, error) {
+			ids, err := scanIDs(ctx, tx, `SELECT t.id FROM tasks t WHERE `+where+` ORDER BY t.id`, args...)
+			if err != nil {
+				return nil, err
+			}
+			tasks := make([]taskWrite, 0, len(ids))
+			for _, id := range ids {
+				tasks = append(tasks, taskWrite{id, []taskField{{"purged", true}}})
+			}
+			removed = len(tasks)
+			return tasks, nil
+		})
+	})
+	if err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
 var ErrTaskDate = errors.New("invalid task date")
 var ErrSubtaskField = errors.New("a subtask has a title only")
 var ErrTaskTag = errors.New("invalid tag")

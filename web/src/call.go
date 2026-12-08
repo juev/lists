@@ -37,7 +37,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		}
 		var call struct {
 			Op, ID, Parent, Title, Text, Scope *string
-			List, Project, Name                *string
+			List, Project, Name, Before        *string
 			Value                              json.RawMessage
 		}
 		if !utf8.Valid(body) || json.Unmarshal(body, &call) != nil || call.Op == nil {
@@ -89,7 +89,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 				call.ID = &list
 			}
 		}
-		if call.ID == nil && op != "createList" {
+		if call.ID == nil && op != "createList" && op != "emptyTrash" && op != "clearCompleted" {
 			authError(w, http.StatusBadRequest, "invalid: missing id")
 			return
 		}
@@ -146,6 +146,14 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			err = core.ReopenTask(ctx, db, id, now)
 		case "delete", "restore":
 			err = core.SetTaskDeleted(ctx, db, id, op == "delete", now)
+		case "emptyTrash", "clearCompleted":
+			var removed int
+			if op == "emptyTrash" {
+				removed, err = core.EmptyTrash(ctx, db, now)
+			} else {
+				removed, err = core.ClearCompleted(ctx, db, call.Before, now)
+			}
+			reply = map[string]int{"removed": removed}
 		case "moveToList", "moveToProject":
 			var list, parent string
 			if op == "moveToList" {

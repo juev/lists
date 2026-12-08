@@ -101,6 +101,14 @@ func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, no
 	return store.SetTaskDeleted(ctx, db, id, deleted, now)
 }
 
+func EmptyTrash(ctx context.Context, db *sql.DB, now time.Time) (int, error) {
+	return store.EmptyTrash(ctx, db, now)
+}
+
+func ClearCompleted(ctx context.Context, db *sql.DB, before *string, now time.Time) (int, error) {
+	return store.ClearCompleted(ctx, db, before, now)
+}
+
 func MoveTaskToEnd(ctx context.Context, db *sql.DB, id, list, parent string, now time.Time) error {
 	return store.MoveTaskToEnd(ctx, db, id, list, parent, now)
 }
