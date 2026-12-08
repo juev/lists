@@ -740,3 +740,26 @@ with ExitStack() as stack:
     assert edit('reopen', log['id'])[::2] == (200, {'ok': True})
     assert rust_task(repeated) == baseline
     print('PASS: Go reopen on a recurring log restores its source task in Rust')
+
+    doomed_list = go_mutation('list-add', 'Go HTTP delete list fixture')
+    doomed = go_mutation('add', doomed_list, 'Move to trash')
+    child = go_mutation('add-child', doomed, 'Keep the child data')
+    baseline, baseline_child = rust_task(doomed), rust_task(child)
+    assert edit('deleteList', 'inbox')[0] == 400, 'protect Inbox from deleteList'
+    assert rust_task(parent) == closed
+    assert edit('deleteList', doomed_list)[::2] == (200, {'ok': True}), 'deleteList'
+    assert edit('deleteList', doomed_list)[0] == 404
+    reference_list = go_mutation('list-add', 'Rust HTTP delete list fixture')
+    reference_task = go_mutation('add', reference_list, baseline['title'])
+    reference_child = go_mutation('add-child', reference_task, baseline_child['title'])
+    assert auth_request(old, '/api/call', json.dumps(dict(op='deleteList', id=reference_list)).encode(),
+                        Cookie=rust_cookie, **{'X-Lists': '1'})[0] == 200
+    after, after_child = rust_task(doomed), rust_task(child)
+    expected, expected_child = rust_task(reference_task), rust_task(reference_child)
+    assert after['deleted'] and after_child['title'] == baseline_child['title']
+    assert dict(after, id=reference_task) == expected, (after, expected)
+    assert dict(after_child, id=reference_child, parent=reference_task) == expected_child, (after_child, expected_child)
+    overview = auth_request(old, '/api/overview', Cookie=rust_cookie)[2]
+    assert isinstance(overview, dict)
+    assert {'inbox', doomed_list, reference_list} & {l['id'] for l in overview['lists']} == {'inbox'}
+    print('PASS: Go deleteList protects Inbox and trashes the root without purging child data')

@@ -170,7 +170,7 @@ On a disposable store only, `LISTS_GO_PREVIEW_WRITE=1` enables selected `POST /a
 
 `moveToList` and `moveToProject` append to the destination. The HTTP fixture checks both positions, rejection of a non-project destination and Rust readback after undo. Moving a task to its existing project does not create an undo entry. The same fixture verifies `createList`, `renameList`, `setListColor` and `setListSort` against the Rust overview, including default fields and append order. As in Rust, these list mutations are not part of session undo.
 
-The `reopen` fixture checks that reopening an ordinary parent leaves its children closed, while reopening a completed recurrence record restores the source task. This is distinct from `undoClose` and session `undo`.
+The `reopen` fixture checks that reopening an ordinary parent leaves its children closed, while reopening a completed recurrence record restores the source task. This is distinct from `undoClose` and session `undo`. `deleteList` refuses Inbox; in matching disposable lists both servers trash the root task and preserve its child data without purging either task.
 
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 

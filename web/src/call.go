@@ -180,6 +180,9 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 				}
 			}
 			err = core.SetListField(ctx, db, id, field, value, now)
+		case "deleteList":
+			kind = "list"
+			err = core.DeleteList(ctx, db, id, now)
 		default:
 			authError(w, http.StatusBadRequest, "invalid: unknown operation "+op)
 			return
@@ -191,7 +194,8 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			authError(w, http.StatusNotFound, "not found: "+kind+" "+id)
 		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField), errors.Is(err, core.ErrTaskTag),
 			errors.Is(err, core.ErrTaskRepeat), errors.Is(err, core.ErrOccurrenceCannotReopen),
-			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth), errors.Is(err, core.ErrMove), errors.Is(err, core.ErrListName):
+			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth), errors.Is(err, core.ErrMove),
+			errors.Is(err, core.ErrListName), errors.Is(err, core.ErrDeleteInbox):
 			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
 		default:
 			authError(w, http.StatusInternalServerError, "could not edit task")

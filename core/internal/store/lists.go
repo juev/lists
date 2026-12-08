@@ -13,6 +13,7 @@ import (
 )
 
 var ErrListName = errors.New("list name is empty")
+var ErrDeleteInbox = errors.New("the inbox cannot be deleted")
 
 func CreateList(ctx context.Context, db *sql.DB, name string, now time.Time) (string, map[string]any, error) {
 	name = strings.TrimSpace(name)
@@ -129,7 +130,7 @@ func siblingPosition(rows *sql.Rows, after string) (string, error) {
 
 func DeleteList(ctx context.Context, db *sql.DB, id string, now time.Time) error {
 	if id == "inbox" {
-		return errors.New("the inbox cannot be deleted")
+		return ErrDeleteInbox
 	}
 	return updateList(ctx, db, id, now, func(tx *sql.Tx, clock *hlc.Clock) (taskField, error) {
 		roots, err := scanIDs(ctx, tx, `SELECT id FROM tasks WHERE eff_list=? AND eff_parent IS NULL AND deleted=0 ORDER BY id`, id)

@@ -41,6 +41,7 @@ var ErrTaskTitle = store.ErrTaskTitle
 var ErrTaskDepth = store.ErrTaskDepth
 var ErrMove = store.ErrMove
 var ErrListName = store.ErrListName
+var ErrDeleteInbox = store.ErrDeleteInbox
 var ErrOccurrenceCannotReopen = store.ErrOccurrenceCannotReopen
 
 type ActionHistory = store.History
@@ -52,6 +53,10 @@ func CreateList(ctx context.Context, db *sql.DB, name string, now time.Time) (ma
 
 func SetListField(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
 	return store.SetListField(ctx, db, id, field, value, now)
+}
+
+func DeleteList(ctx context.Context, db *sql.DB, id string, now time.Time) error {
+	return store.DeleteList(ctx, db, id, now)
 }
 
 func CreateChild(ctx context.Context, db *sql.DB, parent, title string, now time.Time) (store.OpenTask, error) {
