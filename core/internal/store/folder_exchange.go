@@ -149,6 +149,9 @@ func ExchangeRegisters(ctx context.Context, db *sql.DB, remote registerRemote, n
 }
 
 func folderVault(remote registerRemote) (string, error) {
+	if sealed, ok := remote.(*sealedRegisters); ok {
+		return sealed.vaultIdentity()
+	}
 	b, err := remote.Get("lists/vault.json")
 	if err != nil {
 		return "", err
@@ -157,7 +160,7 @@ func folderVault(remote registerRemote) (string, error) {
 		Format uint32
 		Vault  string
 	}
-	if json.Unmarshal(b, &v) != nil || v.Format != 2 || v.Vault == "" {
+	if json.Unmarshal(b, &v) != nil || v.Format != 2 || v.Vault == "" || strings.HasPrefix(v.Vault, sealedBinding) {
 		return "", errors.New("folder exchange requires an existing unsealed v2 vault")
 	}
 	return v.Vault, nil

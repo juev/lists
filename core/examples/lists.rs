@@ -17,7 +17,7 @@ use lists_core::{Scope, Store, SyncConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: lists <data folder> list | add <text> | note <task id> [text] | webdav <url> <user> | folder <path> | attach <task id> <file> | files <task id> | sync | sync-off | import <file> | backup | restore-backup <file> | export-json <file> [list id] | export-markdown <file> [list id]";
+    let usage = "usage: lists <data folder> list | add <text> | note <task id> [text] | webdav <url> <user> | folder <path> | attach <task id> <file> | files <task id> | sync | encrypt-storage | sync-off | import <file> | backup | restore-backup <file> | export-json <file> [list id] | export-markdown <file> [list id]";
     let (dir, command) = match args.as_slice() {
         [dir, command, ..] => (dir.clone(), command.as_str()),
         _ => return Err(usage.into()),
@@ -48,8 +48,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("sync", []) => {
             // The password is never stored by the core; here it comes from the environment.
             store.set_sync_password(std::env::var("LISTS_PASSWORD").ok());
+            store.set_sync_passphrase(std::env::var("LISTS_SYNC_PASSPHRASE").ok());
             println!("{:?}", store.sync_now()?);
-            println!("{:?}", store.sync_attachments()?)
+            println!("{:?}", store.sync_attachments()?);
+        }
+        ("encrypt-storage", []) => {
+            store.set_sync_password(std::env::var("LISTS_PASSWORD").ok());
+            store.encrypt_storage(std::env::var("LISTS_SYNC_PASSPHRASE")?)?;
         }
         ("sync-off", []) => store.set_sync_config(SyncConfig::Off)?,
         ("backup", []) => println!("{}", store.create_backup()?.path),
