@@ -1029,3 +1029,45 @@ with ExitStack() as stack:
     assert status == 429 and 1 <= int(limited_headers['Retry-After']) <= 61
     assert auth_request(new, '/api/login', login)[0] == 429
     print('PASS: Go Bearer scopes and undo are isolated, Rust accepts the stored token, and revocation and both rate limits work')
+
+    old, stop_old = serve(rust, password=login_phrase)
+    rust_cookie = signed_in(old)
+    key_path = '/api/notifications/key'
+    expected = auth_request(old, key_path, Cookie=rust_cookie)[::2]
+    assert expected[0] == 200
+    assert auth_request(new, key_path, Cookie=importer)[::2] == expected, 'Rust-compatible VAPID key'
+    assert auth_request(new, key_path)[0] == 401
+    stop_old()
+    subscribe = '/api/notifications/subscribe'
+    initial = 'https://push.example.org/device/initial'
+    changed = 'https://push.example.org/device/changed'
+    # Public key and test auth bytes from the RFC 8291 fixture used in Rust.
+    sub = {'endpoint': initial, 'keys': {'p256dh': 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+        'auth': 'BTBZMqHH6r4Tts7J_aSIgg'}, 'zone': 'Europe/Berlin', 'offset': 120}
+    encode = lambda value: json.dumps(value).encode()
+    assert auth_request(new, subscribe, encode(sub), **writes)[::2] == (200, {'settings': {'leads': [0], 'allDay': '09:00', 'summary': None}})
+    assert auth_request(new, subscribe, encode(sub), Cookie=importer)[0] == 400
+    assert auth_request(new, subscribe, encode({**sub, 'endpoint': 'http://push.example.org/device'}), **writes)[0] == 400
+    assert auth_request(new, subscribe, encode({**sub, 'keys': {'p256dh': 'invalid', 'auth': 'invalid'}}), **writes)[0] == 400
+    settings = {'leads': [15, 0, 15], 'allDay': None, 'summary': '08:00'}
+    effective = {**settings, 'leads': [0, 15]}
+    assert auth_request(new, subscribe, encode({**sub, 'settings': settings}), **writes)[::2] == (200, {'settings': effective})
+    moved = {**sub, 'endpoint': changed, 'replaces': initial}
+    assert auth_request(new, subscribe, encode(moved), **writes)[::2] == (200, {'settings': effective})
+    push_file = data / 'web-push.json'
+    assert push_file.stat().st_mode & 0o777 == 0o600
+    assert json.loads(push_file.read_bytes()) == {'browsers': [{'endpoint': changed, **sub['keys'], 'zone': 'Europe/Berlin', 'offset': 120, **effective}]}
+    stop_new()
+    old, stop_old = serve(rust, password=login_phrase)
+    rust_cookie = signed_in(old)
+    assert auth_request(old, subscribe, encode(moved), **{'Cookie': rust_cookie, 'X-Lists': '1'})[::2] == (200, {'settings': effective})
+    stop_old()
+    new, stop_new = serve(go, password=login_phrase, write=True)
+    importer = signed_in(new)
+    writes = {'Cookie': importer, 'X-Lists': '1'}
+    assert auth_request(new, subscribe, encode(moved), **writes)[::2] == (200, {'settings': effective})
+    assert auth_request(new, key_path, Cookie=importer)[::2] == expected
+    for known in (True, False):
+        assert auth_request(new, '/api/notifications/unsubscribe', encode({'endpoint': changed}), **writes)[::2] == (200, {'known': known, 'ok': True})
+    assert json.loads(push_file.read_bytes()) == {'browsers': []}
+    print('PASS: private Web Push subscription state and the VAPID key survive Rust/Go restarts, validate inputs and preserve settings on renewal')

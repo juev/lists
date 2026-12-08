@@ -186,6 +186,8 @@ In the password-protected write preview, browser sessions can create, list and r
 
 OIDC uses the existing `LISTS_OIDC_*` and `LISTS_WEB_URL` environment variables. The Go preview verifies the ID token signature with provider keys, issuer, audience, expiry and nonce. Email allowlist entries require an explicit verified claim; subject IDs match exactly. The authorization code uses PKCE and the callback also requires the initiating browser's short-lived state cookie. The loopback fixture serves discovery, token exchange and real RSA signing keys; it checks sign-in, replay denial and refusal of bad signatures/claims or a callback from another browser. No hosted identity provider or real browser was tested.
 
+The authenticated write preview can manage Web Push subscriptions and send an on-demand test notification. Rust and Go read the same `web-push.json` and VAPID key across restarts; the live comparison checks validation, unsubscribing and retention of settings when an endpoint changes. A local HTTPS receiver independently decrypts the test payload, verifies the VAPID signature and returns 410 to check durable removal. Runtime delivery refuses redirects and local/private addresses; the receiver test injects its own HTTPS client only after checking that the normal client refuses that listener. Scheduled reminders and delivery to a real browser service have not been verified.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

@@ -39,6 +39,7 @@ type previewAuth struct {
 	writeDB               *sql.DB
 	tokens                *tokenRegistry
 	oidc                  *previewOIDC
+	push                  *pushRegistry
 }
 
 type previewSession struct {

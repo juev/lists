@@ -54,21 +54,15 @@ type tokenUse struct {
 
 func openTokens(root *os.Root) (*tokenRegistry, error) {
 	t := &tokenRegistry{root: root, callers: map[string]*tokenUse{}}
-	info, err := root.Lstat(tokenFile)
+	body, err := readPrivateFile(root, tokenFile, 1<<20)
 	if errors.Is(err, os.ErrNotExist) {
 		return t, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 || info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("API token file must be private, regular and no larger than 1 MiB")
-	}
-	f, err := root.Open(tokenFile)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var file struct{ Tokens []storedToken }
-	body, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
-	if err != nil || len(body) > 1<<20 || json.Unmarshal(body, &file) != nil || file.Tokens == nil || len(file.Tokens) > maxTokens {
+	if json.Unmarshal(body, &file) != nil || file.Tokens == nil || len(file.Tokens) > maxTokens {
 		return nil, errors.New("invalid API token file")
 	}
 	ids, hashes := map[string]bool{}, map[string]bool{}
@@ -84,20 +78,9 @@ func openTokens(root *os.Root) (*tokenRegistry, error) {
 
 // save uses the same file as Rust. Run only one server against that file at a time.
 func (t *tokenRegistry) save(rows []storedToken) error {
-	part := "api-tokens-" + rand.Text() + ".tmp"
-	f, err := t.root.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer t.root.Remove(part)
-	err = json.NewEncoder(f).Encode(map[string][]storedToken{"tokens": rows})
-	if err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	if err := t.root.Rename(part, tokenFile); err != nil {
+	if err := replacePrivateFile(t.root, tokenFile, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(map[string][]storedToken{"tokens": rows})
+	}); err != nil {
 		return err
 	}
 	t.rows = rows

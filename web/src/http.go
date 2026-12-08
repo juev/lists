@@ -69,6 +69,12 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 				routes.HandleFunc("POST /api/tokens", auth.tokens.manage)
 				routes.HandleFunc("POST /api/tokens/revoke", auth.tokens.manage)
 			}
+			if auth.push != nil {
+				routes.HandleFunc("GET /api/notifications/key", auth.push.manage)
+				routes.HandleFunc("POST /api/notifications/subscribe", auth.push.manage)
+				routes.HandleFunc("POST /api/notifications/unsubscribe", auth.push.manage)
+				routes.HandleFunc("POST /api/notifications/test", auth.push.manage)
+			}
 			if root != nil {
 				routes.HandleFunc("POST /api/upload", func(w http.ResponseWriter, r *http.Request) {
 					uploadAttachment(w, r, db, root)
@@ -285,6 +291,16 @@ func serve(addr string) error {
 			auth.tokens, err = openTokens(root)
 			if err != nil {
 				return err
+			}
+			auth.push, err = openPush(root)
+			if err != nil {
+				return err
+			}
+			for _, value := range []string{os.Getenv("LISTS_VAPID_SUBJECT"), os.Getenv("LISTS_WEB_URL")} {
+				if value != "" {
+					auth.push.subject = value
+					break
+				}
 			}
 		}
 		db, err = core.OpenDatabase(data, mode)
