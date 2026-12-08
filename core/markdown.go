@@ -144,9 +144,10 @@ func (b observeMarker) Open(parent ast.Node, r text.Reader, ctx parser.Context) 
 	node, state := b.BlockParser.Open(parent, r, ctx)
 	// Lists treats a single setext dash as an unfinished list item.
 	if node != nil && (node.Kind() != ast.KindHeading || strings.TrimSpace(string(line)) == "-") {
-		check := ctx.Get(markerKey).(*markerAtLine)
-		start := pos.Start + offset
-		check.found = check.found || (start >= check.start && start < check.end)
+		if check, ok := ctx.Get(markerKey).(*markerAtLine); ok {
+			start := pos.Start + offset
+			check.found = check.found || (start >= check.start && start < check.end)
+		}
 	}
 	return node, state
 }
@@ -155,8 +156,9 @@ func (b observeMarker) Continue(node ast.Node, r text.Reader, ctx parser.Context
 	_, pos := r.Position()
 	state := b.BlockParser.Continue(node, r, ctx)
 	if node.Kind() == ast.KindBlockquote && state&parser.Continue != 0 {
-		check := ctx.Get(markerKey).(*markerAtLine)
-		check.found = check.found || (pos.Start >= check.start && pos.Start < check.end)
+		if check, ok := ctx.Get(markerKey).(*markerAtLine); ok {
+			check.found = check.found || (pos.Start >= check.start && pos.Start < check.end)
+		}
 	}
 	return state
 }

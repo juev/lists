@@ -101,14 +101,16 @@ Import and offline restore normalize legacy subtasks with stamped writes (R112):
 
 ### Markdown Return editing
 
-Go's `core.MarkdownNewline` returns a replacement range and caret position in UTF-16. It continues lists, checkboxes and quotes; removes the marker from an empty item; and leaves ordinary text, code and thematic breaks to the editor. A Rust example feeds the same notes and offsets to `markdown_newline`; the Go test checks the full edit, including surrogate-pair rejection, Cyrillic, emoji and the single-dash Setext exception. The function is not wired into the native editors; Markdown layout, spans and table rendering remain on Rust.
+Go's `core.MarkdownNewline` returns a replacement range and caret position in UTF-16. It continues lists, checkboxes and quotes; removes the marker from an empty item; and leaves ordinary text, code and thematic breaks to the editor. A Rust example feeds the same notes and offsets to `markdown_newline`; the Go test checks the full edit, including surrogate-pair rejection, Cyrillic, emoji and the single-dash Setext exception.
+
+`core.MarkdownTables` returns browser-compatible UTF-16 bounds, alignment and cell ranges, without emitting HTML. The same Rust oracle verifies six tables across five notes, including nested lists and quotes, escaped pipes, CRLF, emoji, padded and truncated rows, and non-tables in a fenced code block. The Go helpers are not wired into the web or native editors. General layout and styling spans still use Rust.
 
 This checkpoint builds the root Go module with Go 1.27.4. `govulncheck -test ./...` reported standard-library advisories on Go 1.27.0 and no vulnerabilities on Go 1.27.4. Earlier measurements retain their original toolchains.
 
 ```sh
 cargo build --locked --manifest-path core/Cargo.toml --example markdown_newline
 CGO_ENABLED=0 LISTS_RUST_MARKDOWN="$PWD/core/target/debug/examples/markdown_newline" \
-  go test -count=1 -run '^TestMarkdownNewline' -v ./core
+  go test -count=1 -run '^TestMarkdown' -v ./core
 ```
 
 ## Rust artifact baseline
