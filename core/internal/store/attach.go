@@ -67,7 +67,7 @@ func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source,
 		name = strings.ToValidUTF8(filepath.Base(source), "\uFFFD")
 	}
 	mime := attachmentMIME(name)
-	err = writeTransaction(ctx, db, func(tx *sql.Tx) error {
+	err = writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
 		if err := checkAttachmentTask(tx.QueryRowContext(ctx, attachmentTaskQuery, task), uint64(size), maxTask); err != nil {
 			return err
 		}
@@ -76,7 +76,7 @@ func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source,
 			return err
 		}
 		fields := []taskField{{"task", task}, {"name", name}, {"mime", mime}, {"size", size}, {"sha256", digest}}
-		if err := writeFields(ctx, tx, clock, now, "attachment", id, fields); err != nil {
+		if err := writeNotedFields(ctx, tx, clock, now, "attachment", id, fields, step); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO attachments (id,task_id,name,mime,size,sha256) VALUES (?,?,?,?,?,?)`, id, task, name, mime, size, digest); err != nil {

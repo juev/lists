@@ -155,7 +155,7 @@ func writeTask(ctx context.Context, db *sql.DB, id string, now time.Time, prepar
 }
 
 func writeTasks(ctx context.Context, db *sql.DB, now time.Time, prepare func(*sql.Tx) ([]taskWrite, error)) error {
-	return writeTransaction(ctx, db, func(tx *sql.Tx) error {
+	return writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
 		tasks, err := prepare(tx)
 		if err != nil || len(tasks) == 0 {
 			return err
@@ -165,7 +165,7 @@ func writeTasks(ctx context.Context, db *sql.DB, now time.Time, prepare func(*sq
 			return err
 		}
 		for _, task := range tasks {
-			if err := writeFields(ctx, tx, clock, now, "task", task.id, task.fields); err != nil {
+			if err := writeNotedFields(ctx, tx, clock, now, "task", task.id, task.fields, step); err != nil {
 				return err
 			}
 			if err := materializeTask(ctx, tx, task.id); err != nil {
@@ -209,20 +209,32 @@ func loadWriteClock(ctx context.Context, tx *sql.Tx) (*hlc.Clock, error) {
 }
 
 func writeFields(ctx context.Context, tx *sql.Tx, clock *hlc.Clock, now time.Time, kind, id string, fields []taskField) error {
+	return writeNotedFields(ctx, tx, clock, now, kind, id, fields, nil)
+}
+
+func writeNotedFields(ctx context.Context, tx *sql.Tx, clock *hlc.Clock, now time.Time, kind, id string, fields []taskField, step *undoStep) error {
 	for _, field := range fields {
-		value, err := json.Marshal(field.value)
-		if err != nil {
+		if _, err := writeField(ctx, tx, clock, now, kind, id, field, step); err != nil {
 			return err
-		}
-		changed, err := registers.Apply(ctx, tx, registers.Change{
-			Kind: kind, ID: id, Field: field.name, Value: value, Stamp: clock.Tick(uint64(max(0, now.UnixMilli()))),
-		}, true)
-		if err != nil {
-			return err
-		}
-		if !changed {
-			return errors.New("field stamp did not advance")
 		}
 	}
 	return nil
+}
+
+func writeField(ctx context.Context, tx *sql.Tx, clock *hlc.Clock, now time.Time, kind, id string, field taskField, step *undoStep) (string, error) {
+	value, err := json.Marshal(field.value)
+	if err != nil {
+		return "", err
+	}
+	stamp := clock.Tick(uint64(max(0, now.UnixMilli())))
+	if step != nil {
+		if err := step.note(ctx, tx, undoRegister{undoObject{kind, id}, field.name}, stamp); err != nil {
+			return "", err
+		}
+	}
+	changed, err := registers.Apply(ctx, tx, registers.Change{Kind: kind, ID: id, Field: field.name, Value: value, Stamp: stamp}, true)
+	if err == nil && !changed {
+		err = errors.New("field stamp did not advance")
+	}
+	return stamp, err
 }

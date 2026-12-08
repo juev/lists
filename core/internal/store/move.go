@@ -65,10 +65,20 @@ func MoveTask(ctx context.Context, db *sql.DB, id, list, parent, after string, n
 		if err != nil {
 			return nil, err
 		}
-		writes := make([]taskWrite, 0, len(cuts)+1)
-		for _, cut := range cuts {
-			writes = append(writes, taskWrite{cut, []taskField{{"parent", nil}}})
+		if len(cuts) != 0 {
+			clock, err := loadWriteClock(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			for _, cut := range cuts {
+				if err := writeFields(ctx, tx, clock, now, "task", cut, []taskField{{"parent", nil}}); err != nil {
+					return nil, err
+				}
+				if err := materializeTask(ctx, tx, cut); err != nil {
+					return nil, err
+				}
+			}
 		}
-		return append(writes, taskWrite{id, append(fields, taskField{"pos", pos})}), nil
+		return []taskWrite{{id, append(fields, taskField{"pos", pos})}}, nil
 	})
 }

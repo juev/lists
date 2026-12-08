@@ -39,8 +39,17 @@ func TestMoveTaskDoesNotReviveSuppressedParent(t *testing.T) {
 		}
 	}
 	check(sql.NullString{String: a, Valid: true})
-	if err := MoveTask(ctx, db, a, "inbox", "", "", now); err != nil {
+	history := NewHistory(db)
+	if err := MoveTask(history.ForActor(ctx, "editor"), db, a, "inbox", "", "", now); err != nil {
 		t.Fatal(err)
 	}
 	check(sql.NullString{})
+	if count, err := history.Undo(ctx, "editor", now); err != nil || count != 1 {
+		t.Fatalf("undo: count %d, want 1 (%v)", count, err)
+	}
+	check(sql.NullString{})
+	var parent sql.NullString
+	if err := db.QueryRow(`SELECT eff_parent FROM tasks WHERE id=?`, a).Scan(&parent); err != nil || !parent.Valid || parent.String != b {
+		t.Fatalf("undo did not restore the visible parent: %v (%v)", parent, err)
+	}
 }
