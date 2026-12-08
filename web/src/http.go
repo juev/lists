@@ -65,7 +65,7 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 	if db != nil {
 		if write && auth.requiresSession() {
 			auth.writeDB = db
-			routes.HandleFunc("POST /api/call", writableCalls(db, auth.syncFolder))
+			routes.HandleFunc("POST /api/call", writableCalls(db, auth.syncPass, auth.syncFailure))
 			if auth.tokens != nil {
 				routes.HandleFunc("GET /api/tokens", auth.tokens.manage)
 				routes.HandleFunc("POST /api/tokens", auth.tokens.manage)
@@ -279,16 +279,21 @@ func serve(addr string) error {
 	if write && (data == "" || !auth.requiresSession()) {
 		return errors.New("Go preview writes require a data directory and password or OIDC")
 	}
-	var folderPath string
-	switch os.Getenv("LISTS_SYNC") {
+	transport := os.Getenv("LISTS_SYNC")
+	var location string
+	switch transport {
 	case "", "off":
 	case "folder":
-		folderPath = os.Getenv("LISTS_SYNC_PATH")
-		if !write || folderPath == "" || os.Getenv("LISTS_SYNC_PASSPHRASE") != "" {
-			return errors.New("Go folder sync requires an authenticated writable store and an existing plaintext vault")
-		}
+		location = os.Getenv("LISTS_SYNC_PATH")
+		auth.syncFailure = "folder synchronization failed"
+	case "webdav":
+		location = os.Getenv("LISTS_SYNC_URL")
+		auth.syncFailure = "WebDAV synchronization failed"
 	default:
-		return errors.New("the Go preview only supports folder sync or off")
+		return errors.New("the Go preview only supports folder, WebDAV or off")
+	}
+	if auth.syncFailure != "" && (!write || location == "" || os.Getenv("LISTS_SYNC_PASSPHRASE") != "") {
+		return errors.New("Go sync requires an authenticated writable store and an existing plaintext vault")
 	}
 	var db *sql.DB
 	var root *os.Root
@@ -350,33 +355,42 @@ func serve(addr string) error {
 	if auth.push != nil {
 		workers.Go(func() { auth.push.run(ctx, db) })
 	}
-	if folderPath != "" {
+	if location != "" {
 		gate := make(chan struct{}, 1)
-		auth.syncFolder = func(ctx context.Context) (core.SyncReport, error) {
+		user, password := os.Getenv("LISTS_SYNC_USER"), os.Getenv("LISTS_SYNC_PASSWORD")
+		period := 2 * time.Second
+		if transport == "webdav" {
+			period = time.Minute
+		}
+		auth.syncPass = func(ctx context.Context) (core.SyncReport, error) {
 			select {
 			case gate <- struct{}{}:
 				defer func() { <-gate }()
 			case <-ctx.Done():
 				return core.SyncReport{}, ctx.Err()
 			}
-			return core.SyncFolder(ctx, db, root, folderPath, time.Now())
+			if transport == "webdav" {
+				return core.SyncWebDAV(ctx, db, root, location, user, password, time.Now())
+			}
+			return core.SyncFolder(ctx, db, root, location, time.Now())
 		}
-		workers.Go(func() { runFolderSync(ctx, auth.syncFolder) })
+		workers.Go(func() { runSync(ctx, period, auth.syncPass) })
 	}
 	s := http.Server{Handler: publicRoutes(db, root, auth, write), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	return s.Serve(listener)
 }
 
-func runFolderSync(ctx context.Context, pass func(context.Context) (core.SyncReport, error)) {
-	// shortcut: scan on every tick, add change detection before using large vaults.
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+func runSync(ctx context.Context, period time.Duration, pass func(context.Context) (core.SyncReport, error)) {
+	// shortcut: scan on every tick, add change detection before using large folder vaults.
+	timer := time.NewTimer(period)
+	defer timer.Stop()
 	for ctx.Err() == nil {
 		_, _ = pass(ctx) // The overview reads the saved status.
+		timer.Reset(period)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }

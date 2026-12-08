@@ -7,13 +7,14 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"unicode/utf8"
 
 	"github.com/juev/lists/core"
 )
 
-func writableCalls(db *sql.DB, syncFolder func(context.Context) (core.SyncReport, error)) http.HandlerFunc {
+func writableCalls(db *sql.DB, syncPass func(context.Context) (core.SyncReport, error), syncFailure string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if missingWriteMarker(r) {
 			authError(w, http.StatusBadRequest, "missing X-Lists header")
@@ -42,10 +43,12 @@ func writableCalls(db *sql.DB, syncFolder func(context.Context) (core.SyncReport
 		op := *call.Op
 		if op == "sync" {
 			var report core.SyncReport
-			if syncFolder != nil {
+			if syncPass != nil {
+				ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+				defer cancel()
 				var err error
-				if report, err = syncFolder(r.Context()); err != nil {
-					authError(w, http.StatusBadGateway, "folder synchronization failed")
+				if report, err = syncPass(ctx); err != nil {
+					authError(w, http.StatusBadGateway, syncFailure)
 					return
 				}
 			}

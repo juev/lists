@@ -40,7 +40,8 @@ type previewAuth struct {
 	tokens                *tokenRegistry
 	oidc                  *previewOIDC
 	push                  *pushRegistry
-	syncFolder            func(context.Context) (core.SyncReport, error)
+	syncPass              func(context.Context) (core.SyncReport, error)
+	syncFailure           string
 }
 
 type previewSession struct {
