@@ -95,6 +95,8 @@ A mixed-client test also creates and annotates a task through Go, uses the origi
 
 The Trello test compares independently imported stores with the same `TZ=UTC`: deterministic IDs, open list and card, description, timestamp offsets, label normalization, closed-card reporting, and ordered checklist subtasks with completion state. Re-import preserves the task IDs and does not add duplicate task rows. An active card without an ID is rejected before any writes. As in Rust, comments, members, attachment content and custom fields are not imported.
 
+`import-json PATH` also reads Microsoft To Do lists as a Graph array or a `value` envelope. The Rust comparison checks Inbox mapping, dates, completion, labels, priority, checklist items and recurrence; re-import through the other envelope preserves the rows. Relative recurrences produce a warning, and attached or linked resources are not imported.
+
 `import-csv PATH` reads Todoist project templates. The Rust oracle checks deterministic IDs with blank CSV rows, parent and list mapping, priority, labels, quoted fields and CRLF inside a note. An unrecognized date phrase remains in the notes. A malformed quoted field is rejected before any writes. This command does not yet accept TickTick or OmniFocus CSV.
 
 Import and offline restore normalize legacy subtasks with stamped writes (R112): nested lines move after their former parent, then title-only subtasks lose extras without changing full project tasks. The import fixture agrees with Rust on the ordering of a three-deep chain; a separate restore fixture confirms removal of a legacy note and a live attachment via dirty registers. Import leaves a sync-held tree alone. Online sync normalization remains to be wired.

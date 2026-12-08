@@ -51,32 +51,36 @@ type importDocument struct {
 	Lists, Tasks, Filters []importRow
 }
 
-// ImportJSON adds or updates entities from a Lists v1 document or Trello board.
+func importText(s string) json.RawMessage {
+	data, _ := json.Marshal(s)
+	return data
+}
+
+// ImportJSON adds or updates entities from Lists, Trello or Microsoft To Do.
 func ImportJSON(ctx context.Context, db *sql.DB, data []byte, now time.Time) (ImportReport, error) {
-	var header struct {
-		Format  string
-		Version json.RawMessage
-	}
 	if !utf8.Valid(data) {
 		return ImportReport{}, errors.New("JSON import is not UTF-8")
 	}
-	data = []byte(strings.TrimLeft(string(data), "\ufeff"))
-	if err := json.Unmarshal(data, &header); err != nil {
+	data = []byte(strings.TrimSpace(strings.TrimLeft(string(data), "\ufeff")))
+	if len(data) != 0 && data[0] == '[' {
+		return importMicrosoftToDo(ctx, db, data, now)
+	}
+	var root importRow
+	if err := json.Unmarshal(data, &root); err != nil {
 		return ImportReport{}, err
 	}
-	if header.Format != "lists" {
-		var board importRow
-		if err := json.Unmarshal(data, &board); err != nil || board["cards"] == nil || board["lists"] == nil {
-			return ImportReport{}, errors.New("not a Lists or Trello export")
+	if root.string("format") != "lists" {
+		if root["cards"] == nil || root["lists"] == nil {
+			return importMicrosoftToDo(ctx, db, root["value"], now)
 		}
-		doc, notes, err := trelloImport(board, now)
+		doc, notes, err := trelloImport(root, now)
 		if err != nil {
 			return ImportReport{}, err
 		}
 		return writeImport(ctx, db, "Trello", doc, notes, now)
 	}
 	var version uint64
-	if err := json.Unmarshal(header.Version, &version); err != nil || version != 1 {
+	if err := json.Unmarshal(root["version"], &version); err != nil || version != 1 {
 		return ImportReport{}, errors.New("unsupported Lists export version")
 	}
 	var doc importDocument
