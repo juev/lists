@@ -180,6 +180,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Go `createProject` appends a top-level project in the selected list without
   applying the list's default priority or due date. Its HTTP response matches
   Rust apart from the new ID, and session undo puts the project in Trash.
+- Go `setProject` turns a top-level task into a project that Rust can add
+  full tasks to. The R32 guard refuses to turn it back while it has tasks,
+  including trashed children, and applies to session undo as well. Undo
+  restores the project mark when the project is empty.
 
 From the repository root, after building the Rust example as above:
 

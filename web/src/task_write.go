@@ -18,6 +18,8 @@ var errInvalidTaskID = errors.New("invalid task id")
 var errInvalidTitle = errors.New("invalid task title")
 var errInvalidMoment = errors.New("bad date")
 var errSubtaskField = errors.New("a subtask has a title only")
+var errNestedProject = errors.New("only a top-level task can be a project")
+var errProjectHasTasks = errors.New("a project with tasks is not turned back into a task")
 
 const momentPadding = `[\t\n\f\r ]*`
 
@@ -164,7 +166,20 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 	if expected != "" && edit.previousStamp != expected {
 		return taskEdit{}, nil
 	}
-	if field != "title" && field != "deleted" && field != "done" && field != "wont" {
+	if field == "project" {
+		var nested, hasTasks bool
+		if err := tx.QueryRowContext(ctx, `SELECT eff_parent IS NOT NULL,
+			project AND EXISTS(SELECT 1 FROM tasks c WHERE c.eff_parent=t.id AND c.purged=0 AND c.log_of IS NULL)
+			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&nested, &hasTasks); err != nil {
+			return edit, err
+		}
+		if strings.TrimSpace(value) == "true" && nested {
+			return edit, errNestedProject
+		}
+		if strings.TrimSpace(value) != "true" && hasTasks {
+			return edit, errProjectHasTasks
+		}
+	} else if field != "title" && field != "deleted" && field != "done" && field != "wont" {
 		var subtask bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {

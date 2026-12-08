@@ -838,6 +838,56 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Fatalf("createProject undo did not trash the project: %v", err)
 		}
 	})
+	t.Run("set-project-protects-children", func(t *testing.T) {
+		parent := callRust(map[string]any{"op": "quickAdd", "scope": "inbox", "text": "Project conversion fixture"})["id"]
+		callGo := func(id any, value bool, status int) {
+			t.Helper()
+			body, err := json.Marshal(map[string]any{"op": "setProject", "id": id, "value": value})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != status {
+				t.Fatalf("Go setProject: HTTP %d, want %d: %s", w.Code, status, w.Body.String())
+			}
+		}
+		callGo(parent, true, 200)
+		task := callRust(map[string]any{"op": "quickAdd", "scope": "project:" + parent.(string), "text": "Dated task 13.09.2098"})
+		if task["due"] != "2098-09-13" || task["parent"] != parent {
+			t.Fatalf("Rust did not see the Go project: %+v", task)
+		}
+		callGo(task["id"], true, 400)
+		callGo(parent, false, 400)
+		callRust(map[string]any{"op": "delete", "id": task["id"]})
+		callGo(parent, false, 400)
+		undo := func(want int) {
+			t.Helper()
+			r := httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"undo"}`))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			var status struct{ Changed int }
+			if err := json.NewDecoder(w.Body).Decode(&status); err != nil || w.Code != 200 || status.Changed != want {
+				t.Fatalf("setProject undo: HTTP %d, %+v, %v", w.Code, status, err)
+			}
+		}
+		undo(0)
+		var project bool
+		if err := db.QueryRowContext(t.Context(), `SELECT project FROM tasks WHERE id=?`, parent).Scan(&project); err != nil || !project {
+			t.Fatalf("setProject must preserve a project with tasks: %v", err)
+		}
+		empty := callRust(map[string]any{"op": "createProject", "title": "Empty project"})["id"]
+		callGo(empty, false, 200)
+		undo(1)
+		if err := db.QueryRowContext(t.Context(), `SELECT project FROM tasks WHERE id=?`, empty).Scan(&project); err != nil || !project {
+			t.Fatalf("undo must restore an empty project: %v", err)
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
