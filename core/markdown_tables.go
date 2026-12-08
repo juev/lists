@@ -24,22 +24,19 @@ type MarkdownTableRow struct {
 
 // MarkdownTables returns table bounds and cells in the browser's UTF-16 format.
 func MarkdownTables(note string) []MarkdownTable {
-	tables := []MarkdownTable{}
 	if !utf8.ValidString(note) {
-		return tables
+		return []MarkdownTable{}
 	}
-	units := make([]uint32, len(note)+1)
-	var offset uint32
-	for i, r := range note {
-		units[i] = offset
-		offset += runeUnits(r)
-	}
-	units[len(note)] = offset
+	return markdownTables(note, newlineParser.Parse(text.NewReader([]byte(note))), markdownOffsets(note))
+}
+
+func markdownTables(note string, root ast.Node, units []uint32) []MarkdownTable {
+	tables := []MarkdownTable{}
 	lineEnd := func(start int) int {
 		line, _, _ := strings.Cut(note[start:], "\n")
 		return start + len(strings.TrimRight(line, " \t\r"))
 	}
-	root := newlineParser.Parse(text.NewReader([]byte(note)))
+
 	_ = ast.Walk(root, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		table, ok := n.(*tableast.Table)
 		if !entering || !ok {
