@@ -151,6 +151,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   reads back a monthly rule anchored on the original 31st, an interval raised
   from zero to one, and a weekly rule with weekdays and a remaining count.
   This does not exercise completing or advancing a recurring task in Go.
+- Go soft deletion, restoration and undo update inherited visibility in the
+  existing SQLite tree. On a Rust-created parent and subtasks, restoring the
+  parent reveals an inherited-hidden subtask without restoring a subtask that
+  was trashed independently. Permanent purge is not part of this check.
 
 From the repository root, after building the Rust example as above:
 

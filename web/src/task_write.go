@@ -94,6 +94,8 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		projection = `UPDATE tasks SET remind=? WHERE id=? AND purged=0`
 	case "repeat":
 		projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
+	case "deleted":
+		projection = `UPDATE tasks SET deleted=? WHERE id=? AND purged=0`
 	default:
 		if !isTag {
 			return edit, errors.New("unsupported task field")
@@ -127,7 +129,7 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 	if expected != "" && edit.previousStamp != expected {
 		return taskEdit{}, nil
 	}
-	if field != "title" {
+	if field != "title" && field != "deleted" {
 		var subtask bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
@@ -177,7 +179,9 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 
 func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, value string) error {
 	var projected any
-	if field == "repeat" {
+	if field == "deleted" {
+		projected = strings.TrimSpace(value) == "true"
+	} else if field == "repeat" {
 		if value != "null" {
 			projected = value
 		}
@@ -204,6 +208,16 @@ func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, va
 	}
 	if count != 1 {
 		return sql.ErrNoRows
+	}
+	if field == "deleted" {
+		// Parent links do not change, so only this subtree's visibility needs recomputing.
+		_, err := tx.ExecContext(ctx, `WITH RECURSIVE subtree(id,gone) AS (
+			SELECT t.id, t.deleted OR t.purged OR coalesce(p.eff_deleted,0)
+			FROM tasks t LEFT JOIN tasks p ON p.id=t.eff_parent WHERE t.id=?
+			UNION
+			SELECT t.id, t.deleted OR t.purged OR s.gone FROM tasks t JOIN subtree s ON t.eff_parent=s.id
+		) UPDATE tasks SET eff_deleted=s.gone FROM subtree s WHERE tasks.id=s.id AND tasks.eff_deleted!=s.gone`, id)
+		return err
 	}
 	return nil
 }

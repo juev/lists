@@ -291,7 +291,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
-			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind", "setRepeat", "addTag", "removeTag":
+			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind", "setRepeat", "addTag", "removeTag", "delete", "restore":
 				field := strings.ToLower(strings.TrimPrefix(op, "set"))
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil {
@@ -317,6 +317,9 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 						return
 					}
 					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatBool(op == "addTag"), "", time.Now())
+				} else if op == "delete" || op == "restore" {
+					field = "deleted"
+					edit, err = writeTaskField(r.Context(), db, id, field, strconv.FormatBool(op == "delete"), "", time.Now())
 				} else if field == "repeat" {
 					value := string(fields["value"])
 					if value == "" {

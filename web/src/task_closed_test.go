@@ -409,6 +409,49 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Errorf("Go %s: HTTP %d, want %d", path, w.Code, status)
 		}
 	}
+	t.Run("trash-and-restore-parent", func(t *testing.T) {
+		inherited := callRust(map[string]any{"op": "addSubtask", "parent": original, "title": "Still open"})["id"]
+		callGo := func(op string, id any) {
+			t.Helper()
+			body, err := json.Marshal(map[string]any{"op": op, "id": id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != 200 {
+				t.Fatalf("Go %s: HTTP %d, want 200: %s", op, w.Code, w.Body.String())
+			}
+		}
+		hidden := func(id any, own, effective bool) {
+			t.Helper()
+			var gotOwn, gotEffective bool
+			if err := db.QueryRowContext(t.Context(), `SELECT deleted,eff_deleted FROM tasks WHERE id=?`, id).Scan(&gotOwn, &gotEffective); err != nil {
+				t.Fatal(err)
+			}
+			if gotOwn != own || gotEffective != effective {
+				t.Fatalf("task %s deletion = %t/%t, want %t/%t", id, gotOwn, gotEffective, own, effective)
+			}
+		}
+		callGo("delete", subtask)
+		callGo("delete", original)
+		hidden(original, true, true)
+		hidden(subtask, true, true)
+		hidden(inherited, false, true)
+		callGo("restore", original)
+		hidden(original, false, false)
+		hidden(subtask, true, true)
+		hidden(inherited, false, false)
+		callGo("undo", "")
+		hidden(original, true, true)
+		callGo("undo", "")
+		hidden(original, false, false)
+		callGo("undo", "")
+		hidden(subtask, false, false)
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
