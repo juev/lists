@@ -13,16 +13,6 @@ import (
 
 var errListName = errors.New("list name is empty")
 
-func renameList(ctx context.Context, db *sql.DB, id, name string, now time.Time) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return errListName
-	}
-	value, _ := json.Marshal(name)
-	_, err := writeField(ctx, db, "list", id, "name", string(value), "", now)
-	return err
-}
-
 func createList(ctx context.Context, db *sql.DB, name string, now time.Time) (map[string]any, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {

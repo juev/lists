@@ -111,6 +111,12 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 		switch field {
 		case "name":
 			projection = `UPDATE lists SET name=? WHERE id=? AND deleted=0`
+		case "color":
+			projection = `UPDATE lists SET color=? WHERE id=? AND deleted=0`
+		case "sort":
+			projection = `UPDATE lists SET sort=? WHERE id=? AND deleted=0`
+		case "show_done":
+			projection = `UPDATE lists SET show_done=? WHERE id=? AND deleted=0`
 		case "pos":
 			projection = `UPDATE lists SET pos=? WHERE id=? AND deleted=0`
 		case "today_sort", "today_order_current", "today_order_overdue":
@@ -241,7 +247,7 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 
 func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, value string) error {
 	var projected any
-	if field == "deleted" || field == "project" {
+	if field == "deleted" || field == "project" || field == "show_done" {
 		projected = strings.TrimSpace(value) == "true"
 	} else if field == "repeat" {
 		if value != "null" {

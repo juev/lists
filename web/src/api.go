@@ -303,19 +303,53 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
-			case "renameList":
-				var id, name string
-				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 || json.Unmarshal(fields["value"], &name) != nil {
-					apiError(w, 400, "invalid list id or name")
+			case "renameList", "setListColor", "setListSort", "setListShowDone":
+				var id string
+				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
+					apiError(w, 400, "invalid list id")
 					return
 				}
-				switch err := renameList(r.Context(), db, id, name, time.Now()); {
-				case errors.Is(err, errListName):
-					apiError(w, 400, err.Error())
+				var key string
+				var value any
+				var text *string
+				_ = json.Unmarshal(fields["value"], &text)
+				switch op {
+				case "renameList":
+					if text == nil || strings.TrimSpace(*text) == "" {
+						apiError(w, 400, errListName.Error())
+						return
+					}
+					key, value = "name", strings.TrimSpace(*text)
+				case "setListColor":
+					key, value = "color", ""
+					if text != nil {
+						value = *text
+					}
+				case "setListSort":
+					if text == nil {
+						apiError(w, 400, "value")
+						return
+					}
+					key, value = "sort", "manual"
+					switch *text {
+					case "due", "start", "priority":
+						value = *text
+					case "title":
+						apiError(w, 501, store.ErrTitleSort.Error())
+						return
+					}
+				case "setListShowDone":
+					var show bool
+					_ = json.Unmarshal(fields["value"], &show)
+					key, value = "show_done", show
+				}
+				raw, _ := json.Marshal(value)
+				_, err := writeField(r.Context(), db, "list", id, key, string(raw), "", time.Now())
+				switch {
 				case errors.Is(err, sql.ErrNoRows):
 					apiError(w, 404, "list not found")
 				case err != nil:
-					apiError(w, 500, "could not rename list")
+					apiError(w, 500, "could not update list")
 				default:
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}

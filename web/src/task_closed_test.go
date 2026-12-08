@@ -1228,6 +1228,49 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		}
 		t.Fatal("Rust did not read the trimmed name written by Go")
 	})
+	t.Run("list-settings-are-readable-by-rust", func(t *testing.T) {
+		id := callRust(map[string]any{"op": "createList", "name": "List settings fixture"})["id"]
+		for _, tc := range []struct {
+			op     string
+			value  any
+			status int
+		}{
+			{"setListColor", "#abc123", 200}, {"setListShowDone", true, 200},
+			{"setListSort", "priority", 200}, {"setListSort", "title", 501},
+		} {
+			body, err := json.Marshal(map[string]any{"op": tc.op, "id": id, "value": tc.value})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("Go %s (%v): HTTP %d, want %d: %s", tc.op, tc.value, w.Code, tc.status, w.Body.String())
+			}
+		}
+		request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/overview", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var data struct{ Lists []map[string]any }
+		if err := json.NewDecoder(res.Body).Decode(&data); err != nil || res.StatusCode != 200 {
+			t.Fatalf("Rust overview: HTTP %d: %v", res.StatusCode, err)
+		}
+		for _, l := range data.Lists {
+			if l["id"] == id && l["color"] == "#abc123" && l["showDone"] == true && l["sort"] == "priority" {
+				return
+			}
+		}
+		t.Fatal("Rust did not see the persisted list settings")
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
