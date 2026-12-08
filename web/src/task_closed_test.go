@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -401,6 +402,38 @@ func TestTaskScopesMatchRust(t *testing.T) {
 				}
 			})
 		}
+		t.Run("remove-and-undo-attachment", func(t *testing.T) {
+			for _, tc := range []struct {
+				op     string
+				status int
+			}{{"removeAttachment", 404}, {"undo", 200}} {
+				body, err := json.Marshal(map[string]any{"op": tc.op, "id": attachment})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+				r.AddCookie(cookies[0])
+				r.Header.Set("X-Lists", "1")
+				w := httptest.NewRecorder()
+				goWeb.ServeHTTP(w, r)
+				if w.Code != 200 {
+					t.Fatalf("%s: HTTP %d, want 200: %s", tc.op, w.Code, w.Body.String())
+				}
+				req, err := http.NewRequestWithContext(t.Context(), "GET", base+filePath, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(res.Body)
+				res.Body.Close()
+				if err != nil || res.StatusCode != tc.status || tc.status == 200 && string(data) != "%PDF-1.4\n" {
+					t.Fatalf("Rust after %s: HTTP %d, %v", tc.op, res.StatusCode, err)
+				}
+			}
+		})
 	})
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
 	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404, "filter:missing": 404} {

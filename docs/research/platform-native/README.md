@@ -221,6 +221,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   single transaction. Rust sees both views cleared; a blocked write rolls
   back the entire purge. A Completed cutoff excludes tasks finished on that
   day, and an invalid cutoff never falls back to deleting everything.
+- Go removes an attachment via a stamped deletion flag without removing its
+  content. Rust refuses the download after deletion and serves the original
+  bytes again after Go Undo.
 
 From the repository root, after building the Rust example as above:
 

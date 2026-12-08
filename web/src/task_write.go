@@ -138,6 +138,11 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 		default:
 			return edit, errors.New("unsupported filter field")
 		}
+	} else if kind == "attachment" {
+		if field != "deleted" {
+			return edit, errors.New("unsupported attachment field")
+		}
+		projection = `INSERT INTO attachments(deleted,id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted`
 	} else if kind == "settings" {
 		if field != "keep_done" {
 			return edit, errors.New("unsupported setting")

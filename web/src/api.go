@@ -411,15 +411,23 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					return
 				}
 				apiJSON(w, 200, map[string]int{"removed": removed})
-			case "deleteFilter":
+			case "deleteFilter", "removeAttachment":
+				kind := "filter"
+				if op == "removeAttachment" {
+					kind = "attachment"
+				}
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
-					apiError(w, 400, "invalid filter id")
+					apiError(w, 400, "invalid "+kind+" id")
 					return
 				}
-				if _, err := writeField(r.Context(), db, "filter", id, "deleted", "true", "", time.Now()); err != nil {
-					apiError(w, 500, "could not delete filter")
+				edit, err := writeField(r.Context(), db, kind, id, "deleted", "true", "", time.Now())
+				if err != nil {
+					apiError(w, 500, "could not delete "+kind)
 					return
+				}
+				if kind == "attachment" {
+					pushEdit(cookie.Value, []taskEdit{edit})
 				}
 				apiJSON(w, 200, map[string]bool{"ok": true})
 			case "deleteList":
