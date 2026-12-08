@@ -134,6 +134,15 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Priority edits persist as stamped integers, map out-of-range input to no
   priority, and are undone one at a time. The Rust API reads the result after
   each change and undo, including the return to the initial unset priority.
+- Start, due and reminder edits preserve the submitted floating date or
+  minute, including the unpadded fields accepted by Rust. The fixture checks
+  a leap date, legacy minute forms, null clearing, undo, and rejection of an
+  impossible date, hour 24, and a timezone suffix. This covers persistence,
+  not firing reminder notifications. The [HTTP probe](compare-moments.py)
+  matched 78 edit/readback pairs (26 values for each of the three operations)
+  on the live Go and Rust binaries. Reproduce with
+  `CGO_ENABLED=0 go build -o "$scratch/lists-web-go" ./web/src` and
+  `python3 docs/research/platform-native/compare-moments.py "$scratch/target/debug/lists-web" "$scratch/lists-web-go" "$scratch/target/debug/examples/lists"`.
 
 From the repository root, after building the Rust example as above:
 

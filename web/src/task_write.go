@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,7 +16,29 @@ import (
 
 var errInvalidTaskID = errors.New("invalid task id")
 var errInvalidTitle = errors.New("invalid task title")
+var errInvalidMoment = errors.New("bad date")
 var errSubtaskField = errors.New("a subtask has a title only")
+
+const momentPadding = `[\t\n\f\r ]*`
+
+// The Rust parser accepts unpadded fields and leading ASCII padding on numbers.
+var taskMoment = regexp.MustCompile(`^([+-]?)` + momentPadding + `([0-9]{1,4})-` +
+	momentPadding + `([0-9]{1,2})-` + momentPadding + `([0-9]{1,2})` +
+	`(?:T` + momentPadding + `([0-9]{1,2}):` + momentPadding + `([0-9]{1,2}))?$`)
+
+func validTaskMoment(text string) bool {
+	parts := taskMoment.FindStringSubmatch(text)
+	if parts == nil || (parts[5] == "" && len(text) != 10) {
+		return false
+	}
+	year, _ := strconv.Atoi(parts[1] + parts[2])
+	month, _ := strconv.Atoi(parts[3])
+	day, _ := strconv.Atoi(parts[4])
+	hour, _ := strconv.Atoi(parts[5])
+	minute, _ := strconv.Atoi(parts[6])
+	y, m, d := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC).Date()
+	return y == year && int(m) == month && d == day && hour < 24 && minute < 60
+}
 
 type taskEdit struct {
 	id, field, before, previousStamp, written string
@@ -31,6 +55,15 @@ func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now t
 	}
 	if (field == "title" && text == "") || !utf8.ValidString(text) {
 		return taskEdit{}, errInvalidTitle
+	}
+	switch field {
+	case "start", "due", "remind":
+		if text == "" {
+			return writeTaskField(ctx, db, id, field, "null", "", now)
+		}
+		if !validTaskMoment(text) {
+			return taskEdit{}, errInvalidMoment
+		}
 	}
 	value, _ := json.Marshal(text)
 	return writeTaskField(ctx, db, id, field, string(value), "", now)
@@ -49,6 +82,12 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		projection = `UPDATE tasks SET notes=? WHERE id=? AND purged=0`
 	case "priority":
 		projection = `UPDATE tasks SET priority=? WHERE id=? AND purged=0`
+	case "start":
+		projection = `UPDATE tasks SET start=? WHERE id=? AND purged=0`
+	case "due":
+		projection = `UPDATE tasks SET due=? WHERE id=? AND purged=0`
+	case "remind":
+		projection = `UPDATE tasks SET remind=? WHERE id=? AND purged=0`
 	default:
 		return edit, errors.New("unsupported task field")
 	}
@@ -109,7 +148,7 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 			return edit, err
 		}
 		projected = min(3, max(0, n))
-	} else {
+	} else if value != "null" || field == "title" || field == "notes" {
 		var text string
 		if err := json.Unmarshal([]byte(value), &text); err != nil {
 			return edit, err

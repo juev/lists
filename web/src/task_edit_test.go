@@ -144,4 +144,23 @@ func TestTaskEditsUndoPerSession(t *testing.T) {
 	read("priority", float64(1))
 	undo(a, 1)
 	read("priority", float64(0))
+
+	for _, edit := range []struct{ op, field, value string }{
+		{"setDue", "due", "2024-02-29"},
+		{"setStart", "start", "2024-2-9T9:5"},
+		{"setRemind", "remind", "+2024-02-29T 9:05"},
+	} {
+		post(a, edit.op, edit.value, true, 200)
+		read(edit.field, edit.value)
+		for _, bad := range []string{"2023-02-29", "2024-02-29T24:00", "2024-02-29T09:05Z"} {
+			post(a, edit.op, bad, true, 400)
+			read(edit.field, edit.value)
+		}
+		post(a, edit.op, nil, true, 200)
+		read(edit.field, nil)
+		undo(a, 1)
+		read(edit.field, edit.value)
+		undo(a, 1)
+		read(edit.field, nil)
+	}
 }

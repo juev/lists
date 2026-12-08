@@ -288,7 +288,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 			}
 			stack := history[cookie.Value]
 			switch op {
-			case "setTitle", "setNotes", "setPriority":
+			case "setTitle", "setNotes", "setPriority", "setStart", "setDue", "setRemind":
 				field := strings.ToLower(strings.TrimPrefix(op, "set"))
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil {
@@ -312,7 +312,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					edit, err = editTaskText(r.Context(), db, id, field, text, time.Now())
 				}
 				switch {
-				case errors.Is(err, errInvalidTaskID), errors.Is(err, errInvalidTitle), errors.Is(err, errSubtaskField):
+				case errors.Is(err, errInvalidTaskID), errors.Is(err, errInvalidTitle), errors.Is(err, errInvalidMoment), errors.Is(err, errSubtaskField):
 					apiError(w, 400, err.Error())
 				case errors.Is(err, sql.ErrNoRows):
 					apiError(w, 404, "task "+id)
