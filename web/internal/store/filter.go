@@ -44,6 +44,60 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 
 var filterPriorities = []string{"none", "low", "medium", "high"}
 
+// NormalizeFilter validates API input before applying the stored filter defaults.
+func NormalizeFilter(raw json.RawMessage) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("bad filter")
+	}
+	for key := range fields {
+		switch key {
+		case "list_ids", "tags", "min_priority", "status", "text", "due":
+		default:
+			delete(fields, key)
+		}
+	}
+	for _, key := range []string{"list_ids", "tags"} {
+		if value, ok := fields[key]; ok {
+			var entries []*string
+			if json.Unmarshal(value, &entries) != nil || entries == nil || slices.Contains(entries, nil) {
+				return nil, fmt.Errorf("bad filter %s", key)
+			}
+		}
+	}
+	for key, allowed := range map[string][]string{
+		"min_priority": filterPriorities, "status": {"open", "done", "wont", "all"}, "text": nil,
+	} {
+		if value, ok := fields[key]; ok {
+			var text *string
+			if json.Unmarshal(value, &text) != nil || text == nil || allowed != nil && !slices.Contains(allowed, *text) {
+				return nil, fmt.Errorf("bad filter %s", key)
+			}
+		}
+	}
+	if value, ok := fields["due"]; ok {
+		var due map[string]json.RawMessage
+		var kind string
+		if json.Unmarshal(value, &due) != nil || json.Unmarshal(due["kind"], &kind) != nil || !slices.Contains([]string{"any", "nodate", "overdue", "today", "next"}, kind) {
+			return nil, fmt.Errorf("bad filter due")
+		}
+		if kind == "next" {
+			var days *uint32
+			if json.Unmarshal(due["days"], &days) != nil || days == nil {
+				return nil, fmt.Errorf("bad filter days")
+			}
+			fields["due"], _ = json.Marshal(map[string]any{"kind": kind, "days": *days})
+		} else {
+			fields["due"], _ = json.Marshal(map[string]string{"kind": kind})
+		}
+	}
+	clean, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(parseFilter(string(clean)))
+}
+
 func parseFilter(raw string) filterSpec {
 	spec := filterSpec{}
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {

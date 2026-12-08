@@ -213,6 +213,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   whole minutes as numbers, other durations as second strings, and `day`
   for end of day. Rust reads back each representation, including the cap
   at one day; invalid inputs leave the setting unchanged.
+- Go creates, updates and deletes saved filters with stamped registers and
+  transactional projections. Rust reads the generated filter and applies
+  its conditions, sees updated name and date window, and no longer sees it
+  after deletion. Invalid criteria are refused without changing the filter.
 
 From the repository root, after building the Rust example as above:
 

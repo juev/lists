@@ -353,6 +353,50 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				default:
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
+			case "createFilter", "updateFilter":
+				var name string
+				if json.Unmarshal(fields["name"], &name) != nil || strings.TrimSpace(name) == "" {
+					apiError(w, 400, "filter name is empty")
+					return
+				}
+				spec, err := store.NormalizeFilter(fields["spec"])
+				if err != nil {
+					apiError(w, 400, err.Error())
+					return
+				}
+				if op == "updateFilter" {
+					var id string
+					if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
+						apiError(w, 400, "invalid filter id")
+						return
+					}
+					switch err := updateFilter(r.Context(), db, id, strings.TrimSpace(name), spec, time.Now()); {
+					case errors.Is(err, sql.ErrNoRows):
+						apiError(w, 404, "filter not found")
+					case err != nil:
+						apiError(w, 500, "could not update filter")
+					default:
+						apiJSON(w, 200, map[string]bool{"ok": true})
+					}
+					return
+				}
+				id, err := createFilter(r.Context(), db, strings.TrimSpace(name), spec, time.Now())
+				if err != nil {
+					apiError(w, 500, "could not create filter")
+					return
+				}
+				apiJSON(w, 200, map[string]string{"id": id})
+			case "deleteFilter":
+				var id string
+				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
+					apiError(w, 400, "invalid filter id")
+					return
+				}
+				if _, err := writeField(r.Context(), db, "filter", id, "deleted", "true", "", time.Now()); err != nil {
+					apiError(w, 500, "could not delete filter")
+					return
+				}
+				apiJSON(w, 200, map[string]bool{"ok": true})
 			case "deleteList":
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {

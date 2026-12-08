@@ -125,6 +125,19 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 		default:
 			return edit, errors.New("unsupported list field")
 		}
+	} else if kind == "filter" {
+		switch field {
+		case "name":
+			projection = `UPDATE filters SET name=? WHERE id=? AND deleted=0`
+		case "spec":
+			projection = `UPDATE filters SET spec=? WHERE id=? AND deleted=0`
+		case "deleted":
+			projection = `INSERT INTO filters(deleted,id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted`
+		case "pos":
+			projection = `UPDATE filters SET pos=? WHERE id=? AND deleted=0`
+		default:
+			return edit, errors.New("unsupported filter field")
+		}
 	} else if kind == "settings" {
 		if field != "keep_done" {
 			return edit, errors.New("unsupported setting")
@@ -255,7 +268,7 @@ func projectField(ctx context.Context, tx *sql.Tx, kind, field, projection, id, 
 	var projected any
 	if field == "deleted" || field == "project" || field == "show_done" {
 		projected = strings.TrimSpace(value) == "true"
-	} else if field == "repeat" {
+	} else if field == "repeat" || field == "spec" {
 		if value != "null" {
 			projected = value
 		}

@@ -1383,6 +1383,123 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 		}
 	})
+	t.Run("go-created-filter-selects-the-same-task-in-rust", func(t *testing.T) {
+		name := "Filter write fixture"
+		task := callRust(map[string]any{"op": "quickAdd", "scope": "inbox", "text": "Filter write sample #match_filter_write"})["id"]
+		body, err := json.Marshal(map[string]any{"op": "createFilter", "name": name, "spec": map[string]any{"tags": []string{"match_filter_write"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("createFilter: HTTP %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var saved struct{ ID string }
+		if err := json.NewDecoder(w.Body).Decode(&saved); err != nil || saved.ID == "" {
+			t.Fatalf("createFilter id: %+v %v", saved, err)
+		}
+		request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/tasks?scope="+url.QueryEscape("filter:"+saved.ID), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var tasks []map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&tasks); err != nil || res.StatusCode != 200 || len(tasks) != 1 || tasks[0]["id"] != task {
+			t.Fatalf("Rust filter: HTTP %d: %v %v", res.StatusCode, tasks, err)
+		}
+	})
+	t.Run("update-filter-preserves-the-original-on-invalid-input", func(t *testing.T) {
+		id := callRust(map[string]any{"op": "createFilter", "name": "Before", "spec": map[string]any{"status": "done"}})["id"].(string)
+		for _, tc := range []struct {
+			spec string
+			code int
+		}{
+			{`{"status":"wont","due":{"kind":"next","days":3}}`, 200},
+			{`{"status":"all","tags":[null]}`, 400}, {`{"due":{"kind":"next","days":4294967296}}`, 400}, {`null`, 400},
+		} {
+			body, err := json.Marshal(map[string]any{"op": "updateFilter", "id": id, "name": "  After  ", "spec": json.RawMessage(tc.spec)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != tc.code {
+				t.Fatalf("updateFilter: HTTP %d, want %d: %s", w.Code, tc.code, w.Body.String())
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", base+"/api/overview", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var overview struct {
+			Filters []struct {
+				ID, Name string
+				Spec     struct {
+					Status string
+					Due    struct {
+						Kind string
+						Days int
+					}
+				}
+			}
+		}
+		if err := json.NewDecoder(res.Body).Decode(&overview); err != nil || res.StatusCode != 200 {
+			t.Fatalf("Rust overview: HTTP %d: %v", res.StatusCode, err)
+		}
+		for _, f := range overview.Filters {
+			if f.ID == id && f.Name == "After" && f.Spec.Status == "wont" && f.Spec.Due.Kind == "next" && f.Spec.Due.Days == 3 {
+				return
+			}
+		}
+		t.Fatal("Rust did not read the updated filter")
+	})
+	t.Run("deleted-filter-is-gone-in-rust", func(t *testing.T) {
+		id := callRust(map[string]any{"op": "createFilter", "name": "Delete filter fixture", "spec": map[string]any{}})["id"].(string)
+		body, err := json.Marshal(map[string]any{"op": "deleteFilter", "id": id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("deleteFilter: HTTP %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var deleted bool
+		if err := db.QueryRowContext(ctx, `SELECT value='true' AND dirty=1 FROM fields WHERE kind='filter' AND id=? AND field='deleted'`, id).Scan(&deleted); err != nil || !deleted {
+			t.Fatalf("filter tombstone missing: %v", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", base+"/api/tasks?scope="+url.QueryEscape("filter:"+id), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 404 {
+			t.Fatalf("Rust sees deleted filter: HTTP %d", res.StatusCode)
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
