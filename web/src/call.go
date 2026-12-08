@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
+
 	"unicode/utf8"
 
 	"github.com/juev/lists/core"
@@ -35,46 +35,77 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			}
 			return
 		}
-		var call struct{ Op, ID, Value *string }
+		var call struct {
+			Op, ID *string
+			Value  json.RawMessage
+		}
 		if !utf8.Valid(body) || json.Unmarshal(body, &call) != nil || call.Op == nil {
 			authError(w, http.StatusBadRequest, "invalid: missing or invalid op")
 			return
 		}
-		now := time.Now()
-		ctx := r.Context()
-		switch *call.Op {
-		case "setTitle":
-			if call.ID == nil || call.Value == nil {
-				field := "value"
-				if call.ID == nil {
-					field = "id"
-				}
-				authError(w, http.StatusBadRequest, "invalid: missing "+field)
-				return
-			}
-			if strings.TrimSpace(*call.Value) == "" {
-				authError(w, http.StatusBadRequest, "invalid: title is empty")
-				return
-			}
-			err := core.RenameTask(history.ForActor(ctx, ""), db, *call.ID, *call.Value, now)
-			if errors.Is(err, sql.ErrNoRows) {
-				authError(w, http.StatusNotFound, "not found: task "+*call.ID)
-				return
-			}
-			if err != nil {
-				authError(w, http.StatusInternalServerError, "could not set title")
-				return
-			}
-			jsonReply(w, http.StatusOK, map[string]bool{"ok": true})
-		case "undo":
-			count, err := history.Undo(ctx, "", now)
+		now := browserNow(r)
+		ctx := history.ForActor(r.Context(), "")
+		op := *call.Op
+		if op == "undo" {
+			count, err := history.Undo(r.Context(), "", now)
 			if err != nil {
 				authError(w, http.StatusInternalServerError, "could not undo edit")
 				return
 			}
 			jsonReply(w, http.StatusOK, map[string]int{"changed": count})
+			return
+		}
+		if call.ID == nil {
+			authError(w, http.StatusBadRequest, "invalid: missing id")
+			return
+		}
+		id := *call.ID
+		var text *string
+		_ = json.Unmarshal(call.Value, &text)
+		var reply any = map[string]bool{"ok": true}
+		switch op {
+		case "setTitle":
+			if text == nil {
+				authError(w, http.StatusBadRequest, "invalid: missing value")
+				return
+			}
+			if strings.TrimSpace(*text) == "" {
+				authError(w, http.StatusBadRequest, "invalid: title is empty")
+				return
+			}
+			err = core.RenameTask(ctx, db, id, *text, now)
+		case "setNotes":
+			err = core.SetTaskNotes(ctx, db, id, stringValue(text), now)
+		case "setStart", "setDue", "setRemind":
+			err = core.SetTaskDate(ctx, db, id, strings.ToLower(op[3:]), stringValue(text), now)
+		case "setPriority":
+			var priority int
+			if json.Unmarshal(call.Value, &priority) != nil || priority < 1 || priority > 3 {
+				priority = 0
+			}
+			err = core.SetTaskPriority(ctx, db, id, priority, now)
+		case "complete", "wontDo":
+			reply, err = core.CompleteTask(ctx, db, id, op == "wontDo", now)
 		default:
-			authError(w, http.StatusBadRequest, "invalid: unknown operation "+*call.Op)
+			authError(w, http.StatusBadRequest, "invalid: unknown operation "+op)
+			return
+		}
+		switch {
+		case err == nil:
+			jsonReply(w, http.StatusOK, reply)
+		case errors.Is(err, sql.ErrNoRows):
+			authError(w, http.StatusNotFound, "not found: task "+id)
+		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField):
+			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
+		default:
+			authError(w, http.StatusInternalServerError, "could not edit task")
 		}
 	}
+}
+
+func stringValue(value *string) string {
+	if value != nil {
+		return *value
+	}
+	return ""
 }

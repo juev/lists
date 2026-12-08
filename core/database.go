@@ -33,6 +33,8 @@ func OpenDatabase(dir, mode string) (*sql.DB, error) {
 }
 
 var ErrBadScope = errors.New("bad scope")
+var ErrTaskDate = store.ErrTaskDate
+var ErrSubtaskField = store.ErrSubtaskField
 
 type ActionHistory = store.History
 
@@ -40,6 +42,22 @@ func NewHistory(db *sql.DB) *ActionHistory { return store.NewHistory(db) }
 
 func RenameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time) error {
 	return store.RenameTask(ctx, db, id, title, now)
+}
+
+func SetTaskNotes(ctx context.Context, db *sql.DB, id, notes string, now time.Time) error {
+	return store.SetTaskNotes(ctx, db, id, notes, now)
+}
+
+func SetTaskDate(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
+	return store.SetTaskDate(ctx, db, id, field, value, now)
+}
+
+func SetTaskPriority(ctx context.Context, db *sql.DB, id string, priority int, now time.Time) error {
+	return store.SetTaskPriority(ctx, db, id, priority, now)
+}
+
+func CompleteTask(ctx context.Context, db *sql.DB, id string, wont bool, now time.Time) (store.OpenTask, error) {
+	return store.CompleteTask(ctx, db, id, wont, now)
 }
 
 func ReadOverview(ctx context.Context, db *sql.DB, root *os.Root, now time.Time) (map[string]any, error) {

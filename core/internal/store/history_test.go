@@ -214,7 +214,7 @@ func TestUndoRepeatRestoresDatesAndKeepsOccurrenceIdentity(t *testing.T) {
 	if err := SetTaskRepeat(ctx, db, id, `{"freq":"daily","interval":1,"count":3}`, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := CompleteTask(history.ForActor(ctx, "editor"), db, id, true, now); err != nil {
+	if _, err := CompleteTask(history.ForActor(ctx, "editor"), db, id, true, now); err != nil {
 		t.Fatal(err)
 	}
 	var logID string

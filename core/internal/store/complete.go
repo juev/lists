@@ -8,46 +8,56 @@ import (
 )
 
 // CompleteTask closes a task or advances its recurring occurrence.
-func CompleteTask(ctx context.Context, db *sql.DB, id string, wont bool, now time.Time) error {
-	return writeTasks(ctx, db, now, func(tx *sql.Tx) ([]taskWrite, error) {
-		found, err := queryTasks(ctx, tx, `WHERE t.id=? AND t.purged=0`, id)
-		if err != nil {
-			return nil, err
+func CompleteTask(ctx context.Context, db *sql.DB, id string, wont bool, now time.Time) (OpenTask, error) {
+	var result OpenTask
+	err := writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
+		if err := applyTaskWrites(ctx, tx, step, now, func(tx *sql.Tx) ([]taskWrite, error) {
+			return prepareTaskClosure(ctx, tx, id, wont, now)
+		}); err != nil {
+			return err
 		}
-		if len(found) == 0 {
-			return nil, sql.ErrNoRows
-		}
-		task := found[0]
-		if task.Done != nil {
-			return nil, nil
-		}
-		family, err := loadCompletionFamily(ctx, tx, id)
-		if err != nil {
-			return nil, err
-		}
-		moment := now.Format("2006-01-02T15:04")
-		if task.Repeat != nil {
-			anchor := task.Due
-			if anchor == nil {
-				anchor = task.Start
-			}
-			y, m, d := now.Date()
-			from := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
-			if date, ok := parseTaskDate(anchor); ok {
-				from = date
-			}
-			if next := task.Repeat.nextOccurrence(from.Format(dateLayout), now); next != "" {
-				return advanceOccurrence(ctx, tx, task, family, from, next, moment, wont)
-			}
-		}
-		var tasks []taskWrite
-		for _, child := range family {
-			if !child.done.Valid {
-				tasks = append(tasks, taskWrite{child.id, closeFields(moment, wont, child.hadWont)})
-			}
-		}
-		return tasks, nil
+		var err error
+		result, err = ReadTask(ctx, tx, id)
+		return err
 	})
+	return result, err
+}
+
+func prepareTaskClosure(ctx context.Context, tx *sql.Tx, id string, wont bool, now time.Time) ([]taskWrite, error) {
+	task, err := ReadTask(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	if task.Done != nil {
+		return nil, nil
+	}
+	family, err := loadCompletionFamily(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	moment := now.Format("2006-01-02T15:04")
+	if task.Repeat != nil {
+		anchor := task.Due
+		if anchor == nil {
+			anchor = task.Start
+		}
+		y, m, d := now.Date()
+		from := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		if date, ok := parseTaskDate(anchor); ok {
+			from = date
+		}
+		if next := task.Repeat.nextOccurrence(from.Format(dateLayout), now); next != "" {
+			return advanceOccurrence(ctx, tx, task, family, from, next, moment, wont)
+		}
+	}
+	var tasks []taskWrite
+	for _, child := range family {
+		if !child.done.Valid {
+			tasks = append(tasks, taskWrite{child.id, closeFields(moment, wont, child.hadWont)})
+		}
+	}
+	return tasks, nil
 }
 
 type completionRow struct {

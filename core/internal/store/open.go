@@ -83,20 +83,27 @@ func ReadTaskDetail(ctx context.Context, db *sql.DB, root *os.Root, id string) (
 		return detail, err
 	}
 	defer tx.Rollback()
-	rows, err := queryTasks(ctx, tx, `WHERE t.id=? AND t.purged=0`, id)
+	detail.Task, err = ReadTask(ctx, tx, id)
 	if err != nil {
 		return detail, err
 	}
-	if len(rows) == 0 {
-		return detail, sql.ErrNoRows
-	}
-	detail.Task = rows[0]
 	detail.Subtasks, err = queryTasks(ctx, tx, `WHERE t.eff_parent=? AND t.deleted=0 AND t.purged=0 ORDER BY t.pos, t.id`, id)
 	if err != nil {
 		return detail, err
 	}
 	detail.Attachments, err = Attachments(ctx, tx, root, id)
 	return detail, err
+}
+
+func ReadTask(ctx context.Context, db taskQuerier, id string) (OpenTask, error) {
+	rows, err := queryTasks(ctx, db, `WHERE t.id=? AND t.purged=0`, id)
+	if err != nil {
+		return OpenTask{}, err
+	}
+	if len(rows) == 0 {
+		return OpenTask{}, sql.ErrNoRows
+	}
+	return rows[0], nil
 }
 
 type taskQuerier interface {

@@ -166,7 +166,7 @@ With `LISTS_GO_PREVIEW_DATA` set to a disposable store, the server also exposes 
 
 The HTTP differential also covers Inbox, list and tag scopes, search with matching children, and Today sections with a saved manual order. Go uses the existing `x/text` root collation for case-insensitive titles; the multilingual fixture passes, but that does not establish identical Unicode weights across all inputs and the Rust ICU4X data.
 
-On a disposable store only, `LISTS_GO_PREVIEW_WRITE=1` enables `POST /api/call` for `setTitle` and `undo`. It requires `LISTS_WEB_PASSWORD`, a valid session and the `X-Lists` header. Rust reads back the new title and its projection in the children, then the restored title after undo. A different session cannot undo that edit. Default read-only mode, unauthenticated calls, missing headers and blank titles leave the data unchanged. Other mutations are not enabled.
+On a disposable store only, `LISTS_GO_PREVIEW_WRITE=1` enables `POST /api/call` for title, notes, dates, priority, completion, decline and undo. It requires `LISTS_WEB_PASSWORD`, a valid session and the `X-Lists` header. Rust reads back edited fields, completion of ordinary and repeating tasks, and state after undo. A different session cannot undo the edit. Default read-only mode, unauthenticated calls, missing headers and invalid titles or dates leave the data unchanged. Other mutations are not enabled.
 
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 

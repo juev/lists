@@ -63,12 +63,8 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 			routes.HandleFunc("POST /api/call", writableCalls(db))
 		}
 		routes.HandleFunc("GET /api/tasks", func(w http.ResponseWriter, r *http.Request) {
-			now := time.Now()
-			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
-				now = now.In(time.FixedZone("browser", zone*60))
-			}
 			scope := r.URL.Query().Get("scope")
-			tasks, err := core.Tasks(r.Context(), db, scope, now)
+			tasks, err := core.Tasks(r.Context(), db, scope, browserNow(r))
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			if err != nil {
 				status, msg := http.StatusInternalServerError, "could not read tasks"
@@ -90,7 +86,7 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 		})
 		if root != nil {
 			routes.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
-				overview, err := core.ReadOverview(r.Context(), db, root, time.Now())
+				overview, err := core.ReadOverview(r.Context(), db, root, browserNow(r))
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				if err != nil {
 					w.WriteHeader(http.StatusInternalServerError)
@@ -118,6 +114,14 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 		}
 		routes.ServeHTTP(w, r)
 	})
+}
+
+func browserNow(r *http.Request) time.Time {
+	now := time.Now()
+	if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
+		return now.In(time.FixedZone("browser", zone*60))
+	}
+	return now
 }
 
 func localPreview(next http.HandlerFunc) http.HandlerFunc {

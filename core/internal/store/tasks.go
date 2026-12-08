@@ -35,6 +35,9 @@ func SetTaskDeleted(ctx context.Context, db *sql.DB, id string, deleted bool, no
 	return setTaskField(ctx, db, id, "deleted", deleted, now)
 }
 
+var ErrTaskDate = errors.New("invalid task date")
+var ErrSubtaskField = errors.New("a subtask has a title only")
+
 func SetTaskDate(ctx context.Context, db *sql.DB, id, field, value string, now time.Time) error {
 	if field != "start" && field != "due" && field != "remind" {
 		return errors.New("invalid task date field")
@@ -48,7 +51,7 @@ func SetTaskDate(ctx context.Context, db *sql.DB, id, field, value string, now t
 	}
 	date, err := time.Parse(layout, value)
 	if err != nil || date.Format(layout) != value {
-		return errors.New("invalid task date")
+		return ErrTaskDate
 	}
 	return setTaskField(ctx, db, id, field, value, now)
 }
@@ -131,7 +134,7 @@ func setTaskField(ctx context.Context, db *sql.DB, id, field string, value any, 
 			return nil, err
 		}
 		if subtask && field != "title" && field != "deleted" && !(field == "repeat" && value == nil) {
-			return nil, errors.New("a subtask has a title only")
+			return nil, ErrSubtaskField
 		}
 		return []taskField{{field, value}}, nil
 	})
@@ -156,24 +159,28 @@ func writeTask(ctx context.Context, db *sql.DB, id string, now time.Time, prepar
 
 func writeTasks(ctx context.Context, db *sql.DB, now time.Time, prepare func(*sql.Tx) ([]taskWrite, error)) error {
 	return writeUndoTransaction(ctx, db, func(tx *sql.Tx, step *undoStep) error {
-		tasks, err := prepare(tx)
-		if err != nil || len(tasks) == 0 {
-			return err
-		}
-		clock, err := loadWriteClock(ctx, tx)
-		if err != nil {
-			return err
-		}
-		for _, task := range tasks {
-			if err := writeNotedFields(ctx, tx, clock, now, "task", task.id, task.fields, step); err != nil {
-				return err
-			}
-			if err := materializeTask(ctx, tx, task.id); err != nil {
-				return err
-			}
-		}
-		return rebuildTree(ctx, tx)
+		return applyTaskWrites(ctx, tx, step, now, prepare)
 	})
+}
+
+func applyTaskWrites(ctx context.Context, tx *sql.Tx, step *undoStep, now time.Time, prepare func(*sql.Tx) ([]taskWrite, error)) error {
+	tasks, err := prepare(tx)
+	if err != nil || len(tasks) == 0 {
+		return err
+	}
+	clock, err := loadWriteClock(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		if err := writeNotedFields(ctx, tx, clock, now, "task", task.id, task.fields, step); err != nil {
+			return err
+		}
+		if err := materializeTask(ctx, tx, task.id); err != nil {
+			return err
+		}
+	}
+	return rebuildTree(ctx, tx)
 }
 
 func writeTransaction(ctx context.Context, db *sql.DB, write func(*sql.Tx) error) error {

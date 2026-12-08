@@ -530,3 +530,50 @@ with ExitStack() as stack:
         child['parentTitle'] = 'Attachment HTTP parity'
     assert auth_request(old, card, Cookie=rust_cookie)[2] == before
     print('PASS: authenticated Go rename and per-session undo are read back by Rust; default, unauthenticated, CSRF and blank-title cases refuse writes')
+
+    def edit(op, task=item, **args):
+        return auth_request(new, '/api/call', json.dumps(dict(op=op, id=task, **args)).encode(), **writes)
+
+    def rust_task(id_=item):
+        detail = auth_request(old, f'/api/task?id={id_}', Cookie=rust_cookie)[2]
+        assert isinstance(detail, dict)
+        return detail['task']
+
+    baseline = rust_task()
+    assert edit('setDue', value='2099-02-30')[0] == 400
+    assert rust_task() == baseline
+    cases = (
+        ('setNotes', 'notes', 'Новое **примечание** 😀'),
+        ('setStart', 'start', '2099-02-08'),
+        ('setDue', 'due', '2099-02-10T09:45'),
+        ('setRemind', 'remind', '2099-02-09T08:00'),
+        ('setPriority', 'priority', 3),
+    )
+    for op, field, value in cases:
+        assert edit(op, value=value)[::2] == (200, {'ok': True}), op
+        assert rust_task()[field] == value
+    assert edit('setRemind', value=None)[0] == 200
+    assert rust_task()['remind'] is None
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task()['remind'] == cases[3][2]
+
+    for operation, declined in (('complete', False), ('wontDo', True)):
+        task_id = go_mutation('add', 'inbox', 'Go HTTP close fixture')
+        status, _, result = edit(operation, task_id)
+        expected = rust_task(task_id)
+        assert expected['done'] and expected['wont'] is declined
+        assert (status, result) == (200, expected)
+        assert edit('undo')[::2] == (200, {'changed': 1})
+        assert rust_task(task_id)['done'] is None
+    print('PASS: Rust reads Go notes, task dates, priority, completion, decline and their tested undo transitions')
+
+    task_id = go_mutation('add', 'inbox', 'Go HTTP repeating close fixture')
+    go_mutation('due', task_id, '2099-02-01')
+    go_mutation('repeat', task_id, '{"freq":"daily","interval":1}')
+    before_task = rust_task(task_id)
+    status, _, result = edit('complete', task_id)
+    after_task = rust_task(task_id)
+    assert (status, result) == (200, after_task) and after_task['due'] == '2099-02-02' and after_task['done'] is None
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(task_id) == before_task
+    print('PASS: Go returns the advanced recurring task and Rust reads it before and after session undo')

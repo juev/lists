@@ -342,7 +342,8 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		case "delete", "restore":
 			return errors.Join(store.SetTaskDeleted(ctx, db, args[2], args[1] == "delete", time.Now()), db.Close())
 		}
-		return errors.Join(store.CompleteTask(ctx, db, args[2], args[1] == "wont-do", time.Now()), db.Close())
+		_, err = store.CompleteTask(ctx, db, args[2], args[1] == "wont-do", time.Now())
+		return errors.Join(err, db.Close())
 	}
 	if (len(args) == 4 || len(args) == 5) && args[1] == "move-task" {
 		kind, container, ok := strings.Cut(args[3], ":")
