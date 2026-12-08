@@ -178,6 +178,8 @@ On the disposable fixture, `emptyTrash` purges exactly the entries in the Rust t
 
 `POST /api/upload` is enabled only in the password-protected write preview and requires `X-Lists`. It streams straight to the same private blob staging path as the CLI. The fixture verifies Rust metadata and byte readback, filename separator replacement, session undo, and rejection of over-limit fixed-length and chunked bodies without leaving staging files. `removeAttachment` writes only the deletion register; both servers refuse the download while the blob remains intact. Session undo restores the metadata and serves the original bytes through both servers.
 
+`POST /api/import` uses the same protected write preview. It caps the request at 64 MiB, dispatches by content to the existing JSON, CSV, Things and 2Do importers, and keeps uploaded filenames out of filesystem paths. The live comparison checks the Trello report and Rust readback, no duplicate tasks on retry, CSV naming, Things SQLite import and temporary-file cleanup, and denial for read-only, unauthenticated, invalid or oversized requests. Imports do not join session undo. Successful 2Do attachments are covered by the CLI interop test; the HTTP comparison exercises ZIP rejection and cleanup, not successful 2Do upload.
+
 The sizes below are for the **earlier asset-only build**, without SQLite or the task route. The arm64 target was cross-built, not run. These are not a Rust/Go comparison.
 
 | Go Linux target | Raw preview binary bytes |

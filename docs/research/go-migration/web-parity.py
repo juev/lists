@@ -19,7 +19,8 @@ headers = ('Content-Type', 'Cache-Control', 'Content-Security-Policy', 'X-Conten
 paths = ('/healthz', '/manifest.json', '/sw.js', '/favicon.ico', '/apple-touch-icon.png',
          '/icon.svg', '/icon-32.png', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/')
 with ExitStack() as stack:
-    data = Path(stack.enter_context(TemporaryDirectory())) / 'data'
+    scratch = Path(stack.enter_context(TemporaryDirectory()))
+    data = scratch / 'data'
     shutil.copytree(demo_fixture, data)
     with sqlite3.connect(data / 'lists.sqlite') as db:
         db.execute('''INSERT INTO fields (kind,id,field,value,stamp,dirty)
@@ -31,7 +32,7 @@ with ExitStack() as stack:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             addr = f'127.0.0.1:{sock.getsockname()[1]}'
-        env = {'TZ': 'UTC', 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
+        env = {'TZ': 'UTC', 'TMPDIR': str(scratch), 'LISTS_WEB_LISTEN': addr, 'LISTS_WEB_DATA': str(data), 'LISTS_SYNC': 'off'}
         if folder is not None:
             env.update(LISTS_SYNC='folder', LISTS_SYNC_PATH=str(folder))
         if password is not None:
@@ -494,6 +495,7 @@ with ExitStack() as stack:
     cookie = h['Set-Cookie'].split(';', 1)[0]
     rename = json.dumps(dict(op='setTitle', id=item, value='Go HTTP edit')).encode()
     assert auth_request(new, '/api/call', rename, **{'Cookie': cookie, 'X-Lists': '1'})[0] == 404
+    assert auth_request(new, '/api/import', b'{}', **{'Cookie': cookie, 'X-Lists': '1'})[0] == 404
     stop_new()
     new, _ = serve(go, password=login_phrase, write=True)
     stop_old()
@@ -881,3 +883,49 @@ with ExitStack() as stack:
     assert set((data / 'blobs').iterdir()) == files_before
     assert auth_request(old, card, Cookie=rust_cookie)[2] == detail
     print('PASS: Go streams upload bytes into the shared store, Rust reads them, undo works, and both limit paths leave no staging files')
+
+    target = '/api/import?name=board.csv'
+    importer = signed_in(new)
+    writes = {'Cookie': importer, 'X-Lists': '1'}
+    board = b'{"name":"HTTP import","lists":[{"id":"l1","name":"Do"}],"cards":[{"id":"c1","name":"Imported card","idList":"l1"}],"labels":[],"checklists":[]}'
+    report = {'source': 'Trello', 'lists': 1, 'tasks': 1, 'attachments': 0,
+              'notes': ['Comments, members, attachments and custom fields are not imported.']}
+    actual = auth_request(new, target, board, **writes)[::2]
+    assert actual == (200, report), ('HTTP import report', actual)
+    overview = auth_request(old, '/api/overview', Cookie=rust_cookie)[2]
+    assert isinstance(overview, dict)
+    imported, = [lst for lst in overview['lists'] if lst['name'] == 'HTTP import: Do']
+    listing = '/api/tasks?scope=list:' + imported['id']
+    tasks = auth_request(old, listing, Cookie=rust_cookie)[2]
+    assert isinstance(tasks, list)
+    assert [task['title'] for task in tasks] == ['Imported card']
+    assert auth_request(new, target, board, **{'X-Lists': '1'})[0] == 401
+    assert auth_request(new, target, board, Cookie=importer)[0] == 400
+    assert auth_request(new, target, b'{broken json', **writes)[0] == 400
+    assert auth_request(new, target, b'unknown,csv\n', **writes)[0] == 400
+    assert auth_request(new, target, b'', **{**writes, 'Content-Length': str((64 << 20) + 1)})[0] == 413
+    assert auth_request(new, target, board, **writes)[::2] == (200, report)
+    assert auth_request(old, target, board, **{'Cookie': rust_cookie, 'X-Lists': '1'})[::2] == (200, report)
+    assert auth_request(old, listing, Cookie=rust_cookie)[2] == tasks
+    assert edit('undo')[::2] == (200, {'changed': 0})
+    print('PASS: Go web import detects Trello by content; Rust reads the result, and rejected/repeated requests add no tasks')
+
+    target = '/api/import?' + urllib.parse.urlencode({'name': 'Web/CSV.json'})
+    status, _, csv_report = auth_request(new, target, b'TYPE,CONTENT,INDENT\ntask,CSV import,1\n', **writes)
+    assert status == 200 and csv_report == {'source': 'Todoist', 'lists': 1, 'tasks': 1, 'attachments': 0,
+        'notes': ['Sections, assignees and completed tasks are not part of a Todoist export.']}, csv_report
+    overview = auth_request(old, '/api/overview', Cookie=rust_cookie)[2]
+    assert isinstance(overview, dict) and any(lst['name'] == 'Web_CSV' for lst in overview['lists'])
+
+    target = '/api/import?name=..'
+    before = set(scratch.iterdir())
+    lists_before = len(overview['lists'])
+    things = Path(__file__).resolve().parents[3] / 'core/tests/data/things.sqlite'
+    status, _, things_report = auth_request(new, target, things.read_bytes(), **writes)
+    assert status == 200 and isinstance(things_report, dict), things_report
+    assert (things_report['source'], things_report['lists'], things_report['tasks']) == ('Things', 3, 26), things_report
+    overview = auth_request(old, '/api/overview', Cookie=rust_cookie)[2]
+    assert isinstance(overview, dict) and len(overview['lists']) == lists_before + 3
+    assert auth_request(new, target, b'PKinvalid backup', **writes)[0] == 400
+    assert set(scratch.iterdir()) == before
+    print('PASS: Go web import uses the CSV filename only as a label and cleans staged SQLite and invalid ZIP uploads')

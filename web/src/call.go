@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -24,15 +23,8 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			authError(w, http.StatusUnauthorized, "login required")
 			return
 		}
-		const maxCallBody = 64 << 20
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCallBody))
-		if err != nil {
-			var tooLarge *http.MaxBytesError
-			if errors.As(err, &tooLarge) {
-				authError(w, http.StatusRequestEntityTooLarge, "too large")
-			} else {
-				authError(w, http.StatusBadRequest, "could not read request")
-			}
+		body, ok := readRequestBody(w, r)
+		if !ok {
 			return
 		}
 		var call struct {
@@ -102,6 +94,7 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		var text *string
 		_ = json.Unmarshal(call.Value, &text)
 		var reply any = map[string]bool{"ok": true}
+		var err error
 		switch op {
 		case "setTitle", "addTag", "removeTag":
 			if text == nil {

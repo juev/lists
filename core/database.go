@@ -167,6 +167,10 @@ func AddAttachmentStream(ctx context.Context, db *sql.DB, root *os.Root, task, n
 	return store.AddAttachmentStream(ctx, db, root, task, name, body, length, now)
 }
 
+func ImportFile(ctx context.Context, db *sql.DB, root *os.Root, name string, data []byte, now time.Time) (store.ImportReport, error) {
+	return store.ImportFile(ctx, db, root, name, data, now)
+}
+
 func Tasks(ctx context.Context, db *sql.DB, scope string, now time.Time) ([]store.OpenTask, error) {
 	switch scope {
 	case "inbox":

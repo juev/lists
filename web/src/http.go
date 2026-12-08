@@ -23,6 +23,8 @@ var assets embed.FS
 
 var version = "go-experiment"
 
+const maxRequestBody = 64 << 20
+
 func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http.Handler {
 	routes := http.NewServeMux()
 	asset := func(path, name, contentType string) {
@@ -64,6 +66,9 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 			if root != nil {
 				routes.HandleFunc("POST /api/upload", func(w http.ResponseWriter, r *http.Request) {
 					uploadAttachment(w, r, db, root)
+				})
+				routes.HandleFunc("POST /api/import", func(w http.ResponseWriter, r *http.Request) {
+					importFile(w, r, db, root)
 				})
 			}
 		}
@@ -119,6 +124,49 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http
 		}
 		routes.ServeHTTP(w, r)
 	})
+}
+
+func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if r.ContentLength > maxRequestBody {
+		authError(w, http.StatusRequestEntityTooLarge, "too large")
+		return nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			authError(w, http.StatusRequestEntityTooLarge, "too large")
+		} else {
+			authError(w, http.StatusBadRequest, "could not read request")
+		}
+		return nil, false
+	}
+	return body, true
+}
+
+func importFile(w http.ResponseWriter, r *http.Request, db *sql.DB, root *os.Root) {
+	if r.Header.Values("X-Lists") == nil {
+		authError(w, http.StatusBadRequest, "missing X-Lists header")
+		return
+	}
+	body, ok := readRequestBody(w, r)
+	if !ok {
+		return
+	}
+	report, err := core.ImportFile(r.Context(), db, root, r.URL.Query().Get("name"), body, time.Now())
+	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			authError(w, http.StatusInternalServerError, "could not access import storage")
+		} else {
+			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
+		}
+		return
+	}
+	if report.Notes == nil {
+		report.Notes = []string{}
+	}
+	jsonReply(w, http.StatusOK, map[string]any{"source": report.Source, "lists": report.Lists, "tasks": report.Tasks, "attachments": report.Attachments, "notes": report.Notes})
 }
 
 func browserNow(r *http.Request) time.Time {
