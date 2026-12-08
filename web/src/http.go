@@ -23,7 +23,7 @@ var assets embed.FS
 
 var version = "go-experiment"
 
-func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth) http.Handler {
+func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth, write bool) http.Handler {
 	routes := http.NewServeMux()
 	asset := func(path, name, contentType string) {
 		body, err := assets.ReadFile(name)
@@ -58,6 +58,10 @@ func publicRoutes(db *sql.DB, root *os.Root, auth *previewAuth) http.Handler {
 		_, _ = io.WriteString(w, "ok")
 	})
 	if db != nil {
+		if write && auth.needsPassword {
+			auth.writeDB = db
+			routes.HandleFunc("POST /api/call", writableCalls(db))
+		}
 		routes.HandleFunc("GET /api/tasks", func(w http.ResponseWriter, r *http.Request) {
 			now := time.Now()
 			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
@@ -170,15 +174,25 @@ func serve(addr string) error {
 	if os.Getenv("LISTS_OIDC_ISSUER") != "" {
 		return errors.New("the Go preview does not support OIDC")
 	}
+	auth := newPreviewAuth(os.Getenv("LISTS_WEB_PASSWORD"), strings.HasPrefix(strings.ToLower(os.Getenv("LISTS_WEB_URL")), "https://"))
+	data := os.Getenv("LISTS_GO_PREVIEW_DATA")
+	write := os.Getenv("LISTS_GO_PREVIEW_WRITE") == "1"
+	if write && (data == "" || !auth.needsPassword) {
+		return errors.New("Go preview writes require a data directory and password")
+	}
 	var db *sql.DB
 	var root *os.Root
-	if dir := os.Getenv("LISTS_GO_PREVIEW_DATA"); dir != "" {
-		root, err = os.OpenRoot(dir)
+	if data != "" {
+		root, err = os.OpenRoot(data)
 		if err != nil {
 			return err
 		}
 		defer root.Close()
-		db, err = core.OpenDatabase(dir, "ro")
+		mode := "ro"
+		if write {
+			mode = "rw"
+		}
+		db, err = core.OpenDatabase(data, mode)
 		if err != nil {
 			return err
 		}
@@ -187,8 +201,7 @@ func serve(addr string) error {
 			return err
 		}
 	}
-	auth := newPreviewAuth(os.Getenv("LISTS_WEB_PASSWORD"), strings.HasPrefix(strings.ToLower(os.Getenv("LISTS_WEB_URL")), "https://"))
-	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(db, root, auth), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	s := http.Server{Addr: net.JoinHostPort(host, port), Handler: publicRoutes(db, root, auth, write), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 	return s.ListenAndServe()
 }
 

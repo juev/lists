@@ -34,6 +34,14 @@ func OpenDatabase(dir, mode string) (*sql.DB, error) {
 
 var ErrBadScope = errors.New("bad scope")
 
+type ActionHistory = store.History
+
+func NewHistory(db *sql.DB) *ActionHistory { return store.NewHistory(db) }
+
+func RenameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time) error {
+	return store.RenameTask(ctx, db, id, title, now)
+}
+
 func ReadOverview(ctx context.Context, db *sql.DB, root *os.Root, now time.Time) (map[string]any, error) {
 	return store.ReadOverview(ctx, db, root, now)
 }

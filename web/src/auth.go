@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/juev/lists/core"
 )
 
 const (
@@ -30,11 +34,19 @@ type previewAuth struct {
 	digest                [32]byte
 	mu                    sync.Mutex
 	attempts              map[string][]time.Time
-	sessions              map[string]time.Time
+	sessions              map[string]previewSession
+	writeDB               *sql.DB
 }
 
+type previewSession struct {
+	until   time.Time
+	history *core.ActionHistory
+}
+
+type sessionHistoryKey struct{}
+
 func newPreviewAuth(password string, secure bool) *previewAuth {
-	return &previewAuth{needsPassword: password != "", secure: secure, digest: sha256.Sum256([]byte(password)), attempts: map[string][]time.Time{}, sessions: map[string]time.Time{}}
+	return &previewAuth{needsPassword: password != "", secure: secure, digest: sha256.Sum256([]byte(password)), attempts: map[string][]time.Time{}, sessions: map[string]previewSession{}}
 }
 
 func jsonReply(w http.ResponseWriter, status int, value any) {
@@ -70,7 +82,8 @@ func (a *previewAuth) guard(next http.Handler) http.HandlerFunc {
 		}
 		if a.needsPassword || r.URL.Path == "/api/logout" {
 			a.mu.Lock()
-			valid := a.sessions[token].After(time.Now())
+			session := a.sessions[token]
+			valid := session.until.After(time.Now())
 			if !valid {
 				delete(a.sessions, token)
 			}
@@ -78,6 +91,9 @@ func (a *previewAuth) guard(next http.Handler) http.HandlerFunc {
 			if a.needsPassword && !valid {
 				authError(w, http.StatusUnauthorized, "login required")
 				return
+			}
+			if valid && session.history != nil {
+				r = r.WithContext(context.WithValue(r.Context(), sessionHistoryKey{}, session.history))
 			}
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/logout" {
@@ -151,7 +167,8 @@ func (a *previewAuth) login(w http.ResponseWriter, r *http.Request) {
 	if len(a.sessions) >= maxAuthEntries {
 		oldest := now.Add(sessionTTL)
 		var key string
-		for token, until := range a.sessions {
+		for token, session := range a.sessions {
+			until := session.until
 			if !until.After(now) {
 				delete(a.sessions, token)
 			} else if until.Before(oldest) {
@@ -165,7 +182,11 @@ func (a *previewAuth) login(w http.ResponseWriter, r *http.Request) {
 	var raw [32]byte
 	rand.Read(raw[:])
 	token := hex.EncodeToString(raw[:])
-	a.sessions[token] = now.Add(sessionTTL)
+	session := previewSession{until: now.Add(sessionTTL)}
+	if a.writeDB != nil {
+		session.history = core.NewHistory(a.writeDB)
+	}
+	a.sessions[token] = session
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
 	jsonReply(w, http.StatusOK, map[string]bool{"ok": true})
 }

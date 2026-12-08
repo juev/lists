@@ -26,7 +26,7 @@ with ExitStack() as stack:
                    ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value''')
     db.close()
 
-    def serve(binary, folder=None, password=None):
+    def serve(binary, folder=None, password=None, write=False):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             addr = f'127.0.0.1:{sock.getsockname()[1]}'
@@ -37,6 +37,8 @@ with ExitStack() as stack:
             env.update(LISTS_WEB_PASSWORD=password, LISTS_WEB_URL='https://lists.example.org')
         if binary == go:
             env['LISTS_GO_PREVIEW_DATA'] = str(data)
+            if write:
+                env['LISTS_GO_PREVIEW_WRITE'] = '1'
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL)
 
         def stop():
@@ -445,8 +447,8 @@ with ExitStack() as stack:
     stop_old()
     stop_new()
     login_phrase = 'local auth fixture'
-    old, _ = serve(rust, password=login_phrase)
-    new, _ = serve(go, password=login_phrase)
+    old, stop_old = serve(rust, password=login_phrase)
+    new, stop_new = serve(go, password=login_phrase)
 
     def auth_request(addr, path, body=None, **headers):
         if body is not None:
@@ -482,3 +484,49 @@ with ExitStack() as stack:
         status, h, result = auth_request(addr, '/api/login', login)
         assert (status, result) == (429, {'error': 'too many failed logins'}) and 1 <= int(h['Retry-After']) <= 61
     print('PASS: Rust and Go agree on password login, session cookies, logout, body limit and throttling')
+
+    # A write must stay absent even with a session unless explicitly enabled.
+    stop_new()
+    new, stop_new = serve(go, password=login_phrase)
+    status, h, _ = auth_request(new, '/api/login', login)
+    assert status == 200
+    cookie = h['Set-Cookie'].split(';', 1)[0]
+    rename = json.dumps(dict(op='setTitle', id=item, value='Go HTTP edit')).encode()
+    assert auth_request(new, '/api/call', rename, **{'Cookie': cookie, 'X-Lists': '1'})[0] == 404
+    stop_new()
+    new, _ = serve(go, password=login_phrase, write=True)
+    stop_old()
+    old, _ = serve(rust, password=login_phrase)
+    assert auth_request(new, '/api/call', rename, **{'X-Lists': '1'})[::2] == (401, {'error': 'login required'})
+
+    def signed_in(addr):
+        status, h, _ = auth_request(addr, '/api/login', login)
+        assert status == 200
+        return h['Set-Cookie'].split(';', 1)[0]
+
+    editor = signed_in(new)
+    other = signed_in(new)
+    rust_cookie = signed_in(old)
+    card = f'/api/task?id={item}'
+    before = auth_request(old, card, Cookie=rust_cookie)[2]
+    assert isinstance(before, dict)
+    assert before['task']['title'] == 'Attachment HTTP parity'
+    assert auth_request(new, '/api/call', rename, Cookie=editor)[::2] == (400, {'error': 'missing X-Lists header'})
+    writes = {'Cookie': editor, 'X-Lists': '1'}
+    invalid_title = json.dumps(dict(op='setTitle', id=item, value='  ')).encode()
+    assert auth_request(new, '/api/call', invalid_title, **writes)[::2] == (400, {'error': 'invalid: title is empty'})
+    assert auth_request(old, card, Cookie=rust_cookie)[2] == before
+    assert auth_request(new, '/api/call', rename, **writes)[::2] == (200, {'ok': True})
+    after = auth_request(old, card, Cookie=rust_cookie)[2]
+    before['task']['title'] = 'Go HTTP edit'
+    for child in before['subtasks']:
+        child['parentTitle'] = 'Go HTTP edit'
+    assert after == before, (after, before)
+    undo = b'{"op":"undo"}'
+    assert auth_request(new, '/api/call', undo, **{'Cookie':other, 'X-Lists':'1'})[::2] == (200, {'changed': 0})
+    assert auth_request(new, '/api/call', undo, **writes)[::2] == (200, {'changed': 1})
+    before['task']['title'] = 'Attachment HTTP parity'
+    for child in before['subtasks']:
+        child['parentTitle'] = 'Attachment HTTP parity'
+    assert auth_request(old, card, Cookie=rust_cookie)[2] == before
+    print('PASS: authenticated Go rename and per-session undo are read back by Rust; default, unauthenticated, CSRF and blank-title cases refuse writes')

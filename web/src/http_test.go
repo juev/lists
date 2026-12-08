@@ -12,7 +12,7 @@ import (
 )
 
 func TestPublicRoutes(t *testing.T) {
-	h := publicRoutes(nil, nil, newPreviewAuth("", false))
+	h := publicRoutes(nil, nil, newPreviewAuth("", false), false)
 	for _, c := range []struct{ path, contentType string }{
 		{"/", "text/html; charset=utf-8"}, {"/healthz", "text/plain; charset=utf-8"},
 		{"/manifest.json", "application/manifest+json"}, {"/sw.js", "text/javascript; charset=utf-8"},
@@ -54,7 +54,7 @@ func TestTaskPreviewRefusesNonLocalHostsAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	h := publicRoutes(db, root, newPreviewAuth("", false))
+	h := publicRoutes(db, root, newPreviewAuth("", false), false)
 	for _, c := range []struct {
 		method, host, path string
 		status             int
@@ -90,7 +90,7 @@ func TestHealthChecksOnlyExpectedStatus(t *testing.T) {
 	if err := checkHealth(server.Listener.Addr().String()); err == nil || !strings.Contains(err.Error(), "302") {
 		t.Fatalf("redirect: %v", err)
 	}
-	ready := httptest.NewServer(publicRoutes(nil, nil, newPreviewAuth("", false)))
+	ready := httptest.NewServer(publicRoutes(nil, nil, newPreviewAuth("", false), false))
 	defer ready.Close()
 	if err := checkHealth(ready.Listener.Addr().String()); err != nil {
 		t.Fatal(err)
