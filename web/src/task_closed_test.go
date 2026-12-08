@@ -504,6 +504,27 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Fatal("a stale group must be left entirely untouched")
 		}
 		callRust(map[string]any{"op": "reopen", "id": original})
+		wont := func(id any) bool {
+			t.Helper()
+			var result bool
+			if err := db.QueryRowContext(t.Context(), `SELECT wont FROM tasks WHERE id=?`, id).Scan(&result); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		if result := callGo("wontDo", 200); result["wont"] != true || !wont(original) || !wont(subtask) || wont(alreadyDone) {
+			t.Fatal("wontDo must close the parent and open subtasks only")
+		}
+		callGo("reopen", 200)
+		if wont(original) || done(original).Valid || !wont(subtask) || !done(subtask).Valid {
+			t.Fatal("reopen must touch only the selected task")
+		}
+		if callGo("undo", 200)["changed"] != float64(1) || !wont(original) || !wont(subtask) {
+			t.Fatal("undo reopen must restore the parent's declined state")
+		}
+		if callGo("undo", 200)["changed"] != float64(1) || done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
+			t.Fatal("undo wontDo must restore the group")
+		}
 		callRust(map[string]any{"op": "setRepeat", "id": original, "value": map[string]any{"freq": "daily", "interval": 1}})
 		callGo("complete", 501)
 		if done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {

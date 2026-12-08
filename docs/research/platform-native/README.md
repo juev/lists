@@ -155,10 +155,11 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   existing SQLite tree. On a Rust-created parent and subtasks, restoring the
   parent reveals an inherited-hidden subtask without restoring a subtask that
   was trashed independently. Permanent purge is not part of this check.
-- Go can complete a non-repeating task and its open subtasks in one transaction
-  and undo them together. A newer completion-state write invalidates the
-  entire undo; a subtask completed earlier retains its original moment.
-  Completing a task with a recurrence rule is explicitly refused here.
+- Go can complete or decline a non-repeating task and its open subtasks in one
+  transaction and undo them together. Reopening changes only the selected task.
+  A newer completion-state write invalidates the entire group undo, and a
+  subtask completed earlier retains its original moment. Advancing a repeat or
+  reopening a record of a previous occurrence is explicitly refused here.
 
 From the repository root, after building the Rust example as above:
 

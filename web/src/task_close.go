@@ -10,25 +10,26 @@ import (
 	"github.com/juev/lists/web/internal/store"
 )
 
-var errRepeatCompletion = errors.New("completing a repeating task is not available in the Go server")
+var errRepeatCompletion = errors.New("changing a repeated occurrence is not available in the Go server")
 
-func completeTask(ctx context.Context, db *sql.DB, id string, now time.Time) (store.OpenTask, []taskEdit, error) {
+func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now time.Time) (store.OpenTask, []taskEdit, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return store.OpenTask{}, nil, err
 	}
 	defer tx.Rollback()
+	reopen := op == "reopen"
 	task, err := store.Task(ctx, tx, id)
-	if err != nil || task.Done != nil {
+	if err != nil || (!reopen && task.Done != nil) {
 		return task, nil, err
 	}
-	if task.Repeat != nil {
+	if (reopen && task.Log) || (!reopen && task.Repeat != nil) {
 		return task, nil, errRepeatCompletion
 	}
 	rows, err := tx.QueryContext(ctx, `WITH RECURSIVE subtree(id) AS (
-		SELECT ? UNION SELECT t.id FROM tasks t JOIN subtree s ON t.eff_parent=s.id
+		SELECT ?1 UNION SELECT t.id FROM tasks t JOIN subtree s ON t.eff_parent=s.id AND NOT ?2
 	) SELECT t.id, EXISTS(SELECT 1 FROM fields f WHERE f.kind='task' AND f.id=t.id AND f.field='wont' AND f.value!='null')
-	FROM tasks t JOIN subtree s ON t.id=s.id WHERE t.done IS NULL AND t.purged=0 ORDER BY t.id`, id)
+	FROM tasks t JOIN subtree s ON t.id=s.id WHERE (?2 OR t.done IS NULL) AND t.purged=0 ORDER BY t.id`, id, reopen)
 	if err != nil {
 		return task, nil, err
 	}
@@ -49,6 +50,9 @@ func completeTask(ctx context.Context, db *sql.DB, id string, now time.Time) (st
 		return task, nil, err
 	}
 	moment := strconv.Quote(now.Format("2006-01-02T15:04"))
+	if reopen {
+		moment = "null"
+	}
 	edits := make([]taskEdit, 0, len(targets))
 	for _, target := range targets {
 		edit, err := writeTaskFieldTx(ctx, tx, target.id, "done", moment, "", now)
@@ -56,8 +60,12 @@ func completeTask(ctx context.Context, db *sql.DB, id string, now time.Time) (st
 			return task, nil, err
 		}
 		edits = append(edits, edit)
-		if target.wont {
-			edit, err := writeTaskFieldTx(ctx, tx, target.id, "wont", "null", "", now)
+		if target.wont || op == "wontDo" {
+			wont := "null"
+			if op == "wontDo" {
+				wont = moment
+			}
+			edit, err := writeTaskFieldTx(ctx, tx, target.id, "wont", wont, "", now)
 			if err != nil {
 				return task, nil, err
 			}

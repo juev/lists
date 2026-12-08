@@ -371,25 +371,29 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					pushEdit(cookie.Value, []taskEdit{edit})
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
-			case "complete":
+			case "complete", "wontDo", "reopen":
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
 					apiError(w, 400, errInvalidTaskID.Error())
 					return
 				}
-				task, edits, err := completeTask(r.Context(), db, id, requestTime(r))
+				task, edits, err := changeTaskCompletion(r.Context(), db, id, op, requestTime(r))
 				switch {
 				case errors.Is(err, sql.ErrNoRows):
 					apiError(w, 404, "task "+id)
 				case errors.Is(err, errRepeatCompletion):
 					apiError(w, 501, err.Error())
 				case err != nil:
-					apiError(w, 500, "could not complete task")
+					apiError(w, 500, "could not update completion")
 				default:
 					if len(edits) != 0 {
 						pushEdit(cookie.Value, edits)
 					}
-					apiJSON(w, 200, task)
+					if op == "reopen" {
+						apiJSON(w, 200, map[string]bool{"ok": true})
+					} else {
+						apiJSON(w, 200, task)
+					}
 				}
 			case "undo":
 				changed := 0
