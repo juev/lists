@@ -140,27 +140,45 @@ func ParseRRule(value string) *Repeat {
 	return &rule
 }
 
-// canonicalRRule formats a parsed rule in Lists' wire order.
-func canonicalRRule(r *Repeat) string {
+// RRule returns the standard representation of a parsed or stored Lists repeat.
+func (r *Repeat) RRule() string {
+	if r == nil || r.Interval == nil {
+		return ""
+	}
+	switch r.Freq {
+	case "daily", "weekly", "monthly", "yearly":
+	default:
+		return ""
+	}
 	parts := []string{"FREQ=" + strings.ToUpper(r.Freq)}
 	if *r.Interval > 1 {
 		parts = append(parts, "INTERVAL="+strconv.FormatUint(uint64(*r.Interval), 10))
 	}
 	switch r.Freq {
 	case "weekly":
+		var present [7]bool
+		for _, day := range r.Weekdays {
+			if day >= 1 && day <= 7 {
+				present[day-1] = true
+			}
+		}
 		var names []string
-		for i, day := range r.Weekdays {
-			if i == 0 || day != r.Weekdays[i-1] {
-				names = append(names, weekdays[day-1])
+		for i, name := range weekdays {
+			if present[i] {
+				names = append(names, name)
 			}
 		}
 		if len(names) > 0 {
 			parts = append(parts, "BYDAY="+strings.Join(names, ","))
 		}
 	case "monthly":
-		if r.Nth != nil {
-			parts = append(parts, "BYDAY="+strconv.FormatInt(int64(*r.Nth), 10)+weekdays[*r.NthWeekday-1])
-		} else if r.Monthday != nil {
+		if r.Nth != nil && r.NthWeekday != nil && *r.NthWeekday >= 1 && *r.NthWeekday <= 7 {
+			nth := int64(-1)
+			if *r.Nth >= 0 {
+				nth = int64(min(5, max(1, *r.Nth)))
+			}
+			parts = append(parts, "BYDAY="+strconv.FormatInt(nth, 10)+weekdays[*r.NthWeekday-1])
+		} else if r.Monthday != nil && *r.Monthday >= 1 && *r.Monthday <= 31 {
 			day := int64(*r.Monthday)
 			if day == 31 {
 				day = -1
@@ -172,7 +190,9 @@ func canonicalRRule(r *Repeat) string {
 		parts = append(parts, "COUNT="+strconv.FormatUint(uint64(*r.Count), 10))
 	}
 	if r.Until != nil {
-		parts = append(parts, "UNTIL="+strings.ReplaceAll(*r.Until, "-", ""))
+		if until, err := time.Parse(time.DateOnly, *r.Until); err == nil {
+			parts = append(parts, "UNTIL="+until.Format("20060102"))
+		}
 	}
 	return strings.Join(parts, ";")
 }

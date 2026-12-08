@@ -71,7 +71,7 @@ func ReadTask(calendar *Component, local *time.Location) *RemoteTask {
 					if task.Repeat == nil {
 						task.ForeignRR = true
 					} else {
-						rule := canonicalRRule(task.Repeat)
+						rule := task.Repeat.RRule()
 						task.RRule = &rule
 					}
 				}

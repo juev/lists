@@ -72,6 +72,26 @@ func mergeCalDAVTaskFields(ctx context.Context, tx *sql.Tx, list string, remote 
 			}
 		}
 	}
+	if !remote.ForeignRR {
+		var previous *caldav.Repeat
+		if json.Unmarshal([]byte(reference["repeat"].value), &previous) != nil {
+			previous = nil
+		}
+		if remote.Repeat.RRule() != previous.RRule() {
+			var next *caldav.Repeat
+			if remote.Repeat != nil {
+				var currentJSON string
+				if err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT value FROM fields WHERE kind='task' AND id=? AND field='repeat'),'null')`, id).Scan(&currentJSON); err != nil {
+					return err
+				}
+				var current *caldav.Repeat
+				rule := *remote.Repeat
+				rule.FromDone = json.Unmarshal([]byte(currentJSON), &current) == nil && current != nil && current.FromDone
+				next = &rule
+			}
+			edits = append(edits, taskField{"repeat", next})
+		}
+	}
 	if remote.Parent == nil {
 		placed := reference.text("list") == list
 		if remote.State == nil && len(reference) != 0 {
@@ -90,14 +110,55 @@ func mergeCalDAVTaskFields(ctx context.Context, tx *sql.Tx, list string, remote 
 		}
 		edits = append(edits, taskField{"pos", ordering.Between(last.String, "")})
 	}
-	if len(edits) == 0 {
+	if len(edits) != 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(id) VALUES (?) ON CONFLICT(id) DO NOTHING`, id); err != nil {
+			return err
+		}
+		if err := applyTaskWrites(ctx, tx, nil, now, func(*sql.Tx) ([]taskWrite, error) {
+			return []taskWrite{{id, edits}}, nil
+		}); err != nil {
+			return err
+		}
+	}
+	closed := reference.text("done")
+	if remote.Done == (closed != "") && remote.Wont == (closed != "" && closed == reference.text("wont")) {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(id) VALUES (?) ON CONFLICT(id) DO NOTHING`, id); err != nil {
-		return err
-	}
-	return applyTaskWrites(ctx, tx, nil, now, func(*sql.Tx) ([]taskWrite, error) {
-		return []taskWrite{{id, edits}}, nil
+	return applyTaskWrites(ctx, tx, nil, now, func(tx *sql.Tx) ([]taskWrite, error) {
+		if !remote.Done {
+			var hadWont bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fields WHERE kind='task' AND id=? AND field='wont' AND value!='null')`, id).Scan(&hadWont); err != nil {
+				return nil, err
+			}
+			return []taskWrite{{id, reopenFields(hadWont)}}, nil
+		}
+		if closed != "" {
+			var done sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT done FROM tasks WHERE id=?`, id).Scan(&done); err != nil {
+				return nil, err
+			}
+			// An older client writes COMPLETED with the same moment but does not know CANCELLED.
+			if !done.Valid || !remote.Wont && remote.Completed != nil && *remote.Completed == done.String {
+				return nil, nil
+			}
+			var wont any
+			if remote.Wont {
+				wont = done.String
+			}
+			return []taskWrite{{id, []taskField{{"wont", wont}}}}, nil
+		}
+		var recurring bool
+		if err := tx.QueryRowContext(ctx, `SELECT done IS NULL AND repeat IS NOT NULL AND purged=0 FROM tasks WHERE id=?`, id).Scan(&recurring); err != nil {
+			return nil, err
+		}
+		if recurring {
+			return prepareTaskClosure(ctx, tx, id, remote.Wont, now)
+		}
+		moment := now.Format("2006-01-02T15:04")
+		if remote.Completed != nil {
+			moment = *remote.Completed
+		}
+		return []taskWrite{{id, closeFields(moment, remote.Wont, false)}}, nil
 	})
 }
 
