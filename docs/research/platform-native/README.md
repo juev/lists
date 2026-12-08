@@ -189,6 +189,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   the moved subtree and the restored subtree after session undo. Undo can
   restore a former project parent but refuses if it is no longer a project,
   to avoid demoting the task to a title-only subtask.
+- Go `moveToProject` appends to the project and keeps the task's due date,
+  priority and tags, as Rust reads them. An already placed task stays put;
+  a subtask, a task with children and a non-project destination are refused.
+  Session undo restores the original list and parent.
 
 From the repository root, after building the Rust example as above:
 

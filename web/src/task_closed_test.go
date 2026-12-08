@@ -957,6 +957,66 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Fatalf("Rejected Undo must preserve the task's location and due date: %v", err)
 		}
 	})
+	t.Run("move-to-project-preserves-full-task-and-undo", func(t *testing.T) {
+		project := callRust(map[string]any{"op": "createProject", "scope": "list:" + list, "title": "Destination project"})["id"].(string)
+		older := callRust(map[string]any{"op": "quickAdd", "scope": "project:" + project, "text": "Existing project task"})["id"]
+		id := callRust(map[string]any{"op": "quickAdd", "scope": "inbox", "text": "Move me 13.09.2098 !! #тег"})["id"]
+		parent := callRust(map[string]any{"op": "quickAdd", "scope": "inbox", "text": "Parent"})["id"]
+		child := callRust(map[string]any{"op": "addSubtask", "parent": parent, "title": "Subtask"})["id"]
+		goCall := func(payload map[string]any, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != status {
+				t.Fatalf("Go %s: HTTP %d, want %d: %s", payload["op"], w.Code, status, w.Body.String())
+			}
+			return w
+		}
+		move := func(id, parent any, status int) {
+			goCall(map[string]any{"op": "moveToProject", "id": id, "project": parent}, status)
+		}
+		move(id, project, 200)
+		move(id, project, 200)
+		move(parent, project, 400)
+		move(child, project, 400)
+		move(id, parent, 400)
+		read := func(parent, list any) {
+			t.Helper()
+			r, err := http.NewRequestWithContext(ctx, "GET", base+"/api/task?id="+url.QueryEscape(id.(string)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var card struct{ Task map[string]any }
+			if err := json.NewDecoder(res.Body).Decode(&card); err != nil || res.StatusCode != 200 {
+				t.Fatalf("Rust readback: HTTP %d: %v", res.StatusCode, err)
+			}
+			if card.Task["list"] != list || card.Task["parent"] != parent || card.Task["due"] != "2098-09-13" || card.Task["priority"] != float64(2) || !reflect.DeepEqual(card.Task["tags"], []any{"тег"}) {
+				t.Fatalf("Rust task after move: %+v", card.Task)
+			}
+		}
+		read(project, list)
+		var last string
+		if err := db.QueryRowContext(t.Context(), `SELECT id FROM tasks WHERE eff_parent=? ORDER BY pos DESC,id DESC LIMIT 1`, project).Scan(&last); err != nil || last != id || last == older {
+			t.Fatalf("Move must append to project: %v", err)
+		}
+		var undo struct{ Changed int }
+		if err := json.NewDecoder(goCall(map[string]any{"op": "undo"}, 200).Body).Decode(&undo); err != nil || undo.Changed != 1 {
+			t.Fatalf("Undo: %+v %v", undo, err)
+		}
+		read(nil, "inbox")
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
