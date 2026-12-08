@@ -160,8 +160,15 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   `undoClose` reopens the tasks closed together using their completion moment
   and the physical part of the register stamp. A newer completion-state write
   invalidates the entire group undo, and a subtask completed earlier retains
-  its original moment. Advancing a repeat or reopening a record of a previous
-  occurrence is explicitly refused here.
+  its original moment.
+- Go's recurrence calculation passes calendar cases based on
+  `core/src/recur.rs`: missed occurrences, weekday schedules, month-end and
+  leap-day clamping, and exhaustion. An HTTP fixture advances a daily task's
+  dates and occurrence count, reopens a subtask, and uses session undo to
+  restore it. Rust then completes the same date and reuses the record ID
+  created by Go. Go reopens that Rust-written record and takes back a skipped
+  occurrence via `undoClose` on the original task, without overwriting a due
+  date that no longer matches the occurrence's saved next date.
 
 From the repository root, after building the Rust example as above:
 

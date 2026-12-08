@@ -27,24 +27,31 @@ var taskMoment = regexp.MustCompile(`^([+-]?)` + momentPadding + `([0-9]{1,4})-`
 	`(?:T` + momentPadding + `([0-9]{1,2}):` + momentPadding + `([0-9]{1,2}))?$`)
 
 func taskMomentDay(text string) uint32 {
-	parts := taskMoment.FindStringSubmatch(text)
-	if parts == nil || (parts[5] == "" && len(text) != 10) {
+	date, ok := parseTaskMoment(text)
+	if !ok || (!strings.ContainsRune(text, 'T') && len(text) != 10) {
 		return 0
+	}
+	return uint32(date.Day())
+}
+
+func parseTaskMoment(text string) (time.Time, bool) {
+	parts := taskMoment.FindStringSubmatch(text)
+	if parts == nil {
+		return time.Time{}, false
 	}
 	year, _ := strconv.Atoi(parts[1] + parts[2])
 	month, _ := strconv.Atoi(parts[3])
 	day, _ := strconv.Atoi(parts[4])
 	hour, _ := strconv.Atoi(parts[5])
 	minute, _ := strconv.Atoi(parts[6])
-	y, m, d := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC).Date()
-	if y != year || int(m) != month || d != day || hour >= 24 || minute >= 60 {
-		return 0
-	}
-	return uint32(day)
+	date := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	y, m, d := date.Date()
+	return date, y == year && int(m) == month && d == day && hour < 24 && minute < 60
 }
 
 type taskEdit struct {
 	id, field, before, previousStamp, written string
+	keepOnUndo                                bool
 }
 
 func renameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time) error {
@@ -78,6 +85,12 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		return taskEdit{}, err
 	}
 	defer tx.Rollback()
+	if field == "repeat" && value != "null" && expected == "" {
+		value, err = normalizeRepeat(ctx, tx, id, value)
+		if err != nil {
+			return taskEdit{}, err
+		}
+	}
 	edit, err := writeTaskFieldTx(ctx, tx, id, field, value, expected, now)
 	if err != nil || edit.written == "" {
 		return edit, err
@@ -109,6 +122,13 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
 	case "deleted":
 		projection = `UPDATE tasks SET deleted=? WHERE id=? AND purged=0`
+	case "list":
+		projection = `UPDATE tasks SET list_id=coalesce(?1,'inbox'),eff_list=coalesce((SELECT id FROM lists WHERE id=?1 AND deleted=0),'inbox') WHERE id=?2 AND purged=0`
+	case "pos":
+		projection = `UPDATE tasks SET pos=coalesce(?,'') WHERE id=? AND purged=0`
+	case "log_of":
+		projection = `UPDATE tasks SET log_of=? WHERE id=? AND purged=0`
+	case "undo": // Occurrence metadata has no projected column.
 	case "done", "wont":
 	default:
 		if !isTag {
@@ -150,12 +170,6 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 			return edit, errSubtaskField
 		}
 	}
-	if field == "repeat" && value != "null" && expected == "" {
-		value, err = normalizeRepeat(ctx, tx, id, value)
-		if err != nil {
-			return edit, err
-		}
-	}
 	clock := hlc.New(device, last)
 	stamp := clock.Tick(uint64(max(0, now.UnixMilli())))
 	if !hlc.Valid(stamp) {
@@ -174,6 +188,8 @@ func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expecte
 		}
 	} else if field == "done" || field == "wont" {
 		err = projectTaskClose(ctx, tx, id)
+	} else if field == "undo" {
+		err = nil
 	} else {
 		err = projectTaskField(ctx, tx, field, projection, id, value)
 	}

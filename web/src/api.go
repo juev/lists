@@ -381,8 +381,8 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				switch {
 				case errors.Is(err, sql.ErrNoRows):
 					apiError(w, 404, "task "+id)
-				case errors.Is(err, errRepeatCompletion):
-					apiError(w, 501, err.Error())
+				case errors.Is(err, errOccurrenceUndo):
+					apiError(w, 400, err.Error())
 				case err != nil:
 					apiError(w, 500, "could not update completion")
 				default:

@@ -537,10 +537,116 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		if callGo("undo", 200)["changed"] != float64(1) || done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
 			t.Fatal("the original group must still be undoable")
 		}
-		callRust(map[string]any{"op": "setRepeat", "id": original, "value": map[string]any{"freq": "daily", "interval": 1}})
-		callGo("complete", 501)
-		if done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
-			t.Fatal("a refused repeated completion must not close anything")
+	})
+	t.Run("repeat-completion-advances-existing-task", func(t *testing.T) {
+		child := callRust(map[string]any{"op": "addSubtask", "parent": original, "title": "Closed before the occurrence"})["id"]
+		before := callRust(map[string]any{"op": "complete", "id": child})["done"]
+		if before == nil {
+			t.Fatal("fixture child is not closed")
+		}
+		repeat := map[string]any{"freq": "daily", "interval": 1, "count": 3}
+		for _, action := range []map[string]any{
+			{"op": "setDue", "id": original, "value": "2098-01-03T09:05"},
+			{"op": "setStart", "id": original, "value": "2098-01-02"},
+			{"op": "setRemind", "id": original, "value": "2098-01-02T10:15"},
+			{"op": "setRepeat", "id": original, "value": repeat},
+		} {
+			callRust(action)
+		}
+		body, err := json.Marshal(map[string]any{"op": "complete", "id": original})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("Go repeat completion: HTTP %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var got map[string]any
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got["id"] != original || got["done"] != nil || got["due"] != "2098-01-04T09:05" || got["start"] != "2098-01-03" || got["remind"] != "2098-01-03T10:15" {
+			t.Fatalf("advanced task = %v", got)
+		}
+		var count, records int
+		if err := db.QueryRowContext(t.Context(), `SELECT json_extract(repeat,'$.count'), (SELECT count(*) FROM tasks log WHERE log.log_of=t.id AND log.done IS NOT NULL) FROM tasks t WHERE id=?`, original).Scan(&count, &records); err != nil {
+			t.Fatal(err)
+		}
+		if count != 2 || records != 1 {
+			t.Fatalf("count/records = %d/%d, want 2/1", count, records)
+		}
+		var record string
+		if err := db.QueryRowContext(t.Context(), `SELECT id FROM tasks WHERE log_of=?`, original).Scan(&record); err != nil {
+			t.Fatal(err)
+		}
+		var done sql.NullString
+		readDone := func(id any) sql.NullString {
+			t.Helper()
+			if err := db.QueryRowContext(t.Context(), `SELECT done FROM tasks WHERE id=?`, id).Scan(&done); err != nil {
+				t.Fatal(err)
+			}
+			return done
+		}
+		if readDone(child).Valid {
+			t.Fatal("advancing the occurrence must reopen the child")
+		}
+		r = httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"undo"}`))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w = httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		var undone struct{ Changed int }
+		if err := json.NewDecoder(w.Body).Decode(&undone); err != nil || w.Code != 200 || undone.Changed != 1 {
+			t.Fatalf("Go undo HTTP %d, %+v, %v", w.Code, undone, err)
+		}
+		if readDone(record).Valid || readDone(child).String != before {
+			t.Fatal("undo must retain the inactive record and restore the child's original completion")
+		}
+		rust := callRust(map[string]any{"op": "complete", "id": original})
+		if rust["due"] != got["due"] || rust["start"] != got["start"] || rust["remind"] != got["remind"] || !reflect.DeepEqual(rust["repeat"], got["repeat"]) {
+			t.Fatal("the Rust and Go completion results differ")
+		}
+		if !readDone(record).Valid {
+			t.Fatal("Rust must reuse the occurrence ID written by Go")
+		}
+		send := func(op string, id any) {
+			t.Helper()
+			body, err := json.Marshal(map[string]any{"op": op, "id": id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != 200 {
+				t.Fatalf("Go %s: HTTP %d, want 200: %s", op, w.Code, w.Body.String())
+			}
+		}
+		send("reopen", record)
+		var oldDue string
+		if err := db.QueryRowContext(t.Context(), `SELECT due FROM tasks WHERE id=?`, original).Scan(&oldDue); err != nil || oldDue != "2098-01-03T09:05" || readDone(record).Valid || readDone(child).String != before {
+			t.Fatal("reopening the record must restore the parent dates and earlier child state")
+		}
+		send("wontDo", original)
+		var skipped bool
+		if err := db.QueryRowContext(t.Context(), `SELECT wont FROM tasks WHERE id=?`, record).Scan(&skipped); err != nil || !skipped {
+			t.Fatalf("occurrence must be marked won't do: %v", err)
+		}
+		callRust(map[string]any{"op": "setDue", "id": original, "value": "2098-01-05T09:05"})
+		send("undoClose", original)
+		if err := db.QueryRowContext(t.Context(), `SELECT due FROM tasks WHERE id=?`, original).Scan(&oldDue); err != nil || oldDue != "2098-01-05T09:05" || !readDone(record).Valid {
+			t.Fatal("undoClose must not overwrite a newer due date or deactivate the record")
+		}
+		callRust(map[string]any{"op": "setDue", "id": original, "value": "2098-01-04T09:05"})
+		send("undoClose", original)
+		if err := db.QueryRowContext(t.Context(), `SELECT due,json_extract(repeat,'$.count') FROM tasks WHERE id=?`, original).Scan(&oldDue, &count); err != nil || oldDue != "2098-01-03T09:05" || count != 3 || readDone(record).Valid || readDone(child).String != before {
+			t.Fatal("undoClose on the original task must undo its latest occurrence")
 		}
 	})
 	t.Run("overview-configured-sync", func(t *testing.T) {

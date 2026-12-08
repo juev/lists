@@ -10,7 +10,7 @@ import (
 	"github.com/juev/lists/web/internal/store"
 )
 
-var errRepeatCompletion = errors.New("changing a repeated occurrence is not available in the Go server")
+var errOccurrenceUndo = errors.New("a completed occurrence cannot be reopened")
 
 func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now time.Time) (store.OpenTask, []taskEdit, error) {
 	tx, err := db.BeginTx(ctx, nil)
@@ -24,19 +24,55 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 	if err != nil || (!reopen && task.Done != nil) {
 		return task, nil, err
 	}
-	if (reopen && task.Log) || (!reopen && task.Repeat != nil) {
-		return task, nil, errRepeatCompletion
-	}
-	if undoClose && task.Done == nil {
-		var hasLog bool
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t JOIN fields f
-			ON f.kind='task' AND f.id=t.id AND f.field='undo' AND f.value LIKE '{%'
-			WHERE t.log_of=? AND t.done IS NOT NULL AND t.purged=0)`, id).Scan(&hasLog)
-		if err == nil && hasLog {
-			err = errRepeatCompletion
+	if reopen && task.Log || undoClose && task.Done == nil {
+		record := task
+		if !task.Log {
+			var latest string
+			err := tx.QueryRowContext(ctx, `SELECT t.id FROM tasks t JOIN fields f
+				ON f.kind='task' AND f.id=t.id AND f.field='undo' AND f.value LIKE '{%'
+				WHERE t.log_of=? AND t.done IS NOT NULL AND t.purged=0 ORDER BY t.done_stamp DESC,t.id LIMIT 1`, id).Scan(&latest)
+			if errors.Is(err, sql.ErrNoRows) {
+				return task, nil, nil
+			}
+			if err != nil {
+				return task, nil, err
+			}
+			record, err = store.Task(ctx, tx, latest)
+			if err != nil {
+				return task, nil, err
+			}
 		}
-		return task, nil, err
+		edits, err := reopenOccurrence(ctx, tx, record, now)
+		if err == nil && len(edits) != 0 {
+			err = tx.Commit()
+		}
+		return task, edits, err
 	}
+	if !reopen && task.Repeat != nil {
+		y, m, d := now.Date()
+		today := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		from := today
+		if text := task.Due; text != nil || task.Start != nil {
+			if text == nil {
+				text = task.Start
+			}
+			if date, ok := splitOccurrenceDate(*text); ok {
+				from = date
+			}
+		}
+		if next, ok := nextOccurrence(*task.Repeat, from, today); ok {
+			edits, err := advanceOccurrence(ctx, tx, task, from, next, op == "wontDo", now)
+			if err != nil {
+				return task, nil, err
+			}
+			task, err := store.Task(ctx, tx, id)
+			if err != nil {
+				return task, nil, err
+			}
+			return task, edits, tx.Commit()
+		}
+	}
+
 	rows, err := tx.QueryContext(ctx, `WITH RECURSIVE subtree(id) AS (
 		SELECT ?1 UNION SELECT t.id FROM tasks t JOIN subtree s ON t.eff_parent=s.id AND (?3 OR NOT ?2)
 	) SELECT t.id, EXISTS(SELECT 1 FROM fields f WHERE f.kind='task' AND f.id=t.id AND f.field='wont' AND f.value!='null')
@@ -119,6 +155,13 @@ func undoTaskEdits(ctx context.Context, db *sql.DB, edits []taskEdit, now time.T
 	moved := make(map[[3]string]string, len(edits))
 	for i := len(edits) - 1; i >= 0; i-- {
 		step := edits[i]
+		if step.keepOnUndo {
+			var current bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fields WHERE kind='task' AND id=? AND field=? AND stamp=?)`, step.id, step.field, step.written).Scan(&current); err != nil || !current {
+				return nil, err
+			}
+			continue
+		}
 		edit, err := writeTaskFieldTx(ctx, tx, step.id, step.field, step.before, step.written, now)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
