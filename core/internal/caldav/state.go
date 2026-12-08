@@ -12,11 +12,11 @@ import (
 	"github.com/juev/lists/core/internal/registers"
 )
 
-type taskRegisters map[string][2]json.RawMessage
+type TaskRegisters map[string][2]json.RawMessage
 
 type TaskState struct {
-	Fields      taskRegisters            `json:"f"`
-	Attachments map[string]taskRegisters `json:"a,omitempty"`
+	Fields      TaskRegisters            `json:"f"`
+	Attachments map[string]TaskRegisters `json:"a,omitempty"`
 }
 
 func decodeTaskState(value string) *TaskState {
@@ -65,7 +65,7 @@ func decodeTaskState(value string) *TaskState {
 		if json.Unmarshal(attachments, &byID) != nil || byID == nil {
 			return nil
 		}
-		state.Attachments = make(map[string]taskRegisters, len(byID))
+		state.Attachments = make(map[string]TaskRegisters, len(byID))
 		for id, raw := range byID {
 			fields := decodeTaskRegisters(raw)
 			if fields == nil {
@@ -77,12 +77,12 @@ func decodeTaskState(value string) *TaskState {
 	return state
 }
 
-func decodeTaskRegisters(raw json.RawMessage) taskRegisters {
+func decodeTaskRegisters(raw json.RawMessage) TaskRegisters {
 	var pairs map[string][]json.RawMessage
 	if json.Unmarshal(raw, &pairs) != nil || pairs == nil {
 		return nil
 	}
-	fields := make(taskRegisters, len(pairs))
+	fields := make(TaskRegisters, len(pairs))
 	for field, pair := range pairs {
 		var stamp *string
 		if len(pair) != 2 || json.Unmarshal(pair[1], &stamp) != nil || stamp == nil {

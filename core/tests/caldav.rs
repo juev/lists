@@ -1602,10 +1602,11 @@ fn read_go_round_trip_fixture() {
     let d = real_device();
     d.sync_now().unwrap();
     let tasks = d.tasks(Scope::Inbox).unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].title, "Go CalDAV fixture edit");
-    assert_eq!(tasks[0].due.as_deref(), Some("2099-01-31T18:30"));
-    assert_eq!(tasks[0].remind.as_deref(), Some("2099-01-31T17:00"));
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().any(|t| t.title == "Created in Go"));
+    let edited = tasks.iter().find(|t| t.title == "Go CalDAV fixture edit").unwrap();
+    assert_eq!(edited.due.as_deref(), Some("2099-01-31T18:30"));
+    assert_eq!(edited.remind.as_deref(), Some("2099-01-31T17:00"));
 }
 
 /// The same exchange against a real server, which the test server only imitates:

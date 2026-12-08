@@ -68,24 +68,49 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 		got.Remind == nil || *got.Remind != "2099-01-31T17:00" {
 		t.Fatalf("materialized Rust VTODO: %+v (%v)", got, err)
 	}
-	for _, component := range calendar.Children {
-		if component.Name == "VTODO" {
-			for i := range component.Properties {
-				if component.Properties[i].Name == "SUMMARY" {
-					component.Properties[i].Value = "Go CalDAV fixture edit"
-				}
-			}
-		}
-	}
-	updated, err := caldav.SerializeCalendar(calendar)
-	if err != nil {
+	if err := RenameTask(ctx, db, remote.UID, "Go CalDAV fixture edit", now); err != nil {
 		t.Fatal(err)
+	}
+	updated, err := renderCalDAVTask(ctx, db, remote.UID, body, now)
+	if err != nil {
+		t.Fatalf("render Go store state: %v", err)
 	}
 	if _, err := caldav.PutObject(ctx, address, user, pass, objects[0].Href, etag, updated); err != nil {
 		t.Fatalf("conditional update: %v", err)
 	}
 	if _, err := caldav.PutObject(ctx, address, user, pass, objects[0].Href, etag, body); !errors.Is(err, caldav.ErrConflict) {
 		t.Fatalf("stale PUT did not return a version conflict: %v", err)
+	}
+	created, err := CreateTask(ctx, db, "inbox", "Created in Go", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newBody, err := renderCalDAVTask(ctx, db, created, "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := caldav.PutObject(ctx, address, user, pass, inbox+created+".ics", "", newBody); err != nil {
+		t.Fatalf("conditional create: %v", err)
+	}
+}
+
+func TestRenderCalDAVTaskRefusesToDropAttachmentState(t *testing.T) {
+	db, _, now := undoFixture(t)
+	ctx := t.Context()
+	uid, err := CreateTask(ctx, db, "inbox", "Attachment task", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(`{"f":{},"a":{"attachment":{}}}`))
+	previous := "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:" + uid + "\nX-LISTS-STATE:" + encoded + "\nEND:VTODO\nEND:VCALENDAR\n"
+	if body, err := renderCalDAVTask(ctx, db, uid, previous, now); err == nil || body != "" {
+		t.Fatal("render discarded the remote attachment state")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO attachments(id,task_id) VALUES ('attachment',?)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := renderCalDAVTask(ctx, db, uid, "", now); err == nil || body != "" {
+		t.Fatal("render discarded the local attachment state")
 	}
 }
 
