@@ -1510,6 +1510,9 @@ fn real_device() -> Device {
 /// The server's own log, split by requests for `mark-…`, shows what each run cost.
 fn elsewhere(method: &str, path: &str, body: Option<&str>) -> String {
     let (url, user, password) = real_server();
+    let base = url::Url::parse(&format!("{}/", url.trim_end_matches('/'))).unwrap();
+    let target = base.join(path).unwrap();
+    assert_eq!(target.origin(), base.origin());
     let mut curl = std::process::Command::new("curl");
     curl.args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method])
         .args(["-u", &format!("{user}:{password}")])
@@ -1517,10 +1520,7 @@ fn elsewhere(method: &str, path: &str, body: Option<&str>) -> String {
     if let Some(body) = body {
         curl.args(["--data-binary", body]);
     }
-    let out = curl
-        .arg(format!("{}/{path}", url.trim_end_matches('/')))
-        .output()
-        .unwrap();
+    let out = curl.arg(target.as_str()).output().unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -1539,7 +1539,16 @@ fn real_server_calendar_kept_for_a_deleted_list() {
         })
         .unwrap();
     settle(&a, &b);
-    let event = format!("{}/meeting.ics", work.id);
+    let calendar: String = rusqlite::Connection::open(a.dir().join("lists.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT href FROM caldav_calendars WHERE list_id = ?1",
+            [&work.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let calendar = format!("{}/", calendar.trim_end_matches('/'));
+    let event = format!("{calendar}meeting.ics");
     let put = elsewhere("PUT", &event, Some(FOREIGN_EVENT));
     assert!(put.starts_with('2'), "the server took the event: {put}");
     a.sync_now().unwrap();
@@ -1563,11 +1572,7 @@ fn real_server_calendar_kept_for_a_deleted_list() {
 
     assert!(elsewhere("DELETE", &event, None).starts_with('2'));
     a.sync_now().unwrap();
-    assert_eq!(
-        elsewhere("PROPFIND", &format!("{}/", work.id), None),
-        "404",
-        "the calendar is gone"
-    );
+    assert_eq!(elsewhere("PROPFIND", &calendar, None), "404", "the calendar is gone");
     b.sync_now().unwrap();
     assert!(b.list(work.id).is_err());
 }
