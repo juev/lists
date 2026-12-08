@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"reflect"
 	"strings"
 	"time"
 
@@ -14,45 +16,96 @@ import (
 	"github.com/juev/lists/core/internal/ordering"
 )
 
+func updateCalDAVCalendar(ctx context.Context, db *sql.DB, address, user, password, id string, remote caldav.Calendar) (bool, error) {
+	if calDAVListID(remote.Href) != id {
+		return false, errors.New("CalDAV collection does not match the list ID")
+	}
+	local, _, err := readCalDAVList(ctx, db, id)
+	if err != nil {
+		return false, err
+	}
+
+	var sent sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT sent FROM caldav_calendars WHERE href=? AND list_id=?`, remote.Href, id).Scan(&sent); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	publishState := remote.State != local.State && !reflect.DeepEqual(caldav.DecodeListState(remote.State), caldav.DecodeListState(local.State))
+	if remote.State == "" {
+		publishState = sent.String != local.State
+	}
+	standard := local.Name != remote.Name || local.Color != "" && local.Color != calDAVColor(remote.Color)
+	if !standard && !publishState {
+		return false, nil
+	}
+	patchName, patchColor, patchState := "", "", ""
+	if standard {
+		patchName, patchColor = local.Name, local.Color
+	}
+	if publishState {
+		patchState = local.State
+	}
+	if err := caldav.UpdateCalendar(ctx, address, user, password, remote.Href, patchName, patchColor, patchState); err != nil {
+		return false, err
+	}
+	return true, saveCalDAVCalendarState(ctx, db, remote.Href, id, local.State)
+}
+
 func createCalDAVCalendar(ctx context.Context, db *sql.DB, address, user, password, home, id string) (string, error) {
-	tx, err := db.BeginTx(ctx, nil)
+	local, deleted, err := readCalDAVList(ctx, db, id)
 	if err != nil {
 		return "", err
+	}
+	if deleted {
+		return "", sql.ErrNoRows
+	}
+	slug := id
+	if id == "inbox" {
+		slug = "lists-inbox"
+	}
+	href, err := caldav.CreateCalendar(ctx, address, user, password, home, slug, local.Name, local.Color, local.State)
+	if err != nil {
+		return "", err
+	}
+	return href, saveCalDAVCalendarState(ctx, db, href, id, local.State)
+}
+
+func readCalDAVList(ctx context.Context, db *sql.DB, id string) (caldav.Calendar, bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return caldav.Calendar{}, false, err
 	}
 	defer tx.Rollback()
 	fields, err := loadFields(ctx, tx, "list", id)
 	if err != nil {
-		return "", err
+		return caldav.Calendar{}, false, err
 	}
-	if len(fields) == 0 || fields.flag("deleted") {
-		return "", sql.ErrNoRows
+	if len(fields) == 0 {
+		return caldav.Calendar{}, false, sql.ErrNoRows
 	}
 	if err := tx.Commit(); err != nil {
-		return "", err
+		return caldav.Calendar{}, false, err
 	}
 	regs, err := calDAVRegisters(fields)
 	if err != nil {
-		return "", err
+		return caldav.Calendar{}, false, err
 	}
 	raw, err := json.Marshal(regs)
 	if err != nil {
-		return "", err
+		return caldav.Calendar{}, false, err
 	}
-	state := base64.StdEncoding.EncodeToString(raw)
-	slug, name := id, fields.text("name")
+	name := fields.text("name")
 	if id == "inbox" {
-		slug, name = "lists-inbox", "Inbox"
+		name = "Inbox"
 	}
-	href, err := caldav.CreateCalendar(ctx, address, user, password, home, slug, name, calDAVColor(fields.text("color")), state)
-	if err != nil {
-		return "", err
-	}
-	err = writeTransaction(ctx, db, func(tx *sql.Tx) error {
+	return caldav.Calendar{Name: name, Color: calDAVColor(fields.text("color")), State: base64.StdEncoding.EncodeToString(raw)}, fields.flag("deleted"), nil
+}
+
+func saveCalDAVCalendarState(ctx context.Context, db *sql.DB, href, id, state string) error {
+	return writeTransaction(ctx, db, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO caldav_calendars(href,list_id,sent) VALUES(?,?,?)
 			ON CONFLICT(href) DO UPDATE SET list_id=excluded.list_id,sent=excluded.sent`, href, id, state)
 		return err
 	})
-	return href, err
 }
 
 func mergeCalDAVCalendar(ctx context.Context, db *sql.DB, remote caldav.Calendar, now time.Time) (string, error) {

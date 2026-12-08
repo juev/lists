@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -92,8 +93,12 @@ func (c *davClient) propfind(ctx context.Context, target *url.URL, depth, props 
 	if r.StatusCode != http.StatusMultiStatus {
 		return nil, fmt.Errorf("CalDAV PROPFIND: HTTP %d", r.StatusCode)
 	}
-	// shortcut: bound buffered PROPFIND XML, stream it before supporting unusually large collections.
-	data, err := readLimited(r.Body, 4<<20)
+	return readMultiStatus(r.Body)
+}
+
+func readMultiStatus(body io.Reader) ([]response, error) {
+	// shortcut: bound buffered DAV XML, stream it before supporting unusually large collections.
+	data, err := readLimited(body, 4<<20)
 	if err != nil {
 		return nil, err
 	}

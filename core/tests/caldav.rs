@@ -1626,9 +1626,9 @@ fn read_go_round_trip_fixture() {
         .lists()
         .unwrap()
         .into_iter()
-        .find(|l| l.name == "Go list & <calendar>")
+        .find(|l| l.name == "Go list & <renamed>")
         .unwrap();
-    assert_eq!(list.color, "#00AAFF");
+    assert_eq!(list.color, "#7733FF");
     assert_eq!(list.sort, SortMode::Priority);
 }
 

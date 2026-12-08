@@ -184,10 +184,33 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(refreshed, func(c caldav.Calendar) bool {
+	index := slices.IndexFunc(refreshed, func(c caldav.Calendar) bool {
 		return c.Href == href && c.Name == "Go list & <calendar>" && c.Color == "#00AAFF" && c.State != ""
-	}) {
+	})
+	if index < 0 {
 		t.Fatal("Radicale did not retain the Go calendar properties")
+	}
+	if err := SetListField(ctx, db, list, "name", "Go list & <renamed>", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetListField(ctx, db, list, "color", "#7733FF", now); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := updateCalDAVCalendar(ctx, db, address, user, pass, list, refreshed[index]); err != nil || !changed {
+		t.Fatalf("calendar edit did not reach Radicale: %v (%v)", changed, err)
+	}
+	_, refreshed, err = caldav.Discover(ctx, address, user, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index = slices.IndexFunc(refreshed, func(c caldav.Calendar) bool {
+		return c.Href == href && c.Name == "Go list & <renamed>" && c.Color == "#7733FF"
+	})
+	if index < 0 {
+		t.Fatal("Radicale did not retain the calendar edit")
+	}
+	if changed, err := updateCalDAVCalendar(ctx, db, address, user, pass, list, refreshed[index]); err != nil || changed {
+		t.Fatalf("calendar update replay: %v (%v)", changed, err)
 	}
 	const disposable = "removed-fixture"
 	removedHref := href + disposable + ".ics"
