@@ -157,9 +157,11 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   was trashed independently. Permanent purge is not part of this check.
 - Go can complete or decline a non-repeating task and its open subtasks in one
   transaction and undo them together. Reopening changes only the selected task.
-  A newer completion-state write invalidates the entire group undo, and a
-  subtask completed earlier retains its original moment. Advancing a repeat or
-  reopening a record of a previous occurrence is explicitly refused here.
+  `undoClose` reopens the tasks closed together using their completion moment
+  and the physical part of the register stamp. A newer completion-state write
+  invalidates the entire group undo, and a subtask completed earlier retains
+  its original moment. Advancing a repeat or reopening a record of a previous
+  occurrence is explicitly refused here.
 
 From the repository root, after building the Rust example as above:
 

@@ -525,6 +525,18 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		if callGo("undo", 200)["changed"] != float64(1) || done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
 			t.Fatal("undo wontDo must restore the group")
 		}
+		callGo("complete", 200)
+		together := done(original)
+		callGo("undoClose", 200)
+		if done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
+			t.Fatal("undoClose must reopen only the tasks closed together")
+		}
+		if callGo("undo", 200)["changed"] != float64(1) || done(original) != together || done(subtask) != together || done(alreadyDone) != previous {
+			t.Fatal("undo must restore the grouped undoClose")
+		}
+		if callGo("undo", 200)["changed"] != float64(1) || done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
+			t.Fatal("the original group must still be undoable")
+		}
 		callRust(map[string]any{"op": "setRepeat", "id": original, "value": map[string]any{"freq": "daily", "interval": 1}})
 		callGo("complete", 501)
 		if done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {

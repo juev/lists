@@ -18,7 +18,8 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 		return store.OpenTask{}, nil, err
 	}
 	defer tx.Rollback()
-	reopen := op == "reopen"
+	undoClose := op == "undoClose"
+	reopen := op == "reopen" || undoClose
 	task, err := store.Task(ctx, tx, id)
 	if err != nil || (!reopen && task.Done != nil) {
 		return task, nil, err
@@ -26,10 +27,22 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 	if (reopen && task.Log) || (!reopen && task.Repeat != nil) {
 		return task, nil, errRepeatCompletion
 	}
+	if undoClose && task.Done == nil {
+		var hasLog bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t JOIN fields f
+			ON f.kind='task' AND f.id=t.id AND f.field='undo' AND f.value LIKE '{%'
+			WHERE t.log_of=? AND t.done IS NOT NULL AND t.purged=0)`, id).Scan(&hasLog)
+		if err == nil && hasLog {
+			err = errRepeatCompletion
+		}
+		return task, nil, err
+	}
 	rows, err := tx.QueryContext(ctx, `WITH RECURSIVE subtree(id) AS (
-		SELECT ?1 UNION SELECT t.id FROM tasks t JOIN subtree s ON t.eff_parent=s.id AND NOT ?2
+		SELECT ?1 UNION SELECT t.id FROM tasks t JOIN subtree s ON t.eff_parent=s.id AND (?3 OR NOT ?2)
 	) SELECT t.id, EXISTS(SELECT 1 FROM fields f WHERE f.kind='task' AND f.id=t.id AND f.field='wont' AND f.value!='null')
-	FROM tasks t JOIN subtree s ON t.id=s.id WHERE (?2 OR t.done IS NULL) AND t.purged=0 ORDER BY t.id`, id, reopen)
+	FROM tasks t JOIN subtree s ON t.id=s.id JOIN tasks root ON root.id=?1
+	WHERE t.purged=0 AND (NOT ?2 AND t.done IS NULL OR ?2 AND (NOT ?3 OR
+		(t.done=root.done AND substr(t.done_stamp,1,12)=substr(root.done_stamp,1,12)))) ORDER BY t.id`, id, reopen, undoClose)
 	if err != nil {
 		return task, nil, err
 	}

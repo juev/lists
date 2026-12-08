@@ -371,7 +371,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					pushEdit(cookie.Value, []taskEdit{edit})
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
-			case "complete", "wontDo", "reopen":
+			case "complete", "wontDo", "reopen", "undoClose":
 				var id string
 				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
 					apiError(w, 400, errInvalidTaskID.Error())
@@ -389,7 +389,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					if len(edits) != 0 {
 						pushEdit(cookie.Value, edits)
 					}
-					if op == "reopen" {
+					if op == "reopen" || op == "undoClose" {
 						apiJSON(w, 200, map[string]bool{"ok": true})
 					} else {
 						apiJSON(w, 200, task)
