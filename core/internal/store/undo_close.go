@@ -13,6 +13,21 @@ import (
 
 var ErrOccurrenceCannotReopen = errors.New("a completed occurrence cannot be reopened")
 
+func ReopenTask(ctx context.Context, db *sql.DB, id string, now time.Time) error {
+	return writeTasks(ctx, db, now, func(tx *sql.Tx) ([]taskWrite, error) {
+		var log, hadWont bool
+		if err := tx.QueryRowContext(ctx, `SELECT t.log_of IS NOT NULL,
+			EXISTS (SELECT 1 FROM fields WHERE kind='task' AND id=t.id AND field='wont' AND value!='null')
+			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&log, &hadWont); err != nil {
+			return nil, err
+		}
+		if log {
+			return undoOccurrence(ctx, tx, id)
+		}
+		return []taskWrite{{id, reopenFields(hadWont)}}, nil
+	})
+}
+
 // UndoCloseTask reopens an ordinary closure or restores a recorded occurrence.
 func UndoCloseTask(ctx context.Context, db *sql.DB, id string, now time.Time) error {
 	return writeTasks(ctx, db, now, func(tx *sql.Tx) ([]taskWrite, error) {

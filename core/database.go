@@ -108,6 +108,10 @@ func UndoCloseTask(ctx context.Context, db *sql.DB, id string, now time.Time) er
 	return store.UndoCloseTask(ctx, db, id, now)
 }
 
+func ReopenTask(ctx context.Context, db *sql.DB, id string, now time.Time) error {
+	return store.ReopenTask(ctx, db, id, now)
+}
+
 func ReadOverview(ctx context.Context, db *sql.DB, root *os.Root, now time.Time) (map[string]any, error) {
 	return store.ReadOverview(ctx, db, root, now)
 }

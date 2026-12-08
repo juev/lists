@@ -142,6 +142,8 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 			}
 		case "undoClose":
 			err = core.UndoCloseTask(ctx, db, id, now)
+		case "reopen":
+			err = core.ReopenTask(ctx, db, id, now)
 		case "delete", "restore":
 			err = core.SetTaskDeleted(ctx, db, id, op == "delete", now)
 		case "moveToList", "moveToProject":

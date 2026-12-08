@@ -715,3 +715,28 @@ with ExitStack() as stack:
     assert edit('renameList', id_, value=' ')[0] == 400
     assert edit('renameList', 'missing', value='No')[0] == 404
     print('PASS: Go list creation and edits match Rust readback, including order, defaults and refused inputs')
+
+    parent = go_mutation('add', 'inbox', 'Go reopen fixture')
+    child = go_mutation('add-child', parent, 'Keep this child closed')
+    assert edit('wontDo', parent)[0] == 200
+    closed, closed_child = rust_task(parent), rust_task(child)
+    assert closed['done'] and closed_child['done'] and closed['wont'] and closed_child['wont']
+    assert edit('reopen', parent)[::2] == (200, {'ok': True}), 'reopen'
+    assert rust_task(parent) == dict(closed, done=None, wont=False)
+    assert rust_task(child) == closed_child
+    assert edit('undo')[::2] == (200, {'changed': 1})
+    assert rust_task(parent) == closed and rust_task(child) == closed_child
+    print('PASS: Go reopen clears only the parent closure; session undo and Rust readback preserve the child')
+
+    title = 'Go reopen occurrence fixture'
+    repeated = go_mutation('add', 'inbox', title)
+    go_mutation('due', repeated, '2099-02-01')
+    go_mutation('repeat', repeated, '{"freq":"daily","interval":1}')
+    baseline = rust_task(repeated)
+    assert edit('complete', repeated)[0] == 200 and rust_task(repeated)['due'] == '2099-02-02'
+    entries = auth_request(old, '/api/tasks?scope=completed', Cookie=rust_cookie)[2]
+    assert isinstance(entries, list)
+    log, = [t for t in entries if t['title'] == title and t['log'] and t['undoable']]
+    assert edit('reopen', log['id'])[::2] == (200, {'ok': True})
+    assert rust_task(repeated) == baseline
+    print('PASS: Go reopen on a recurring log restores its source task in Rust')
