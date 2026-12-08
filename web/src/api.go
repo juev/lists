@@ -180,12 +180,20 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 			case "inbox":
 				rows, err = store.ListTasks(r.Context(), db, now, "inbox")
 			default:
-				id, ok := strings.CutPrefix(scope, "list:")
+				kind, id, ok := strings.Cut(scope, ":")
 				if !ok {
 					apiError(w, 400, "bad scope")
 					return
 				}
-				rows, err = store.ListTasks(r.Context(), db, now, id)
+				switch kind {
+				case "list":
+					rows, err = store.ListTasks(r.Context(), db, now, id)
+				case "project":
+					rows, err = store.ProjectTasks(r.Context(), db, now, id)
+				default:
+					apiError(w, 400, "bad scope")
+					return
+				}
 			}
 			if errors.Is(err, sql.ErrNoRows) {
 				apiError(w, 404, "list "+strings.TrimPrefix(scope, "list:"))

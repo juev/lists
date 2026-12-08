@@ -60,6 +60,14 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	if !ok || list == "" {
 		t.Fatal("Rust did not create the list")
 	}
+	project, ok := callRust(map[string]any{"op": "createProject", "title": "Fixture project"})["id"].(string)
+	if !ok || project == "" {
+		t.Fatal("Rust did not create the project")
+	}
+	child, ok := callRust(map[string]any{"op": "quickAdd", "scope": "project:" + project, "text": "Task in project"})["id"].(string)
+	if !ok || child == "" {
+		t.Fatal("Rust did not create the project task")
+	}
 	for _, action := range []map[string]any{
 		{"op": "setKeepDone", "value": 0},
 		{"op": "complete", "id": completed},
@@ -69,6 +77,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"op": "moveToList", "id": future, "list": list},
 		{"op": "moveToList", "id": undated, "list": list},
 		{"op": "setListSort", "id": list, "value": "due"},
+		{"op": "setDue", "id": project, "value": "2000-01-01"},
 	} {
 		callRust(action)
 	}
@@ -92,6 +101,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"upcoming", []string{future}},
 		{"list:" + list, []string{future, undated}},
 		{"inbox", []string{original, inbox}},
+		{"project:" + project, []string{child}},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
 			path := "/api/tasks?scope=" + scope.name
@@ -118,6 +128,9 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 			if scope.name == "list:"+list && want[0]["id"] != future {
 				t.Fatal("Rust fixture does not put the dated task before the undated task")
+			}
+			if scope.name == "project:"+project && (want[0]["due"] != nil || want[0]["effectiveDue"] != "2000-01-01") {
+				t.Fatal("Rust fixture does not inherit the project's due date")
 			}
 			for _, id := range scope.ids {
 				present := false

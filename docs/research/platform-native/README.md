@@ -89,6 +89,8 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   until the Rust ICU collation can be matched; it does not fall back to byte
   ordering. Start and priority ordering are implemented but not covered by this
   fixture.
+- Project reads match the Rust API on a task whose effective due date is
+  inherited from its project while its own due date remains unset.
 
 From the repository root, after building the Rust example as above:
 
