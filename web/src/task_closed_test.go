@@ -226,6 +226,45 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 		})
 	}
+	t.Run("overview", func(t *testing.T) {
+		const path = "/api/overview"
+		callRust(map[string]any{"op": "setTodaySort", "value": "manual"})
+		r, err := http.NewRequestWithContext(ctx, "GET", base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("X-Lists-Zone", "0")
+		res, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var want, got map[string]any
+		if res.StatusCode != 200 {
+			t.Fatalf("Rust overview: %s", res.Status)
+		}
+		if err := json.NewDecoder(res.Body).Decode(&want); err != nil {
+			t.Fatal(err)
+		}
+		counts, ok := want["counts"].(map[string]any)
+		if !ok || counts["overdue"] != float64(1) || counts["upcoming"] != float64(1) || want["todaySort"] != "manual" {
+			t.Fatal("Rust overview did not reflect the seeded tasks and sort order")
+		}
+		r = httptest.NewRequest("GET", path, nil)
+		r.Header.Set("X-Lists-Zone", "0")
+		r.AddCookie(cookies[0])
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("Go overview: HTTP %d", w.Code)
+		}
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Go overview differs from Rust\nGo: %#v\nRust: %#v", got, want)
+		}
+	})
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
 	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404, "filter:missing": 404} {
 		w := httptest.NewRecorder()
@@ -236,4 +275,16 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Errorf("Go %s: HTTP %d, want %d", path, w.Code, status)
 		}
 	}
+	t.Run("overview-configured-sync", func(t *testing.T) {
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("GET", "/api/overview", nil)
+		r.AddCookie(cookies[0])
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 501 {
+			t.Fatalf("Go overview with configured sync: HTTP %d, want 501", w.Code)
+		}
+	})
 }

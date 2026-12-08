@@ -114,6 +114,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   Unicode text, as well as the next-seven-days window, completed status and
   minimum priority. Missing filters return 404. This does not exercise editing
   saved filters or every combination of criteria.
+- The authenticated Go overview matches the full Rust response on a local
+  store: lists and their counts, tags, projects, filters, built-in task counts,
+  and Today settings. The fixture disables completion retention and sync.
+  Go explicitly refuses the overview on a store with configured sync.
 
 From the repository root, after building the Rust example as above:
 

@@ -56,35 +56,46 @@ func queryActiveTasks(ctx context.Context, db *sql.DB, now time.Time, tail strin
 }
 
 func taskCompletionWindow(ctx context.Context, tx *sql.Tx, now time.Time) ([4]string, error) {
+	setting, err := keepDoneSetting(ctx, tx)
+	return completionWindow(setting, now), err
+}
+
+func keepDoneSetting(ctx context.Context, tx *sql.Tx) (string, error) {
 	var setting string
 	err := tx.QueryRowContext(ctx, `SELECT value FROM fields WHERE kind='settings' AND id='app' AND field='keep_done'`).Scan(&setting)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return [4]string{}, err
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
 	}
-	return completionWindow(setting, now), nil
+	return setting, err
+}
+
+func keepDoneValue(setting string) (seconds uint64, allDay bool) {
+	const maxSeconds = 24 * 60 * 60
+	var text string
+	if err := json.Unmarshal([]byte(setting), &text); err == nil && text != "" {
+		if text == "day" {
+			return 0, true
+		} else if raw, ok := strings.CutSuffix(text, "s"); ok {
+			if n, err := strconv.ParseUint(strings.TrimPrefix(raw, "+"), 10, 32); err == nil {
+				return min(n, maxSeconds), false
+			}
+		}
+	} else if n, err := strconv.ParseUint(strings.TrimSpace(setting), 10, 64); err == nil && json.Valid([]byte(setting)) {
+		return min(n, maxSeconds/60) * 60, false
+	}
+	return 5, false
 }
 
 func completionWindow(setting string, now time.Time) [4]string {
 	const moment = "2006-01-02T15:04"
-	const maxSeconds = 24 * 60 * 60
-	var text string
-	seconds := uint64(5)
+	seconds, allDay := keepDoneValue(setting)
 	var from, until, first, last time.Time
-	if err := json.Unmarshal([]byte(setting), &text); err == nil && text != "" {
-		if text == "day" {
-			from = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-			end := from.AddDate(0, 0, 1)
-			until = end.Add(-time.Millisecond)
-			first, last = from, end.Add(-time.Minute)
-		} else if raw, ok := strings.CutSuffix(text, "s"); ok {
-			if n, err := strconv.ParseUint(strings.TrimPrefix(raw, "+"), 10, 32); err == nil {
-				seconds = min(n, maxSeconds)
-			}
-		}
-	} else if n, err := strconv.ParseUint(strings.TrimSpace(setting), 10, 64); err == nil && json.Valid([]byte(setting)) {
-		seconds = min(n, maxSeconds/60) * 60
-	}
-	if from.IsZero() {
+	if allDay {
+		from = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		end := from.AddDate(0, 0, 1)
+		until = end.Add(-time.Millisecond)
+		first, last = from, end.Add(-time.Minute)
+	} else {
 		if seconds == 0 {
 			return [4]string{}
 		}

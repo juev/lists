@@ -156,8 +156,7 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 			return
 		}
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks":
-			scope := r.URL.Query().Get("scope")
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/tasks" || r.URL.Path == "/api/overview"):
 			if db == nil {
 				apiError(w, 503, "task store unavailable")
 				return
@@ -166,6 +165,19 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
 				now = now.In(time.FixedZone("browser", zone*60))
 			}
+			if r.URL.Path == "/api/overview" {
+				overview, err := store.Overview(r.Context(), db, now)
+				switch {
+				case errors.Is(err, store.ErrOverviewSync):
+					apiError(w, 501, err.Error())
+				case err != nil:
+					apiError(w, 500, "could not read overview")
+				default:
+					apiJSON(w, 200, overview)
+				}
+				return
+			}
+			scope := r.URL.Query().Get("scope")
 			var rows any
 			var err error
 			switch scope {

@@ -16,13 +16,13 @@ import (
 type filterSpec struct {
 	Due struct {
 		Kind string  `json:"kind"`
-		Days *uint32 `json:"days"`
+		Days *uint32 `json:"days,omitempty"`
 	} `json:"due"`
-	Lists    []string `json:"list_ids"`
-	Tags     []string `json:"tags"`
+	Lists    []string `json:"list_ids,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
 	Priority string   `json:"min_priority"`
 	Status   string   `json:"status"`
-	Text     string   `json:"text"`
+	Text     string   `json:"text,omitempty"`
 }
 
 func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]OpenTask, error) {
@@ -35,24 +35,42 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 	if err := tx.QueryRowContext(ctx, `SELECT spec FROM filters WHERE id=? AND deleted=0`, id).Scan(&raw); err != nil {
 		return nil, err
 	}
-	spec := filterSpec{}
-	priorities := []string{"", "low", "medium", "high"}
-	priority := 0
-	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
-		spec = filterSpec{}
-	}
-	if spec.Priority != "none" {
-		priority = slices.Index(priorities, spec.Priority)
-	}
-	if !slices.Contains([]string{"", "any", "nodate", "overdue", "today", "next"}, spec.Due.Kind) ||
-		(spec.Due.Kind == "next" && spec.Due.Days == nil) || priority < 0 ||
-		!slices.Contains([]string{"", "open", "done", "wont", "all"}, spec.Status) {
-		spec, priority = filterSpec{}, 0
-	}
 	window, err := taskCompletionWindow(ctx, tx, now)
 	if err != nil {
 		return nil, err
 	}
+	return filterTasks(ctx, tx, now, window, parseFilter(raw))
+}
+
+var filterPriorities = []string{"none", "low", "medium", "high"}
+
+func parseFilter(raw string) filterSpec {
+	spec := filterSpec{}
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		spec = filterSpec{}
+	}
+	if !slices.Contains([]string{"", "any", "nodate", "overdue", "today", "next"}, spec.Due.Kind) ||
+		(spec.Due.Kind == "next" && spec.Due.Days == nil) ||
+		(spec.Priority != "" && !slices.Contains(filterPriorities, spec.Priority)) ||
+		!slices.Contains([]string{"", "open", "done", "wont", "all"}, spec.Status) {
+		spec = filterSpec{}
+	}
+	if spec.Due.Kind == "" {
+		spec.Due.Kind = "any"
+	}
+	if spec.Due.Kind != "next" {
+		spec.Due.Days = nil
+	}
+	if spec.Status == "" {
+		spec.Status = "open"
+	}
+	if spec.Priority == "" {
+		spec.Priority = "none"
+	}
+	return spec
+}
+
+func filterTasks(ctx context.Context, tx *sql.Tx, now time.Time, window [4]string, spec filterSpec) ([]OpenTask, error) {
 	args := []any{window[0], window[1], window[2], window[3]}
 	arg := func(value any) string {
 		args = append(args, value)
@@ -61,7 +79,7 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 	tail := `WHERE t.eff_deleted=0 AND ` + notArchived + ` AND NOT (t.project=1 AND t.eff_parent IS NULL)
 		AND (t.log_of IS NULL OR ` + recentCompletion + `)`
 	switch spec.Status {
-	case "", "open":
+	case "open":
 		tail += ` AND (t.done IS NULL OR ` + recentCompletion + `)`
 	case "done":
 		tail += ` AND t.done IS NOT NULL AND t.wont=0`
@@ -93,7 +111,7 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 			tail += ` AND EXISTS (SELECT 1 FROM task_tags g WHERE g.task_id=t.id AND g.tag=` + arg(name) + `)`
 		}
 	}
-	if priority > 0 {
+	if priority := slices.Index(filterPriorities, spec.Priority); priority > 0 {
 		tail += ` AND t.priority >= ` + arg(priority)
 	}
 	tasks, err := queryTasks(ctx, tx, tail+` ORDER BY (t.done IS NOT NULL AND NOT `+recentCompletion+`), `+date+` IS NULL, `+effectiveDate+`, t.priority DESC,t.pos,t.id`, args...)
