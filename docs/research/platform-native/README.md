@@ -124,10 +124,13 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   UTF-16 ranges rather than HTML. Download matches Rust for a local PDF,
   sandboxed range preview, HEAD, and unsatisfiable ranges. Go upload and
   retrieval from sync storage are not ported here.
-- The protected Go call endpoint can rename a task and undo title edits within
-  the same session. Rust independently reads the persisted title after each
-  action. The fixture covers consecutive edits, two sessions and a stale undo
-  that must leave a newer write untouched. Other mutations are not ported here.
+- The protected Go call endpoint can change a task's title or notes and undo
+  those edits within the same session. The fixture checks persisted text using
+  the Rust API: it preserves notes' whitespace, keeps the two fields' history
+  separate, and refuses a stale undo. Consecutive edits only coalesce if no
+  other writer changed the register between them, so a session's undo cannot
+  swallow an intervening edit (R131). This is a persistence and conflict
+  check, not a differential test of the Rust undo implementation.
 
 From the repository root, after building the Rust example as above:
 

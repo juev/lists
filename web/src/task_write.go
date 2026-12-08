@@ -13,27 +13,39 @@ import (
 )
 
 var errInvalidTitle = errors.New("invalid task id or title")
+var errSubtaskNotes = errors.New("a subtask has a title only")
 
-type titleEdit struct {
-	id, before, previousStamp, written string
+type textEdit struct {
+	id, field, before, previousStamp, written string
 }
 
 func renameTask(ctx context.Context, db *sql.DB, id, title string, now time.Time) error {
-	_, err := editTitle(ctx, db, id, title, now)
+	_, err := editTaskText(ctx, db, id, "title", title, now)
 	return err
 }
 
-func editTitle(ctx context.Context, db *sql.DB, id, title string, now time.Time) (titleEdit, error) {
-	title = strings.TrimSpace(title)
-	if title == "" || !utf8.ValidString(title) || id == "" || len(id) > 200 || !utf8.ValidString(id) {
-		return titleEdit{}, errInvalidTitle
+func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now time.Time) (textEdit, error) {
+	if field == "title" {
+		text = strings.TrimSpace(text)
 	}
-	value, _ := json.Marshal(title)
-	return writeTitle(ctx, db, id, string(value), "", now)
+	if (field == "title" && text == "") || !utf8.ValidString(text) || id == "" || len(id) > 200 || !utf8.ValidString(id) {
+		return textEdit{}, errInvalidTitle
+	}
+	value, _ := json.Marshal(text)
+	return writeTaskText(ctx, db, id, field, string(value), "", now)
 }
 
-func writeTitle(ctx context.Context, db *sql.DB, id, value, expected string, now time.Time) (titleEdit, error) {
-	var edit titleEdit
+func writeTaskText(ctx context.Context, db *sql.DB, id, field, value, expected string, now time.Time) (textEdit, error) {
+	var edit textEdit
+	var projection string
+	switch field {
+	case "title":
+		projection = `UPDATE tasks SET title=? WHERE id=? AND purged=0`
+	case "notes":
+		projection = `UPDATE tasks SET notes=? WHERE id=? AND purged=0`
+	default:
+		return edit, errors.New("unsupported text field")
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return edit, err
@@ -54,13 +66,25 @@ func writeTitle(ctx context.Context, db *sql.DB, id, value, expected string, now
 	if !hlc.Valid("000000000000-0000-"+device) || (last != "" && !hlc.Valid(last)) {
 		return edit, errors.New("invalid stored clock")
 	}
-	edit.id, edit.before = id, "null"
-	err = tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind='task' AND id=? AND field='title'`, id).Scan(&edit.before, &edit.previousStamp)
+	edit.id, edit.field, edit.before = id, field, "null"
+	err = tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind='task' AND id=? AND field=?`, id, field).Scan(&edit.before, &edit.previousStamp)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return titleEdit{}, err
+		return textEdit{}, err
 	}
 	if expected != "" && edit.previousStamp != expected {
-		return titleEdit{}, nil
+		return textEdit{}, nil
+	}
+	if field == "notes" {
+		var subtask bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t JOIN tasks p ON p.id=t.eff_parent WHERE t.id=? AND t.purged=0 AND p.project=0)`, id).Scan(&subtask); err != nil {
+			return edit, err
+		}
+		if subtask {
+			if expected != "" {
+				return textEdit{}, nil
+			}
+			return edit, errSubtaskNotes
+		}
 	}
 	clock := hlc.New(device, last)
 	stamp := clock.Tick(uint64(max(0, now.UnixMilli())))
@@ -68,13 +92,13 @@ func writeTitle(ctx context.Context, db *sql.DB, id, value, expected string, now
 		return edit, errors.New("clock exceeds the stamp range")
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO fields(kind,id,field,value,stamp,dirty)
-		VALUES('task',?,'title',?,?,1)
-		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, id, value, stamp); err != nil {
+		VALUES('task',?,?,?,?,1)
+		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, id, field, value, stamp); err != nil {
 		return edit, err
 	}
-	var title string
-	_ = json.Unmarshal([]byte(value), &title)
-	updated, err := tx.ExecContext(ctx, `UPDATE tasks SET title=? WHERE id=? AND purged=0`, title, id)
+	var text string
+	_ = json.Unmarshal([]byte(value), &text)
+	updated, err := tx.ExecContext(ctx, projection, text, id)
 	if err != nil {
 		return edit, err
 	}

@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestTitleEditsUndoPerSession(t *testing.T) {
+func TestTextEditsUndoPerSession(t *testing.T) {
 	db, _, dir, id := taskStore(t)
 	ctx, base := rustTaskServer(t, dir)
 	goWeb := webRoutes("test", db, dir, "fixture-only", false)
@@ -50,7 +50,7 @@ func TestTitleEditsUndoPerSession(t *testing.T) {
 		}
 		return result
 	}
-	title := func(want string) {
+	read := func(field, want string) {
 		t.Helper()
 		r, err := http.NewRequestWithContext(ctx, "GET", base+"/api/task?id="+url.QueryEscape(id), nil)
 		if err != nil {
@@ -61,14 +61,15 @@ func TestTitleEditsUndoPerSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer res.Body.Close()
-		var got struct{ Task struct{ Title string } }
+		var got struct{ Task map[string]any }
 		if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
 			t.Fatal(err)
 		}
-		if res.StatusCode != 200 || got.Task.Title != want {
-			t.Fatalf("Rust readback = %d %q, want %q", res.StatusCode, got.Task.Title, want)
+		if res.StatusCode != 200 || got.Task[field] != want {
+			t.Fatalf("Rust %s readback = %d %q, want %q", field, res.StatusCode, got.Task[field], want)
 		}
 	}
+	title := func(want string) { t.Helper(); read("title", want) }
 	set := func(cookie *http.Cookie, value string) {
 		t.Helper()
 		if got := post(cookie, "setTitle", value, true, 200)["ok"]; got != true {
@@ -103,6 +104,27 @@ func TestTitleEditsUndoPerSession(t *testing.T) {
 	set(b, "later edit")
 	undo(b, 1)
 	title("earlier edit")
+	undo(a, 1)
+	title("second")
+	set(a, "Check independent text fields")
+	for _, notes := range []string{" First note \n", "\n 🚲 **Second note** \n"} {
+		if got := post(a, "setNotes", notes, true, 200)["ok"]; got != true {
+			t.Fatalf("setNotes ok = %v", got)
+		}
+		read("notes", notes)
+	}
+	undo(a, 1)
+	read("notes", "")
+	title("Check independent text fields")
+	undo(a, 1)
+	title("second")
+	set(a, "first session edit")
+	set(b, "interleaved edit")
+	set(a, "last edit")
+	undo(a, 1)
+	title("interleaved edit")
+	undo(b, 1)
+	title("first session edit")
 	undo(a, 1)
 	title("second")
 }

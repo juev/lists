@@ -120,6 +120,20 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	if login.Code != 200 || len(cookies) != 1 {
 		t.Fatalf("fixture login: HTTP %d, %d cookies", login.Code, len(cookies))
 	}
+	t.Run("subtask-notes-refused", func(t *testing.T) {
+		body, err := json.Marshal(map[string]any{"op": "setNotes", "id": subtask, "value": "Not a subtask field"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "a subtask has a title only") {
+			t.Fatalf("set subtask notes: HTTP %d %s", w.Code, w.Body.String())
+		}
+	})
 	for _, scope := range []struct {
 		name string
 		ids  []string
