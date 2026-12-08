@@ -29,6 +29,10 @@ func OpenDatabase(dir, mode string) (*sql.DB, error) {
 
 var ErrBadScope = errors.New("bad scope")
 
+func ReadOverview(ctx context.Context, db *sql.DB, root *os.Root, now time.Time) (map[string]any, error) {
+	return store.ReadOverview(ctx, db, root, now)
+}
+
 func ReadTaskDetail(ctx context.Context, db *sql.DB, root *os.Root, id string) (store.TaskDetail, error) {
 	return store.ReadTaskDetail(ctx, db, root, id)
 }

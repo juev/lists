@@ -310,17 +310,42 @@ with ExitStack() as stack:
     for detail_id in (item, *children, trashed[0]['id']):
         path = f'/api/task?id={detail_id}'
         want = read(old, path)
-        data = json.loads(want[2])
+        card = json.loads(want[2])
         if detail_id == item:
-            assert data['task']['notes'] == note and data['tables'] and data['markdown']
-            assert [row['id'] for row in data['subtasks']] == children and data['subtasks'][0]['done']
-            assert len(data['attachments']) == 4 and all(a['present'] for a in data['attachments'])
-            assert {a['preview'] for a in data['attachments']} == {None, 'image'}
-        assert data['task']['id'] == detail_id
+            assert card['task']['notes'] == note and card['tables'] and card['markdown']
+            assert [row['id'] for row in card['subtasks']] == children and card['subtasks'][0]['done']
+            assert len(card['attachments']) == 4 and all(a['present'] for a in card['attachments'])
+            assert {a['preview'] for a in card['attachments']} == {None, 'image'}
+        assert card['task']['id'] == detail_id
         got = read(new, path)
         assert got[:2] == want[:2], (path, got[:2], want[:2])
-        assert json.dumps(json.loads(got[2]), sort_keys=True) == json.dumps(data, sort_keys=True), (path, json.loads(got[2]), data)
+        assert json.dumps(json.loads(got[2]), sort_keys=True) == json.dumps(card, sort_keys=True), (path, json.loads(got[2]), card)
     path = '/api/task?id=not-present'
     want = file_reply(old, path, 'GET', '')
     assert want[0] == 404 and file_reply(new, path, 'GET', '') == want
     print('PASS: Go task detail matches live Rust for child order, attachments, UTF-16 notes, trash and missing IDs')
+
+    call('setKeepDone', value=0)
+    call('setTodaySort', value='priority')
+    call('setDue', id=item, value='2000-01-01')
+    variant = go_mutation('filter-add', 'Overview example', json.dumps({'status': 'all'}))
+    path = '/api/overview'
+    want = read(old, path)
+    overview = json.loads(want[2])
+    assert overview['lists'] and overview['projects'] and overview['tags']
+    assert any(entry['id'] == variant and entry['open'] > 0 for entry in overview['filters'])
+    assert all(overview['counts'][key] > 0 for key in ('inbox', 'today', 'overdue', 'upcoming', 'trash'))
+    assert overview['todaySort'] == 'priority' and overview['keepDone'] == 0 and overview['keptFor'] is None
+    assert not overview['sync']['configured']
+    got = read(new, path)
+    assert got[:2] == want[:2], (path, got[:2], want[:2])
+    assert json.dumps(json.loads(got[2]), sort_keys=True) == json.dumps(overview, sort_keys=True), (json.loads(got[2]), overview)
+    print('PASS: Go overview matches live Rust on lists, projects, tags, filters, five counts, settings and offline status')
+
+    call('setKeepDone', value=300)
+    just_done = call('quickAdd', text='Overview expiry fixture', scope='inbox')['id']
+    call('complete', id=just_done)
+    a, b = [json.loads(read(addr, path)[2]) for addr in (old, new)]
+    assert a['keepDone'] == b['keepDone'] == 300
+    assert 0 < b['keptFor'] <= a['keptFor'] <= 301 and a['keptFor'] - b['keptFor'] <= 1, (a['keptFor'], b['keptFor'])
+    print('PASS: overview reports the completion expiry within one second of Rust')

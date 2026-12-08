@@ -27,7 +27,10 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 	if err != nil {
 		return nil, err
 	}
-	f := decodeFilter(raw)
+	return filterTasks(ctx, tx, now, window, decodeFilter(raw))
+}
+
+func filterTasks(ctx context.Context, tx *sql.Tx, now time.Time, window [4]string, f filterSpec) ([]OpenTask, error) {
 	args := []any{window[0], window[1], window[2], window[3]}
 	query := `WHERE t.eff_deleted=0 AND (t.log_of IS NULL OR ` + recentCompletion + `) AND ` + notArchived +
 		` AND NOT (t.project=1 AND t.eff_parent IS NULL)`

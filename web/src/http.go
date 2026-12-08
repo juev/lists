@@ -79,6 +79,16 @@ func publicRoutes(db *sql.DB, root *os.Root) http.Handler {
 			_ = json.NewEncoder(w).Encode(tasks)
 		}))
 		if root != nil {
+			routes.HandleFunc("GET /api/overview", localPreview(func(w http.ResponseWriter, r *http.Request) {
+				overview, err := core.ReadOverview(r.Context(), db, root, time.Now())
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "could not read overview"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(overview)
+			}))
 			routes.HandleFunc("GET /api/task", localPreview(func(w http.ResponseWriter, r *http.Request) {
 				serveTaskDetail(w, r, db, root)
 			}))

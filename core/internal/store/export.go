@@ -46,9 +46,9 @@ func ExportJSON(ctx context.Context, db *sql.DB, root *os.Root, out io.Writer, l
 			"tags": t.Tags, "repeat": t.Repeat, "done": t.Done, "wontDo": t.Wont, "project": t.Project, "attachments": files,
 		})
 	}
-	filters := []map[string]any{}
+	filters := []savedFilter{}
 	if list == "" {
-		filters, err = exportFilters(ctx, tx)
+		filters, err = savedFilters(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -163,19 +163,25 @@ func parseFilter(raw string) (filterSpec, bool) {
 	return f, true
 }
 
-func exportFilters(ctx context.Context, q taskQuerier) ([]map[string]any, error) {
+type savedFilter struct {
+	ID   string     `json:"id"`
+	Name string     `json:"name"`
+	Spec filterSpec `json:"spec"`
+}
+
+func savedFilters(ctx context.Context, q taskQuerier) ([]savedFilter, error) {
 	rows, err := q.QueryContext(ctx, `SELECT id,name,spec FROM filters WHERE deleted=0 ORDER BY pos,id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	filters := []map[string]any{}
+	filters := []savedFilter{}
 	for rows.Next() {
 		var id, name, raw string
 		if err := rows.Scan(&id, &name, &raw); err != nil {
 			return nil, err
 		}
-		filters = append(filters, map[string]any{"id": id, "name": name, "spec": decodeFilter(raw)})
+		filters = append(filters, savedFilter{id, name, decodeFilter(raw)})
 	}
 	return filters, rows.Err()
 }
