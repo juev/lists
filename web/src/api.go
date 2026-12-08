@@ -196,13 +196,19 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 					rows, err = store.SearchTasks(r.Context(), db, id)
 				case "tag":
 					rows, err = store.TagTasks(r.Context(), db, now, id)
+				case "filter":
+					rows, err = store.FilterTasks(r.Context(), db, now, id)
 				default:
 					apiError(w, 400, "bad scope")
 					return
 				}
 			}
 			if errors.Is(err, sql.ErrNoRows) {
-				apiError(w, 404, "list "+strings.TrimPrefix(scope, "list:"))
+				kind, id, ok := strings.Cut(scope, ":")
+				if !ok {
+					kind, id = "list", scope
+				}
+				apiError(w, 404, kind+" "+id)
 				return
 			}
 			if errors.Is(err, store.ErrTitleSort) {

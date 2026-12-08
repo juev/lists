@@ -110,6 +110,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Tag reads match Rust on an uppercase Cyrillic tag with spaces and leading
   hashes, a dated project task, priority before date, and exclusion of
   completed and deleted tasks.
+- Saved-filter reads match Rust on the intersection of overdue, list, tag and
+  Unicode text, as well as the next-seven-days window, completed status and
+  minimum priority. Missing filters return 404. This does not exercise editing
+  saved filters or every combination of criteria.
 
 From the repository root, after building the Rust example as above:
 

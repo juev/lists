@@ -95,6 +95,21 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	} {
 		callRust(action)
 	}
+	saveFilter := func(spec map[string]any) string {
+		t.Helper()
+		id, ok := callRust(map[string]any{"op": "createFilter", "name": "Fixture filter", "spec": spec})["id"].(string)
+		if !ok || id == "" {
+			t.Fatal("Rust did not create the saved filter")
+		}
+		return id
+	}
+	filtered := saveFilter(map[string]any{
+		"due": map[string]any{"kind": "overdue"}, "list_ids": []string{"inbox"},
+		"tags": []string{"#ТЕГ"}, "text": "İSTANBUL TASK",
+	})
+	next := saveFilter(map[string]any{"due": map[string]any{"kind": "next", "days": 7}, "tags": []string{"тег"}})
+	done := saveFilter(map[string]any{"status": "done", "tags": []string{"тег"}})
+	priority := saveFilter(map[string]any{"min_priority": "high", "tags": []string{"тег"}})
 
 	goWeb := webRoutes("test", db, "fixture-only", false)
 	login := httptest.NewRecorder()
@@ -123,6 +138,10 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		{"search:ος and i\u0307stanbul + 100%", []string{child}},
 		{"search:  ", nil},
 		{"tag: ##ТЕГ ", []string{future, child}},
+		{"filter:" + filtered, []string{child}},
+		{"filter:" + next, []string{child}},
+		{"filter:" + done, []string{completed}},
+		{"filter:" + priority, []string{future}},
 	} {
 		t.Run(scope.name, func(t *testing.T) {
 			query := scope.name
@@ -208,7 +227,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		})
 	}
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})
-	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404} {
+	for path, status := range map[string]int{"list:" + list: 501, "list:missing": 404, "filter:missing": 404} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "/api/tasks?scope="+path, nil)
 		r.AddCookie(cookies[0])
