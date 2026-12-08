@@ -14,10 +14,10 @@ import (
 	"unicode/utf8"
 )
 
-// ImportTodoist reads a project template before writing it as a single transaction.
-func ImportTodoist(ctx context.Context, db *sql.DB, name string, data []byte, now time.Time) (ImportReport, error) {
+// ImportCSV detects a supported CSV format before writing it as a single transaction.
+func ImportCSV(ctx context.Context, db *sql.DB, name string, data []byte, now time.Time) (ImportReport, error) {
 	if !utf8.Valid(data) {
-		return ImportReport{}, errors.New("Todoist CSV is not UTF-8")
+		return ImportReport{}, errors.New("CSV import is not UTF-8")
 	}
 	source := strings.TrimLeft(string(data), "\ufeff")
 	r := csv.NewReader(strings.NewReader(source))
@@ -27,25 +27,38 @@ func ImportTodoist(ctx context.Context, db *sql.DB, name string, data []byte, no
 		return ImportReport{}, err
 	}
 	if strings.HasPrefix(source, "\n") || strings.HasPrefix(source, "\r\n") {
-		return ImportReport{}, errors.New("Todoist CSV must start with the header")
+		return ImportReport{}, errors.New("CSV import must start with the header")
 	}
+	if columns := csvColumns(header, strings.TrimSpace); columns["Task ID"] != 0 && columns["Type"] != 0 && columns["Name"] != 0 {
+		doc, notes, err := omniFocusImport(r, columns, name, now)
+		if err != nil {
+			return ImportReport{}, err
+		}
+		return writeImport(ctx, db, "OmniFocus", doc, notes, now)
+	}
+	return importTodoist(ctx, db, name, source, r, header, now)
+}
+
+func csvColumns(header []string, normalize func(string) string) map[string]int {
 	columns := map[string]int{}
 	for i, col := range header {
-		key := strings.ToUpper(strings.TrimSpace(col))
-		if _, ok := columns[key]; !ok {
-			columns[key] = i
+		key := normalize(col)
+		if columns[key] == 0 {
+			columns[key] = i + 1
 		}
 	}
-	if _, ok := columns["TYPE"]; !ok {
+	return columns
+}
+
+func importTodoist(ctx context.Context, db *sql.DB, name, source string, r *csv.Reader, header []string, now time.Time) (ImportReport, error) {
+	columns := csvColumns(header, func(s string) string { return strings.ToUpper(strings.TrimSpace(s)) })
+	if columns["TYPE"] == 0 {
 		return ImportReport{}, errors.New("not a Todoist CSV: no TYPE column")
 	}
-	if _, ok := columns["CONTENT"]; !ok {
+	if columns["CONTENT"] == 0 {
 		return ImportReport{}, errors.New("not a Todoist CSV: no CONTENT column")
 	}
-	quote := func(value string) json.RawMessage {
-		raw, _ := json.Marshal(value)
-		return raw
-	}
+	quote := importText
 	doc := importDocument{Lists: []importRow{{"id": quote(name), "name": quote(name)}}}
 	var parents []string
 	var rowNumber, undated int
@@ -71,7 +84,7 @@ func ImportTodoist(ctx context.Context, db *sql.DB, name string, data []byte, no
 		var lines []string
 		firstLine, _ := r.FieldPos(0)
 		get := func(key string) string {
-			if i, ok := columns[key]; ok && i < len(row) {
+			if i := columns[key] - 1; i >= 0 && i < len(row) {
 				value := row[i]
 				if strings.Contains(value, "\n") {
 					if lines == nil {

@@ -145,7 +145,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		var report store.ImportReport
 		if args[1] == "import-csv" {
 			name := strings.TrimSuffix(filepath.Base(args[2]), filepath.Ext(args[2]))
-			report, err = store.ImportTodoist(ctx, db, name, data, now)
+			report, err = store.ImportCSV(ctx, db, name, data, now)
 		} else {
 			report, err = store.ImportJSON(ctx, db, data, now)
 		}
