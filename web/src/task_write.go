@@ -117,6 +117,8 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 			projection = `UPDATE lists SET sort=? WHERE id=? AND deleted=0`
 		case "show_done":
 			projection = `UPDATE lists SET show_done=? WHERE id=? AND deleted=0`
+		case "deleted":
+			projection = `UPDATE lists SET deleted=? WHERE id=? AND deleted=0`
 		case "pos":
 			projection = `UPDATE lists SET pos=? WHERE id=? AND deleted=0`
 		case "today_sort", "today_order_current", "today_order_overdue":
@@ -236,7 +238,7 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 	} else if projection == "" {
 		err = nil
 	} else {
-		err = projectTaskField(ctx, tx, field, projection, id, value)
+		err = projectField(ctx, tx, kind, field, projection, id, value)
 	}
 	if err != nil {
 		return edit, err
@@ -245,7 +247,7 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 	return edit, nil
 }
 
-func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, value string) error {
+func projectField(ctx context.Context, tx *sql.Tx, kind, field, projection, id, value string) error {
 	var projected any
 	if field == "deleted" || field == "project" || field == "show_done" {
 		projected = strings.TrimSpace(value) == "true"
@@ -288,7 +290,7 @@ func projectTaskField(ctx context.Context, tx *sql.Tx, field, projection, id, va
 	if count != 1 {
 		return sql.ErrNoRows
 	}
-	if field == "deleted" || field == "parent" || field == "list" {
+	if kind == "task" && (field == "deleted" || field == "parent" || field == "list") {
 		_, err := tx.ExecContext(ctx, `WITH RECURSIVE subtree(id,list,gone) AS (
 			SELECT t.id, coalesce(p.eff_list,l.id,'inbox'), t.deleted OR t.purged OR coalesce(p.eff_deleted,0)
 			FROM tasks t LEFT JOIN tasks p ON p.id=t.eff_parent

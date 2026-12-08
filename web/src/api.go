@@ -353,6 +353,22 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				default:
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
+			case "deleteList":
+				var id string
+				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
+					apiError(w, 400, "invalid list id")
+					return
+				}
+				switch err := deleteList(r.Context(), db, id, time.Now()); {
+				case errors.Is(err, errDeleteInbox):
+					apiError(w, 400, err.Error())
+				case errors.Is(err, sql.ErrNoRows):
+					apiError(w, 404, "list not found")
+				case err != nil:
+					apiError(w, 500, "could not delete list")
+				default:
+					apiJSON(w, 200, map[string]bool{"ok": true})
+				}
 			case "createList":
 				var name string
 				if json.Unmarshal(fields["name"], &name) != nil {

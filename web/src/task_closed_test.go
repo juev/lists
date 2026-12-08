@@ -1271,6 +1271,82 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		}
 		t.Fatal("Rust did not see the persisted list settings")
 	})
+	t.Run("delete-list-trashes-tree-and-rust-restores-to-inbox", func(t *testing.T) {
+		id := callRust(map[string]any{"op": "createList", "name": "Delete fixture"})["id"].(string)
+		root := callRust(map[string]any{"op": "quickAdd", "scope": "list:" + id, "text": "Task in deleted list"})["id"].(string)
+		child := callRust(map[string]any{"op": "addSubtask", "parent": root, "title": "Child in deleted list"})["id"].(string)
+		for _, tc := range []struct {
+			id     string
+			status int
+		}{{id, 200}, {"inbox", 400}, {id, 404}} {
+			body, err := json.Marshal(map[string]any{"op": "deleteList", "id": tc.id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("Go deleteList: HTTP %d, want %d: %s", w.Code, tc.status, w.Body.String())
+			}
+		}
+		var trashed bool
+		if err := db.QueryRowContext(ctx, `SELECT deleted FROM lists WHERE id=?`, id).Scan(&trashed); err != nil || !trashed {
+			t.Fatalf("list tombstone missing: %v", err)
+		}
+		checkTree := func(wantDeleted bool) {
+			t.Helper()
+			for _, task := range []string{root, child} {
+				var gone bool
+				var list string
+				if err := db.QueryRowContext(ctx, `SELECT eff_deleted,eff_list FROM tasks WHERE id=?`, task).Scan(&gone, &list); err != nil || gone != wantDeleted || list != "inbox" {
+					t.Fatalf("task %s: deleted=%v list=%q error=%v", task, gone, list, err)
+				}
+			}
+		}
+		checkTree(true)
+		callRust(map[string]any{"op": "restore", "id": root})
+		checkTree(false)
+		var unrelatedDeleted bool
+		if err := db.QueryRowContext(ctx, `SELECT eff_deleted FROM tasks WHERE id=?`, inbox).Scan(&unrelatedDeleted); err != nil || unrelatedDeleted {
+			t.Fatalf("deleting another list must leave Inbox tasks alone: %v", err)
+		}
+	})
+	t.Run("delete-list-rolls-back-tombstones", func(t *testing.T) {
+		id := callRust(map[string]any{"op": "createList", "name": "Delete rollback fixture"})["id"].(string)
+		root := callRust(map[string]any{"op": "quickAdd", "scope": "list:" + id, "text": "Task stays put"})["id"].(string)
+		if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_task_delete BEFORE UPDATE OF deleted ON tasks
+			BEGIN SELECT raise(ABORT,'fixture: reject task deletion'); END`); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_task_delete`); err != nil {
+				t.Error(err)
+			}
+		})
+		body, err := json.Marshal(map[string]any{"op": "deleteList", "id": id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+		r.AddCookie(cookies[0])
+		r.Header.Set("X-Lists", "1")
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 500 {
+			t.Fatalf("failed deletion: HTTP %d, want 500", w.Code)
+		}
+		var listDeleted, taskDeleted bool
+		var registers int
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT deleted FROM lists WHERE id=?1),
+			(SELECT eff_deleted FROM tasks WHERE id=?2),
+			(SELECT count(*) FROM fields WHERE field='deleted' AND ((kind='list' AND id=?1) OR (kind='task' AND id=?2)))`,
+			id, root).Scan(&listDeleted, &taskDeleted, &registers); err != nil || listDeleted || taskDeleted || registers != 0 {
+			t.Fatalf("rollback must preserve both projections and registers: %v", err)
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)

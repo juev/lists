@@ -206,6 +206,9 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   The Go API also writes list color, completed-task visibility and supported
   sort modes; Rust sees those settings, and an unsupported title sort leaves
   the previous list sort intact.
+- Go deletes a list and trashes its task tree atomically without affecting
+  other lists. Rust can restore a trashed task, with its children, into Inbox
+  after the original list is gone. A failed task write leaves no tombstones.
 
 From the repository root, after building the Rust example as above:
 
