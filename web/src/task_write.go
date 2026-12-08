@@ -125,6 +125,10 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 		default:
 			return edit, errors.New("unsupported list field")
 		}
+	} else if kind == "settings" {
+		if field != "keep_done" {
+			return edit, errors.New("unsupported setting")
+		}
 	} else {
 		switch field {
 		case "title":

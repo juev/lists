@@ -499,6 +499,29 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 					pushEdit(cookie.Value, []taskEdit{edit})
 					apiJSON(w, 200, map[string]bool{"ok": true})
 				}
+			case "setKeepDone":
+				var day string
+				var value string
+				if json.Unmarshal(fields["value"], &day) == nil && day == "day" {
+					value = `"day"`
+				} else {
+					var seconds *uint64
+					if json.Unmarshal(fields["value"], &seconds) != nil || seconds == nil {
+						apiError(w, 400, "value")
+						return
+					}
+					n := min(*seconds, 24*60*60)
+					if n%60 == 0 {
+						value = strconv.FormatUint(n/60, 10)
+					} else {
+						value = strconv.Quote(strconv.FormatUint(n, 10) + "s")
+					}
+				}
+				if _, err := writeField(r.Context(), db, "settings", "app", "keep_done", value, "", time.Now()); err != nil {
+					apiError(w, 500, "could not change completed-task retention")
+					return
+				}
+				apiJSON(w, 200, map[string]bool{"ok": true})
 			case "setTodaySort":
 				var mode string
 				_ = json.Unmarshal(fields["value"], &mode)

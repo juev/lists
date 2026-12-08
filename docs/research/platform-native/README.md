@@ -209,6 +209,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
 - Go deletes a list and trashes its task tree atomically without affecting
   other lists. Rust can restore a trashed task, with its children, into Inbox
   after the original list is gone. A failed task write leaves no tombstones.
+- Go saves completed-task retention with the existing settings register:
+  whole minutes as numbers, other durations as second strings, and `day`
+  for end of day. Rust reads back each representation, including the cap
+  at one day; invalid inputs leave the setting unchanged.
 
 From the repository root, after building the Rust example as above:
 

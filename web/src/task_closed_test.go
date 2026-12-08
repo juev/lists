@@ -1347,6 +1347,42 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Fatalf("rollback must preserve both projections and registers: %v", err)
 		}
 	})
+	t.Run("keep-done-writes-legacy-compatible-values", func(t *testing.T) {
+		for _, tc := range []struct {
+			input, register, overview string
+			status                    int
+		}{
+			{`5`, `"5s"`, `5`, 200}, {`60`, `1`, `60`, 200}, {`18446744073709551615`, `1440`, `86400`, 200},
+			{`"day"`, `"day"`, `"day"`, 200}, {`null`, `"day"`, `"day"`, 400}, {`-1`, `"day"`, `"day"`, 400},
+		} {
+			r := httptest.NewRequest("POST", "/api/call", strings.NewReader(`{"op":"setKeepDone","value":`+tc.input+`}`))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("setKeepDone %s: HTTP %d, want %d: %s", tc.input, w.Code, tc.status, w.Body.String())
+			}
+			var stored string
+			if err := db.QueryRowContext(ctx, `SELECT value FROM fields WHERE kind='settings' AND id='app' AND field='keep_done'`).Scan(&stored); err != nil || stored != tc.register {
+				t.Fatalf("keep_done=%q want %s: %v", stored, tc.register, err)
+			}
+			request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/overview", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var data struct{ KeepDone json.RawMessage }
+			err = json.NewDecoder(res.Body).Decode(&data)
+			res.Body.Close()
+			if err != nil || res.StatusCode != 200 || string(data.KeepDone) != tc.overview {
+				t.Fatalf("Rust keepDone=%s want %s: %v", data.KeepDone, tc.overview, err)
+			}
+		}
+	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
