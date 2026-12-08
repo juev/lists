@@ -60,6 +60,24 @@ func SetTaskPriority(ctx context.Context, db *sql.DB, id string, priority int, n
 	return setTaskField(ctx, db, id, "priority", priority, now)
 }
 
+func SetProject(ctx context.Context, db *sql.DB, id string, project bool, now time.Time) error {
+	return writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
+		var nested, wasProject, hasChildren bool
+		if err := tx.QueryRowContext(ctx, `SELECT t.eff_parent IS NOT NULL,t.project,
+			EXISTS(SELECT 1 FROM tasks c WHERE c.eff_parent=t.id AND c.purged=0 AND c.log_of IS NULL)
+			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&nested, &wasProject, &hasChildren); err != nil {
+			return nil, err
+		}
+		if project && nested {
+			return nil, errors.New("only a top-level task can be a project")
+		}
+		if !project && wasProject && hasChildren {
+			return nil, errors.New("a project with tasks is not turned back into a task")
+		}
+		return []taskField{{"project", project}}, nil
+	})
+}
+
 func cleanTag(tag string) string {
 	return cases.Lower(language.Und).String(strings.TrimLeft(strings.TrimSpace(tag), "#"))
 }

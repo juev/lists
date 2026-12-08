@@ -24,7 +24,7 @@ func QuickAdd(ctx context.Context, db *sql.DB, list, text string, now time.Time)
 	if list == "" {
 		list = "inbox"
 	}
-	return createTask(ctx, db, list, parseQuickAdd(text, civilDay(now)), now)
+	return createTask(ctx, db, list, parseQuickAdd(text, civilDay(now)), false, now)
 }
 
 func parseQuickAdd(text string, today time.Time) quickDraft {

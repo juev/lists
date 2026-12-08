@@ -17,7 +17,40 @@ import (
 
 // CreateTask appends a top-level task to the specified list.
 func CreateTask(ctx context.Context, db *sql.DB, list, title string, now time.Time) (string, error) {
-	return createTask(ctx, db, list, quickDraft{title: title}, now)
+	return createTask(ctx, db, list, quickDraft{title: title}, false, now)
+}
+
+func CreateProject(ctx context.Context, db *sql.DB, list, title string, now time.Time) (string, error) {
+	return createTask(ctx, db, list, quickDraft{title: title}, true, now)
+}
+
+func CreateChild(ctx context.Context, db *sql.DB, parent, title string, now time.Time) (string, error) {
+	title = strings.TrimSpace(title)
+	if title == "" || !utf8.ValidString(title) {
+		return "", errors.New("invalid title")
+	}
+	id := newTaskID(now)
+	err := writeTask(ctx, db, id, now, func(tx *sql.Tx) ([]taskField, error) {
+		var list string
+		var last sql.NullString
+		var tooDeep bool
+		if err := tx.QueryRowContext(ctx, `SELECT p.eff_list,(SELECT max(pos) FROM tasks WHERE eff_parent=p.id),
+			p.project=0 AND EXISTS(SELECT 1 FROM tasks g WHERE g.id=p.eff_parent AND g.project=0)
+			FROM tasks p WHERE p.id=? AND p.purged=0`, parent).Scan(&list, &last, &tooDeep); err != nil {
+			return nil, err
+		}
+		if tooDeep {
+			return nil, errors.New("a subtask has no subtasks")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(id) VALUES (?)`, id); err != nil {
+			return nil, err
+		}
+		return []taskField{{"parent", parent}, {"list", list}, {"pos", ordering.Between(last.String, "")}, {"title", title}}, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 func civilDay(now time.Time) time.Time {
@@ -25,7 +58,7 @@ func civilDay(now time.Time) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
 
-func createTask(ctx context.Context, db *sql.DB, list string, draft quickDraft, now time.Time) (string, error) {
+func createTask(ctx context.Context, db *sql.DB, list string, draft quickDraft, project bool, now time.Time) (string, error) {
 	title := strings.TrimSpace(draft.title)
 	if title == "" && draft.listName == "" || !utf8.ValidString(title) {
 		return "", errors.New("invalid title")
@@ -59,6 +92,9 @@ func createTask(ctx context.Context, db *sql.DB, list string, draft quickDraft, 
 			return nil, err
 		}
 		fields := []taskField{{"list", list}, {"pos", ordering.Between(last.String, "")}, {"title", title}}
+		if project {
+			return append(fields, taskField{"project", true}), nil
+		}
 		day := civilDay(now)
 		due := draft.due
 		if due == "" && dueToday {

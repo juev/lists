@@ -319,9 +319,9 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(store.MoveTask(ctx, db, args[2], list, parent, after, time.Now()), db.Close())
 	}
-	if len(args) == 4 && (args[1] == "rename" || args[1] == "note" || args[1] == "add" ||
+	if len(args) == 4 && (args[1] == "rename" || args[1] == "note" || args[1] == "add" || args[1] == "add-project" || args[1] == "add-child" ||
 		args[1] == "start" || args[1] == "due" || args[1] == "remind" || args[1] == "priority" ||
-		args[1] == "repeat" || args[1] == "tag-add" || args[1] == "tag-remove") {
+		args[1] == "repeat" || args[1] == "tag-add" || args[1] == "tag-remove" || args[1] == "project") {
 		db, err := openDatabase(args[0], "rw")
 		if err != nil {
 			return err
@@ -331,6 +331,11 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 			return errors.Join(store.SetTaskDate(ctx, db, args[2], args[1], args[3], time.Now()), db.Close())
 		case "repeat":
 			return errors.Join(store.SetTaskRepeat(ctx, db, args[2], args[3], time.Now()), db.Close())
+		case "project":
+			if args[3] != "true" && args[3] != "false" {
+				return errors.Join(errors.New("expected true or false"), db.Close())
+			}
+			return errors.Join(store.SetProject(ctx, db, args[2], args[3] == "true", time.Now()), db.Close())
 		case "tag-add", "tag-remove":
 			return errors.Join(store.SetTaskTag(ctx, db, args[2], args[3], args[1] == "tag-add", time.Now()), db.Close())
 		case "priority":
@@ -339,8 +344,15 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 				return errors.Join(errors.New("invalid priority"), db.Close())
 			}
 			return errors.Join(store.SetTaskPriority(ctx, db, args[2], priority, time.Now()), db.Close())
-		case "add":
-			id, err := store.CreateTask(ctx, db, args[2], args[3], time.Now())
+		case "add", "add-project", "add-child":
+			create := store.CreateTask
+			switch args[1] {
+			case "add-project":
+				create = store.CreateProject
+			case "add-child":
+				create = store.CreateChild
+			}
+			id, err := create(ctx, db, args[2], args[3], time.Now())
 			if err := errors.Join(err, db.Close()); err != nil {
 				return err
 			}
@@ -353,7 +365,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | migrate | list-add NAME | list-set ID FIELD VALUE | list-move ID [AFTER_ID] | list-delete ID | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | move-task ID list:ID|parent:ID [AFTER_ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | remind ID DATE | repeat ID JSON | tag-add ID TAG | tag-remove ID TAG | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | import-csv PATH | import-things PATH | import-2do PATH | folder-exchange PATH | folder-attachments PATH | folder-compact PATH | webdav-exchange URL [USER]")
+	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | migrate | list-add NAME | list-set ID FIELD VALUE | list-move ID [AFTER_ID] | list-delete ID | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | move-task ID list:ID|parent:ID [AFTER_ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | add-project LIST_ID TITLE | add-child PARENT_ID TITLE | project ID true|false | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | remind ID DATE | repeat ID JSON | tag-add ID TAG | tag-remove ID TAG | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | import-csv PATH | import-things PATH | import-2do PATH | folder-exchange PATH | folder-attachments PATH | folder-compact PATH | webdav-exchange URL [USER]")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {
