@@ -819,3 +819,17 @@ with ExitStack() as stack:
     assert edit('deleteFilter', id_)[::2] == (200, {'ok': True})
     assert auth_request(old, f'/api/tasks?scope=filter:{id_}', Cookie=rust_cookie)[0] == 404
     print('PASS: Go saved filter creation, update and delete are visible in Rust, with malformed edits refused')
+
+    def web_settings(addr, cookie):
+        settings = auth_request(addr, '/api/overview', Cookie=cookie)[2]
+        assert isinstance(settings, dict)
+        return settings['todaySort'], settings['keepDone']
+
+    assert edit('setTodaySort', value='priority')[::2] == (200, {'ok': True}), 'setTodaySort'
+    for value, expected in ((17, 17), (120, 120), (2**40, 86400), ('day', 'day')):
+        assert edit('setKeepDone', value=value)[::2] == (200, {'ok': True})
+        assert web_settings(old, rust_cookie) == web_settings(new, writes['Cookie']) == ('priority', expected)
+    assert edit('setTodaySort', value='invalid')[0] == 400
+    assert edit('setKeepDone', value=-1)[0] == 400
+    assert web_settings(old, rust_cookie) == ('priority', 'day')
+    print('PASS: Rust and Go read the same Today sort and completion retention after Go writes and refused inputs')

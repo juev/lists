@@ -14,6 +14,16 @@ import (
 
 var ErrListName = errors.New("list name is empty")
 var ErrDeleteInbox = errors.New("the inbox cannot be deleted")
+var ErrListSort = errors.New("invalid list sort")
+
+func SetTodaySort(ctx context.Context, db *sql.DB, value string, now time.Time) error {
+	if listSort(value, "") == "" {
+		return ErrListSort
+	}
+	return updateList(ctx, db, "inbox", now, func(*sql.Tx, *hlc.Clock) (taskField, error) {
+		return taskField{"today_sort", value}, nil
+	})
+}
 
 func CreateList(ctx context.Context, db *sql.DB, name string, now time.Time) (string, map[string]any, error) {
 	name = strings.TrimSpace(name)
@@ -64,7 +74,7 @@ func SetListField(ctx context.Context, db *sql.DB, id, field, text string, now t
 		switch text {
 		case "manual", "due", "priority", "title", "start":
 		default:
-			return errors.New("invalid list sort")
+			return ErrListSort
 		}
 	case "archived", "show_done", "default_due":
 		if text != "true" && text != "false" {

@@ -74,8 +74,26 @@ func completionWindow(setting string, now time.Time) [4]string {
 	return [4]string{fmt.Sprintf("%012x", max(0, from.UnixMilli())), fmt.Sprintf("%012x", max(0, until.UnixMilli())), first.Format(moment), last.Format(moment)}
 }
 
+const maxKeepSeconds = 24 * 60 * 60
+
+func SetKeepDone(ctx context.Context, db *sql.DB, seconds uint64, day bool, now time.Time) error {
+	seconds = min(seconds, maxKeepSeconds)
+	var value any = seconds / 60
+	if day {
+		value = "day"
+	} else if seconds%60 != 0 {
+		value = fmt.Sprintf("%ds", seconds)
+	}
+	return writeTransaction(ctx, db, func(tx *sql.Tx) error {
+		clock, err := loadWriteClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return writeFields(ctx, tx, clock, now, "settings", "app", []taskField{{"keep_done", value}})
+	})
+}
+
 func keepDone(setting string) (uint64, bool) {
-	const maxSeconds = 24 * 60 * 60
 	var text string
 	seconds := uint64(5)
 	if err := json.Unmarshal([]byte(setting), &text); err == nil && text != "" {
@@ -83,11 +101,11 @@ func keepDone(setting string) (uint64, bool) {
 			return 0, true
 		} else if raw, ok := strings.CutSuffix(text, "s"); ok {
 			if n, err := strconv.ParseUint(strings.TrimPrefix(raw, "+"), 10, 32); err == nil {
-				seconds = min(n, maxSeconds)
+				seconds = min(n, maxKeepSeconds)
 			}
 		}
 	} else if n, err := strconv.ParseUint(strings.TrimSpace(setting), 10, 64); err == nil && json.Valid([]byte(setting)) {
-		seconds = min(n, maxSeconds/60) * 60
+		seconds = min(n, maxKeepSeconds/60) * 60
 	}
 	return seconds, false
 }

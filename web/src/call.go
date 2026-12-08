@@ -89,9 +89,13 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 				call.ID = &list
 			}
 		}
-		if call.ID == nil && op != "createList" && op != "emptyTrash" && op != "clearCompleted" && op != "createFilter" {
-			authError(w, http.StatusBadRequest, "invalid: missing id")
-			return
+		switch op {
+		case "createList", "emptyTrash", "clearCompleted", "createFilter", "setTodaySort", "setKeepDone":
+		default:
+			if call.ID == nil {
+				authError(w, http.StatusBadRequest, "invalid: missing id")
+				return
+			}
 		}
 		id := stringValue(call.ID)
 		kind := "task"
@@ -207,6 +211,19 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		case "deleteFilter":
 			kind = "filter"
 			err = core.DeleteFilter(ctx, db, id, now)
+		case "setTodaySort":
+			err = core.SetTodaySort(ctx, db, stringValue(text), now)
+		case "setKeepDone":
+			if stringValue(text) == "day" {
+				err = core.SetKeepDone(ctx, db, 0, true, now)
+				break
+			}
+			var seconds *uint64
+			if json.Unmarshal(call.Value, &seconds) != nil || seconds == nil {
+				authError(w, http.StatusBadRequest, "invalid: value")
+				return
+			}
+			err = core.SetKeepDone(ctx, db, *seconds, false, now)
 		default:
 			authError(w, http.StatusBadRequest, "invalid: unknown operation "+op)
 			return
@@ -219,7 +236,8 @@ func writableCalls(db *sql.DB) http.HandlerFunc {
 		case errors.Is(err, core.ErrTaskDate), errors.Is(err, core.ErrSubtaskField), errors.Is(err, core.ErrTaskTag),
 			errors.Is(err, core.ErrTaskRepeat), errors.Is(err, core.ErrOccurrenceCannotReopen),
 			errors.Is(err, core.ErrTaskTitle), errors.Is(err, core.ErrTaskDepth), errors.Is(err, core.ErrMove),
-			errors.Is(err, core.ErrListName), errors.Is(err, core.ErrDeleteInbox), errors.Is(err, core.ErrFilterName), errors.Is(err, core.ErrFilterSpec):
+			errors.Is(err, core.ErrListName), errors.Is(err, core.ErrDeleteInbox), errors.Is(err, core.ErrListSort),
+			errors.Is(err, core.ErrFilterName), errors.Is(err, core.ErrFilterSpec):
 			authError(w, http.StatusBadRequest, "invalid: "+err.Error())
 		default:
 			authError(w, http.StatusInternalServerError, "could not edit task")

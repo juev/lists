@@ -41,6 +41,7 @@ var ErrTaskTitle = store.ErrTaskTitle
 var ErrTaskDepth = store.ErrTaskDepth
 var ErrMove = store.ErrMove
 var ErrListName = store.ErrListName
+var ErrListSort = store.ErrListSort
 var ErrDeleteInbox = store.ErrDeleteInbox
 var ErrFilterName = store.ErrFilterName
 var ErrFilterSpec = store.ErrFilterSpec
@@ -59,6 +60,14 @@ func SetListField(ctx context.Context, db *sql.DB, id, field, value string, now 
 
 func DeleteList(ctx context.Context, db *sql.DB, id string, now time.Time) error {
 	return store.DeleteList(ctx, db, id, now)
+}
+
+func SetTodaySort(ctx context.Context, db *sql.DB, value string, now time.Time) error {
+	return store.SetTodaySort(ctx, db, value, now)
+}
+
+func SetKeepDone(ctx context.Context, db *sql.DB, seconds uint64, day bool, now time.Time) error {
+	return store.SetKeepDone(ctx, db, seconds, day, now)
 }
 
 func SaveFilter(ctx context.Context, db *sql.DB, id, name, spec string, now time.Time) (string, error) {
