@@ -581,6 +581,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn go_recurrence_reference() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../internal/caldav/testdata/recurrence.json")).unwrap();
+        for case in cases {
+            let raw = case["raw"].as_str();
+            let line = raw.map(|r| format!("RRULE:{r}\n")).unwrap_or_default();
+            let body = format!("BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:fixture\n{line}END:VTODO\nEND:VCALENDAR\n");
+            let got = read(&ical::parse(&body).unwrap()).unwrap();
+            assert_eq!(json!(got.standard.rrule), case["canonical"], "{raw:?}");
+            assert_eq!(json!(got.foreign_rrule), case["foreign"], "{raw:?}");
+        }
+    }
+
     fn stamp(n: u64) -> String {
         format!("{n:012x}-0000-aaaaaaaaaaaa")
     }

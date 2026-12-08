@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+
+	"github.com/juev/lists/core/internal/caldav"
 )
 
 type OpenTask struct {
@@ -43,17 +45,7 @@ func (t OpenTask) DueText() string {
 	return *t.Due
 }
 
-type repeat struct {
-	Freq       string   `json:"freq"`
-	Interval   *uint32  `json:"interval"`
-	Weekdays   []uint32 `json:"weekdays,omitempty"`
-	Monthday   *uint32  `json:"monthday,omitempty"`
-	Nth        *int32   `json:"nth,omitempty"`
-	NthWeekday *uint32  `json:"nth_weekday,omitempty"`
-	FromDone   bool     `json:"from_done"`
-	Count      *uint32  `json:"count,omitempty"`
-	Until      *string  `json:"until,omitempty"`
-}
+type repeat caldav.Repeat
 
 // OpenTasks lists unfinished top-level tasks in Lists' manual order.
 func OpenTasks(ctx context.Context, db *sql.DB) ([]OpenTask, error) {

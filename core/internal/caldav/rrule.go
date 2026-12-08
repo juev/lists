@@ -1,4 +1,4 @@
-package store
+package caldav
 
 import (
 	"slices"
@@ -7,10 +7,24 @@ import (
 	"time"
 )
 
-// importRRule accepts the iCalendar subset representable by Lists repeats.
-func importRRule(value string) *repeat {
+type Repeat struct {
+	Freq       string   `json:"freq"`
+	Interval   *uint32  `json:"interval"`
+	Weekdays   []uint32 `json:"weekdays,omitempty"`
+	Monthday   *uint32  `json:"monthday,omitempty"`
+	Nth        *int32   `json:"nth,omitempty"`
+	NthWeekday *uint32  `json:"nth_weekday,omitempty"`
+	FromDone   bool     `json:"from_done"`
+	Count      *uint32  `json:"count,omitempty"`
+	Until      *string  `json:"until,omitempty"`
+}
+
+var weekdays = [...]string{"MO", "TU", "WE", "TH", "FR", "SA", "SU"}
+
+// ParseRRule accepts the iCalendar subset representable by Lists repeats.
+func ParseRRule(value string) *Repeat {
 	interval := uint32(1)
-	rule := repeat{Interval: &interval}
+	rule := Repeat{Interval: &interval}
 	type dayRule struct {
 		weekday uint32
 		nth     int32
@@ -29,7 +43,9 @@ func importRRule(value string) *repeat {
 		switch key {
 		case "FREQ":
 			rule.Freq = strings.ToLower(val)
-			if !validImportRepeat(&rule) {
+			switch rule.Freq {
+			case "daily", "weekly", "monthly", "yearly":
+			default:
 				return nil
 			}
 		case "INTERVAL", "COUNT":
@@ -51,7 +67,7 @@ func importRRule(value string) *repeat {
 			if err != nil {
 				return nil
 			}
-			text := date.Format(dateLayout)
+			text := date.Format(time.DateOnly)
 			rule.Until = &text
 		case "BYDAY":
 			for raw := range strings.SplitSeq(val, ",") {
@@ -59,7 +75,7 @@ func importRRule(value string) *repeat {
 					return nil
 				}
 				prefix, suffix := raw[:len(raw)-2], strings.ToUpper(raw[len(raw)-2:])
-				day := slices.Index([]string{"MO", "TU", "WE", "TH", "FR", "SA", "SU"}, suffix)
+				day := slices.Index(weekdays[:], suffix)
 				if day < 0 {
 					return nil
 				}
@@ -122,4 +138,41 @@ func importRRule(value string) *repeat {
 		return nil
 	}
 	return &rule
+}
+
+// canonicalRRule formats a parsed rule in Lists' wire order.
+func canonicalRRule(r *Repeat) string {
+	parts := []string{"FREQ=" + strings.ToUpper(r.Freq)}
+	if *r.Interval > 1 {
+		parts = append(parts, "INTERVAL="+strconv.FormatUint(uint64(*r.Interval), 10))
+	}
+	switch r.Freq {
+	case "weekly":
+		var names []string
+		for i, day := range r.Weekdays {
+			if i == 0 || day != r.Weekdays[i-1] {
+				names = append(names, weekdays[day-1])
+			}
+		}
+		if len(names) > 0 {
+			parts = append(parts, "BYDAY="+strings.Join(names, ","))
+		}
+	case "monthly":
+		if r.Nth != nil {
+			parts = append(parts, "BYDAY="+strconv.FormatInt(int64(*r.Nth), 10)+weekdays[*r.NthWeekday-1])
+		} else if r.Monthday != nil {
+			day := int64(*r.Monthday)
+			if day == 31 {
+				day = -1
+			}
+			parts = append(parts, "BYMONTHDAY="+strconv.FormatInt(day, 10))
+		}
+	}
+	if r.Count != nil {
+		parts = append(parts, "COUNT="+strconv.FormatUint(uint64(*r.Count), 10))
+	}
+	if r.Until != nil {
+		parts = append(parts, "UNTIL="+strings.ReplaceAll(*r.Until, "-", ""))
+	}
+	return strings.Join(parts, ";")
 }

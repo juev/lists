@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/juev/lists/core/internal/caldav"
 )
 
 func tickTickImport(r *csv.Reader, columns map[string]int, width int, now time.Time) (importDocument, []string, error) {
@@ -119,7 +121,7 @@ func tickTickImport(r *csv.Reader, columns map[string]int, width int, now time.T
 		}
 		body := strings.TrimSpace(strings.Join(text, "\n"))
 		if raw := strings.TrimPrefix(strings.TrimSpace(get(row, "Repeat")), "RRULE:"); raw != "" {
-			if rule := importRRule(raw); rule != nil {
+			if rule := caldav.ParseRRule(raw); rule != nil {
 				task["repeat"], _ = json.Marshal(rule)
 			} else {
 				unmappedRules++

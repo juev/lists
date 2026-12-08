@@ -1,0 +1,10 @@
+[
+  {"raw":"freq=weekly;BYDAY=FR,MO,FR;WKST=SU;INTERVAL=2;COUNT=3", "canonical":"FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;COUNT=3", "foreign":false},
+  {"raw":"FREQ=MONTHLY;BYMONTHDAY=31;UNTIL=20271231T230000Z", "canonical":"FREQ=MONTHLY;BYMONTHDAY=-1;UNTIL=20271231", "foreign":false},
+  {"raw":"FREQ=MONTHLY;BYDAY=-1SA", "canonical":"FREQ=MONTHLY;BYDAY=-1SA", "foreign":false},
+  {"raw":"FREQ=DAILY;COUNT=0", "canonical":"FREQ=DAILY;COUNT=0", "foreign":false},
+  {"raw":"FREQ=YEARLY;BYMONTH=7", "canonical":null, "foreign":true},
+  {"raw":"FREQ=MONTHLY;BYDAY=0MO", "canonical":null, "foreign":true},
+  {"raw":"", "canonical":null, "foreign":true},
+  {"raw":null, "canonical":null, "foreign":false}
+]

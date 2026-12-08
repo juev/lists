@@ -22,6 +22,9 @@ type RemoteTask struct {
 	Done      bool     `json:"done"`
 	Wont      bool     `json:"wont"`
 	Parent    *string  `json:"parent"`
+	RRule     *string  `json:"rrule"`
+	ForeignRR bool     `json:"foreign_rrule"`
+	Repeat    *Repeat  `json:"-"`
 }
 
 // ReadTask projects the standard properties of the first VTODO. It does not apply local changes.
@@ -60,6 +63,16 @@ func ReadTask(calendar *Component, local *time.Location) *RemoteTask {
 		var parentSeen bool
 		for _, p := range todo.Properties {
 			switch p.Name {
+			case "RRULE":
+				if task.RRule == nil && !task.ForeignRR {
+					task.Repeat = ParseRRule(p.Value)
+					if task.Repeat == nil {
+						task.ForeignRR = true
+					} else {
+						rule := canonicalRRule(task.Repeat)
+						task.RRule = &rule
+					}
+				}
 			case "CATEGORIES":
 				start := 0
 				for i := 0; i <= len(p.Value); i++ {
