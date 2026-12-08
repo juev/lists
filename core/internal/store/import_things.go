@@ -129,7 +129,7 @@ func readThings(ctx context.Context, db *sql.DB, now time.Time) (doc importDocum
 		}
 	}
 	areas := map[string]bool{}
-	if err = forThingsRows(ctx, db, `SELECT uuid,coalesce(title,'') FROM TMArea ORDER BY "index"`, func(rs *sql.Rows) error {
+	if err = importRows(ctx, db, `SELECT uuid,coalesce(title,'') FROM TMArea ORDER BY "index"`, func(rs *sql.Rows) error {
 		var key, name string
 		if err := rs.Scan(&key, &name); err != nil {
 			return err
@@ -141,7 +141,7 @@ func readThings(ctx context.Context, db *sql.DB, now time.Time) (doc importDocum
 		return
 	}
 	tags := map[string][]string{}
-	if err = forThingsRows(ctx, db, `SELECT x.tasks,t.title FROM TMTaskTag x JOIN TMTag t ON t.uuid=x.tags WHERE t.title IS NOT NULL`, func(rs *sql.Rows) error {
+	if err = importRows(ctx, db, `SELECT x.tasks,t.title FROM TMTaskTag x JOIN TMTag t ON t.uuid=x.tags WHERE t.title IS NOT NULL`, func(rs *sql.Rows) error {
 		var id, tag string
 		if err := rs.Scan(&id, &tag); err != nil {
 			return err
@@ -153,7 +153,7 @@ func readThings(ctx context.Context, db *sql.DB, now time.Time) (doc importDocum
 	}
 	var rows []*thingsRow
 	byID := map[string]*thingsRow{}
-	if err = forThingsRows(ctx, db, `SELECT uuid,coalesce(type,0),coalesce(status,0),coalesce(trashed,0)!=0,coalesce(title,''),coalesce(notes,''),coalesce(start,1),
+	if err = importRows(ctx, db, `SELECT uuid,coalesce(type,0),coalesce(status,0),coalesce(trashed,0)!=0,coalesce(title,''),coalesce(notes,''),coalesce(start,1),
 		coalesce(startDate,0),coalesce(deadline,0),coalesce(reminderTime,0),stopDate,coalesce(area,''),coalesce(project,''),coalesce(heading,''),
 		rt1_recurrenceRule,coalesce(rt1_repeatingTemplate,''),coalesce(rt1_instanceCreationPaused,0)!=0,coalesce(rt1_nextInstanceStartDate,0)
 		FROM TMTask ORDER BY "index",creationDate`, func(rs *sql.Rows) error {
@@ -296,7 +296,7 @@ func readThings(ctx context.Context, db *sql.DB, now time.Time) (doc importDocum
 		task["notes"] = importText(body)
 		doc.Tasks = append(doc.Tasks, task)
 	}
-	if err = forThingsRows(ctx, db, `SELECT uuid,task,coalesce(title,''),coalesce(status,0),stopDate FROM TMChecklistItem ORDER BY task,"index"`, func(rs *sql.Rows) error {
+	if err = importRows(ctx, db, `SELECT uuid,task,coalesce(title,''),coalesce(status,0),stopDate FROM TMChecklistItem ORDER BY task,"index"`, func(rs *sql.Rows) error {
 		var id, parent, title string
 		var status int64
 		var stop sql.NullFloat64
@@ -334,7 +334,7 @@ func readThings(ctx context.Context, db *sql.DB, now time.Time) (doc importDocum
 	return
 }
 
-func forThingsRows(ctx context.Context, db *sql.DB, query string, scan func(*sql.Rows) error) error {
+func importRows(ctx context.Context, db *sql.DB, query string, scan func(*sql.Rows) error) error {
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return err

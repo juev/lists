@@ -58,27 +58,11 @@ func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source,
 	defer blobs.Close()
 	id := newTaskID(now)
 	part := ".upload-" + id + ".part"
-	out, err := blobs.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	size, digest, err := stageAttachmentBlob(blobs, part, in, maxFile)
 	if err != nil {
 		return "", err
 	}
 	defer blobs.Remove(part)
-	h := sha256.New()
-	cap := uint64(math.MaxInt64 - 1)
-	if maxFile != 0 {
-		cap = min(cap, maxFile)
-	}
-	size, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, int64(cap)+1))
-	if uint64(size) > cap {
-		err = errFileLimit
-	}
-	if err == nil {
-		err = out.Sync()
-	}
-	if err := errors.Join(err, out.Close()); err != nil {
-		return "", err
-	}
-	digest := fmt.Sprintf("%x", h.Sum(nil))
 	if strings.TrimSpace(name) == "" {
 		name = strings.ToValidUTF8(filepath.Base(source), "\uFFFD")
 	}
@@ -98,33 +82,60 @@ func AddAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, source,
 		if _, err := tx.ExecContext(ctx, `INSERT INTO attachments (id,task_id,name,mime,size,sha256) VALUES (?,?,?,?,?,?)`, id, task, name, mime, size, digest); err != nil {
 			return err
 		}
-		if err := blobs.Link(part, digest); errors.Is(err, fs.ErrExist) {
-			existing, err := openBlob(blobs, digest)
-			if err != nil {
-				return err
-			}
-			h.Reset()
-			n, err := io.Copy(h, io.LimitReader(existing, size+1))
-			if err := errors.Join(err, existing.Close()); err != nil {
-				return err
-			}
-			if n != size || fmt.Sprintf("%x", h.Sum(nil)) != digest {
-				return errors.New("existing attachment blob does not match its digest")
-			}
-		} else if err != nil {
-			return err
-		}
-		// Persist the name before committing its reference; a failed commit can leave an orphan, not a dangling reference.
-		dir, err := blobs.Open(".")
-		if err != nil {
-			return err
-		}
-		return errors.Join(dir.Sync(), dir.Close())
+		return publishAttachmentBlob(blobs, part, digest, size)
 	})
 	if err != nil {
 		return "", err
 	}
 	return id, nil
+}
+
+func stageAttachmentBlob(blobs *os.Root, part string, in io.Reader, maxFile uint64) (int64, string, error) {
+	out, err := blobs.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return 0, "", err
+	}
+	h := sha256.New()
+	cap := uint64(math.MaxInt64 - 1)
+	if maxFile != 0 {
+		cap = min(cap, maxFile)
+	}
+	size, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, int64(cap)+1))
+	if uint64(size) > cap {
+		err = errFileLimit
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if err := errors.Join(err, out.Close()); err != nil {
+		return 0, "", errors.Join(err, blobs.Remove(part))
+	}
+	return size, fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func publishAttachmentBlob(blobs *os.Root, part, digest string, size int64) error {
+	if err := blobs.Link(part, digest); errors.Is(err, fs.ErrExist) {
+		existing, err := openBlob(blobs, digest)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(existing, size+1))
+		if err := errors.Join(err, existing.Close()); err != nil {
+			return err
+		}
+		if n != size || fmt.Sprintf("%x", h.Sum(nil)) != digest {
+			return errors.New("existing attachment blob does not match its digest")
+		}
+	} else if err != nil {
+		return err
+	}
+	// Persist the name before committing its reference; a failed commit can leave an orphan, not a dangling reference.
+	dir, err := blobs.Open(".")
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 const attachmentTaskQuery = `SELECT EXISTS (SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0),

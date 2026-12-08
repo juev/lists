@@ -131,7 +131,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		_, err = fmt.Fprintln(out, id)
 		return err
 	}
-	if len(args) == 3 && (args[1] == "import-json" || args[1] == "import-csv" || args[1] == "import-things") {
+	if len(args) == 3 && (args[1] == "import-json" || args[1] == "import-csv" || args[1] == "import-things" || args[1] == "import-2do") {
 		db, err := openDatabase(args[0], "rw")
 		if err != nil {
 			return err
@@ -139,9 +139,17 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		defer db.Close()
 		now := time.Now()
 		var report store.ImportReport
-		if args[1] == "import-things" {
+		switch args[1] {
+		case "import-things":
 			report, err = store.ImportThings(ctx, db, args[2], now)
-		} else {
+		case "import-2do":
+			root, openErr := os.OpenRoot(args[0])
+			if openErr != nil {
+				return openErr
+			}
+			defer root.Close()
+			report, err = store.Import2Do(ctx, db, root, args[2], now)
+		default:
 			data, readErr := os.ReadFile(args[2])
 			if readErr != nil {
 				return readErr
@@ -156,7 +164,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(out, "%s: %d lists, %d tasks, 0 attachments\n", report.Source, report.Lists, report.Tasks); err != nil {
+		if _, err := fmt.Fprintf(out, "%s: %d lists, %d tasks, %d attachments\n", report.Source, report.Lists, report.Tasks, report.Attachments); err != nil {
 			return err
 		}
 		for _, note := range report.Notes {
@@ -281,7 +289,7 @@ func run(ctx context.Context, out io.Writer, args []string) error {
 		}
 		return errors.Join(write(ctx, db, args[2], args[3], time.Now()), db.Close())
 	}
-	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | import-csv PATH | import-things PATH | folder-exchange PATH | folder-attachments PATH | folder-compact PATH | webdav-exchange URL [USER]")
+	return errors.New("usage: lists-go folder-init PATH\n       lists-go DATA_DIR init | list | list-json [completed|wontdo|trash|upcoming|project:ID|filter:ID] | rename ID TITLE | note ID TEXT | add LIST_ID TITLE | quick-add TEXT [LIST_ID] | complete ID | wont-do ID | undo-close ID | delete ID | restore ID | start ID DATE | due ID DATE | priority ID N | files-json TASK_ID | file TASK_ID ATTACHMENT_ID | attach TASK_ID PATH | backup PATH | restore-backup PATH | export-json [LIST_ID] | export-markdown [LIST_ID] | filter-add NAME SPEC | filter-edit ID NAME SPEC | filter-delete ID | import-json PATH | import-csv PATH | import-things PATH | import-2do PATH | folder-exchange PATH | folder-attachments PATH | folder-compact PATH | webdav-exchange URL [USER]")
 }
 
 func attachment(ctx context.Context, out io.Writer, args []string) error {

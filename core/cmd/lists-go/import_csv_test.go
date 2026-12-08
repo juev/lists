@@ -64,7 +64,7 @@ func TestCLIFileImportChild(t *testing.T) {
 	os.Exit(0)
 }
 
-func checkFileImport(t *testing.T, reader, command, file, report string, samples ...string) {
+func checkFileImport(t *testing.T, reader, command, file, report string, samples ...string) (candidateDir, rustDir string) {
 	t.Helper()
 	legacy, candidate := t.TempDir(), filepath.Join(t.TempDir(), "fresh")
 	rust := exec.CommandContext(t.Context(), reader, legacy, "import", file)
@@ -118,4 +118,5 @@ func checkFileImport(t *testing.T, reader, command, file, report string, samples
 			t.Fatalf("Go and Rust projection lengths differ: %d vs %d", len(got), len(want))
 		}
 	}
+	return candidate, legacy
 }

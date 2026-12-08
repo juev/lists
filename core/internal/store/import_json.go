@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,9 +16,9 @@ import (
 )
 
 type ImportReport struct {
-	Source       string
-	Lists, Tasks int
-	Notes        []string
+	Source                    string
+	Lists, Tasks, Attachments int
+	Notes                     []string
 }
 
 type importRow map[string]json.RawMessage
@@ -49,6 +50,8 @@ func (r importRow) array(name string) []json.RawMessage {
 
 type importDocument struct {
 	Lists, Tasks, Filters []importRow
+	files                 map[string][]import2DoFile
+	blobs                 *os.Root
 }
 
 func importText(s string) json.RawMessage {
@@ -226,6 +229,18 @@ func writeImport(ctx context.Context, db *sql.DB, source string, doc importDocum
 			}
 			if err := write("task", id, fields); err != nil {
 				return err
+			}
+			for i, file := range doc.files[*key] {
+				size, digest, err := import2DoBlob(doc.blobs, file, now)
+				if err != nil {
+					return err
+				}
+				attachment := importID(source, "attachment", fmt.Sprintf("%s#%d", *key, i))
+				fields := []taskField{{"task", id}, {"name", file.name}, {"mime", attachmentMIME(file.name)}, {"size", size}, {"sha256", digest}, {"deleted", false}}
+				if err := write("attachment", attachment, fields); err != nil {
+					return err
+				}
+				report.Attachments++
 			}
 			report.Tasks++
 		}
