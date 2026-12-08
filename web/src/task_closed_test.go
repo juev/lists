@@ -111,7 +111,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	done := saveFilter(map[string]any{"status": "done", "tags": []string{"тег"}})
 	priority := saveFilter(map[string]any{"min_priority": "high", "tags": []string{"тег"}})
 
-	goWeb := webRoutes("test", db, "fixture-only", false)
+	goWeb := webRoutes("test", db, dir, "fixture-only", false)
 	login := httptest.NewRecorder()
 	goWeb.ServeHTTP(login, httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"fixture-only"}`)))
 	res := login.Result()
@@ -263,6 +263,57 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("Go overview differs from Rust\nGo: %#v\nRust: %#v", got, want)
+		}
+	})
+	t.Run("detail", func(t *testing.T) {
+		callRust(map[string]any{"op": "setNotes", "id": original, "value": "# Heading\n\n🚲 **bold** and [link](https://example.com)\n\n> quote\n\n- [x] done\n\n```\ncode\n```\n\n| A | B |\n| - | - |\n| one | two |"})
+		path := "/api/task?id=" + url.QueryEscape(original)
+		r, err := http.NewRequestWithContext(ctx, "POST", base+"/api/upload?task="+url.QueryEscape(original)+"&name=fixture.pdf", strings.NewReader("%PDF-1.4\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("X-Lists", "1")
+		res, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 200 {
+			t.Fatalf("Rust fixture upload: %s", res.Status)
+		}
+		r, err = http.NewRequestWithContext(ctx, "GET", base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err = client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var want, got map[string]any
+		if res.StatusCode != 200 {
+			t.Fatalf("Rust detail: %s", res.Status)
+		}
+		if err := json.NewDecoder(res.Body).Decode(&want); err != nil {
+			t.Fatal(err)
+		}
+		for key, count := range map[string]int{"tables": 1, "subtasks": 2, "attachments": 1} {
+			if items, ok := want[key].([]any); !ok || len(items) != count {
+				t.Fatalf("Rust fixture: want %d %s, got %v", count, key, want[key])
+			}
+		}
+		r = httptest.NewRequest("GET", path, nil)
+		r.AddCookie(cookies[0])
+		w := httptest.NewRecorder()
+		goWeb.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("Go detail: HTTP %d", w.Code)
+		}
+		if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Go detail differs from Rust\nGo: %#v\nRust: %#v", got, want)
 		}
 	})
 	callRust(map[string]any{"op": "setListSort", "id": list, "value": "title"})

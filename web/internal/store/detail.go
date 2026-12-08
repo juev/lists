@@ -1,0 +1,33 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"os"
+)
+
+func TaskDetails(ctx context.Context, db *sql.DB, dir, id string) (OpenTask, []OpenTask, []Attachment, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return OpenTask{}, nil, nil, err
+	}
+	defer tx.Rollback()
+	tasks, err := queryTasks(ctx, tx, `WHERE t.id=? AND t.purged=0`, id)
+	if err != nil {
+		return OpenTask{}, nil, nil, err
+	}
+	if len(tasks) == 0 {
+		return OpenTask{}, nil, nil, sql.ErrNoRows
+	}
+	subs, err := queryTasks(ctx, tx, `WHERE t.eff_parent=? AND t.deleted=0 AND t.purged=0 ORDER BY t.pos,t.id`, id)
+	if err != nil {
+		return OpenTask{}, nil, nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return OpenTask{}, nil, nil, err
+	}
+	defer root.Close()
+	files, err := attachments(ctx, tx, root, id)
+	return tasks[0], subs, files, err
+}

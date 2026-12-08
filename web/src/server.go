@@ -27,7 +27,7 @@ func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password 
 		return err
 	}
 	defer db.Close()
-	srv := &http.Server{Handler: webRoutes("development", db, password, secure), ReadHeaderTimeout: 5 * time.Second,
+	srv := &http.Server{Handler: webRoutes("development", db, dir, password, secure), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()

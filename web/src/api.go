@@ -42,7 +42,7 @@ func apiError(w http.ResponseWriter, status int, message string) {
 	apiJSON(w, status, map[string]string{"error": message})
 }
 
-func webRoutes(version string, db *sql.DB, password string, secure bool) http.Handler {
+func webRoutes(version string, db *sql.DB, dir, password string, secure bool) http.Handler {
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
@@ -156,6 +156,22 @@ func webRoutes(version string, db *sql.DB, password string, secure bool) http.Ha
 			return
 		}
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/task":
+			if db == nil {
+				apiError(w, 503, "task store unavailable")
+				return
+			}
+			id := r.URL.Query().Get("id")
+			task, subs, files, err := store.TaskDetails(r.Context(), db, dir, id)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+				apiError(w, 404, "task "+id)
+			case err != nil:
+				apiError(w, 500, "could not read task")
+			default:
+				spans, tables := webMarkdown(task.Notes)
+				apiJSON(w, 200, map[string]any{"task": task, "subtasks": subs, "attachments": files, "markdown": spans, "tables": tables})
+			}
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/tasks" || r.URL.Path == "/api/overview"):
 			if db == nil {
 				apiError(w, 503, "task store unavailable")

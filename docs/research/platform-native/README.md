@@ -118,6 +118,10 @@ TMPDIR="$scratch" python3 docs/research/platform-native/check-baseline.py "$scra
   store: lists and their counts, tags, projects, filters, built-in task counts,
   and Today settings. The fixture disables completion retention and sync.
   Go explicitly refuses the overview on a store with configured sync.
+- The authenticated task card matches Rust on a task with two subtasks, a local
+  PDF, and a note with an emoji, bold text, a link and a table. The Go renderer
+  reuses the earlier migration's Goldmark-based layout, emitting the existing
+  UTF-16 ranges rather than HTML. Go upload and download are not tested here.
 
 From the repository root, after building the Rust example as above:
 

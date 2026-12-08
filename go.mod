@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/ncruces/go-sqlite3 v0.38.2
+	github.com/yuin/goldmark v1.8.7
 	golang.org/x/text v0.44.0
 )
 
