@@ -1596,6 +1596,9 @@ fn seed_go_round_trip_fixture() {
     std::fs::write(&file, b"Rust CalDAV attachment bytes").unwrap();
     d.add_attachment(attached.id, file.to_string_lossy().into_owned(), None)
         .unwrap();
+    let list = d.create_list("Rust CalDAV fixture list".into()).unwrap();
+    d.set_list_color(list.id.clone(), "#FF9500".into()).unwrap();
+    d.set_list_sort(list.id, SortMode::Due).unwrap();
     d.sync_now().unwrap();
 }
 

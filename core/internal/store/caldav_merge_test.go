@@ -33,14 +33,28 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var inbox string
+	var inbox, fixtureList string
 	for _, c := range calendars {
-		if strings.HasSuffix(c.Href, "/lists-inbox/") {
+		id, err := mergeCalDAVCalendar(ctx, db, c, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == "inbox" {
 			inbox = c.Href
+		}
+		if c.Name == "Rust CalDAV fixture list" {
+			fixtureList = id
+			if !strings.HasSuffix(c.Href, "/"+id+"/") {
+				t.Fatalf("Rust list identity did not survive the calendar mapping: %q", id)
+			}
 		}
 	}
 	if inbox == "" {
 		t.Fatal("Rust did not publish the Inbox calendar")
+	}
+	var color, sort string
+	if err := db.QueryRowContext(ctx, `SELECT color,sort FROM lists WHERE id=?`, fixtureList).Scan(&color, &sort); err != nil || color != "#FF9500" || sort != "due" {
+		t.Fatalf("Rust calendar settings did not reach Go: %q/%q (%v)", color, sort, err)
 	}
 	objects, err := caldav.ListObjects(ctx, address, user, pass, inbox)
 	if err != nil || len(objects) != 2 {

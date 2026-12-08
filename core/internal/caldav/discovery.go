@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-type Calendar struct{ Href, Name, Color string }
+type Calendar struct{ Href, Name, Color, State string }
 
 type hrefProperty struct {
 	Href string `xml:"DAV: href"`
@@ -29,6 +29,7 @@ type response struct {
 			Home      hrefProperty `xml:"urn:ietf:params:xml:ns:caldav calendar-home-set"`
 			Name      string       `xml:"DAV: displayname"`
 			Color     string       `xml:"http://apple.com/ns/ical/ calendar-color"`
+			State     string       `xml:"https://evsyukov.org/ns/lists state"`
 			ETag      string       `xml:"DAV: getetag"`
 			Type      struct {
 				Collection *struct{} `xml:"DAV: collection"`
@@ -42,7 +43,7 @@ type response struct {
 }
 
 const discoverProps = `<d:current-user-principal/><c:calendar-home-set/>`
-const calendarProps = `<d:resourcetype/><d:displayname/><a:calendar-color/><c:supported-calendar-component-set/>`
+const calendarProps = `<d:resourcetype/><d:displayname/><a:calendar-color/><c:supported-calendar-component-set/><l:state xmlns:l="https://evsyukov.org/ns/lists"/>`
 
 type davClient struct {
 	base           *url.URL
@@ -183,6 +184,9 @@ func Discover(ctx context.Context, address, user, password string) (string, []Ca
 			}
 			if p.Color != "" {
 				cal.Color = strings.TrimSpace(p.Color)
+			}
+			if p.State != "" {
+				cal.State = strings.TrimSpace(p.State)
 			}
 		}
 		if !calendar || !todo {

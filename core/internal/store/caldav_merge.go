@@ -175,28 +175,8 @@ func applyCalDAVTaskRegisters(ctx context.Context, tx *sql.Tx, remote *caldav.Re
 	if !validCalDAVUID(id) {
 		return 0, errors.New("invalid CalDAV task UID")
 	}
-	count := 0
-	apply := func(kind, id string, fields caldav.TaskRegisters) error {
-		before := count
-		for field, pair := range fields {
-			var stamp string
-			if err := json.Unmarshal(pair[1], &stamp); err != nil {
-				return err
-			}
-			changed, err := registers.Apply(ctx, tx, registers.Change{Kind: kind, ID: id, Field: field, Value: pair[0], Stamp: stamp}, false)
-			if err != nil {
-				return err
-			}
-			if changed {
-				count++
-			}
-		}
-		if count != before {
-			return materializeEntity(ctx, tx, kind, id)
-		}
-		return nil
-	}
-	if err := apply("task", id, remote.State.Fields); err != nil {
+	count, err := applyCalDAVRegisters(ctx, tx, "task", id, remote.State.Fields)
+	if err != nil {
 		return 0, err
 	}
 	if count != 0 {
@@ -206,10 +186,33 @@ func applyCalDAVTaskRegisters(ctx context.Context, tx *sql.Tx, remote *caldav.Re
 	}
 	for id, fields := range remote.State.Attachments {
 		if validCalDAVUID(id) {
-			if err := apply("attachment", id, fields); err != nil {
+			changed, err := applyCalDAVRegisters(ctx, tx, "attachment", id, fields)
+			if err != nil {
 				return 0, err
 			}
+			count += changed
 		}
 	}
 	return count, nil
+}
+
+func applyCalDAVRegisters(ctx context.Context, tx *sql.Tx, kind, id string, fields caldav.TaskRegisters) (int, error) {
+	count := 0
+	for field, pair := range fields {
+		var stamp string
+		if err := json.Unmarshal(pair[1], &stamp); err != nil {
+			return 0, err
+		}
+		changed, err := registers.Apply(ctx, tx, registers.Change{Kind: kind, ID: id, Field: field, Value: pair[0], Stamp: stamp}, false)
+		if err != nil {
+			return 0, err
+		}
+		if changed {
+			count++
+		}
+	}
+	if count != 0 {
+		return count, materializeEntity(ctx, tx, kind, id)
+	}
+	return 0, nil
 }

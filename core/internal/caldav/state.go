@@ -19,7 +19,12 @@ type TaskState struct {
 	Attachments map[string]TaskRegisters `json:"a,omitempty"`
 }
 
-func decodeTaskState(value string) *TaskState {
+// DecodeListState reads the register map used in the CalDAV collection property.
+func DecodeListState(value string) TaskRegisters {
+	return decodeTaskRegisters(decodeStateBase64(value))
+}
+
+func decodeStateBase64(value string) []byte {
 	value = strings.TrimSpace(value)
 	if value == "" || strings.ContainsAny(value, "\r\n") {
 		return nil
@@ -28,6 +33,11 @@ func decodeTaskState(value string) *TaskState {
 	if err != nil || !utf8.Valid(body) {
 		return nil
 	}
+	return body
+}
+
+func decodeTaskState(value string) *TaskState {
+	body := decodeStateBase64(value)
 	d := json.NewDecoder(bytes.NewReader(body))
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return nil
