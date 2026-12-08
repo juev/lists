@@ -73,6 +73,19 @@ func editTaskText(ctx context.Context, db *sql.DB, id, field, text string, now t
 }
 
 func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected string, now time.Time) (taskEdit, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return taskEdit{}, err
+	}
+	defer tx.Rollback()
+	edit, err := writeTaskFieldTx(ctx, tx, id, field, value, expected, now)
+	if err != nil || edit.written == "" {
+		return edit, err
+	}
+	return edit, tx.Commit()
+}
+
+func writeTaskFieldTx(ctx context.Context, tx *sql.Tx, id, field, value, expected string, now time.Time) (taskEdit, error) {
 	var edit taskEdit
 	if id == "" || len(id) > 200 || !utf8.ValidString(id) {
 		return edit, errInvalidTaskID
@@ -96,17 +109,12 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		projection = `UPDATE tasks SET repeat=? WHERE id=? AND purged=0`
 	case "deleted":
 		projection = `UPDATE tasks SET deleted=? WHERE id=? AND purged=0`
+	case "done", "wont":
 	default:
 		if !isTag {
 			return edit, errors.New("unsupported task field")
 		}
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return edit, err
-	}
-	defer tx.Rollback()
-
 	var schema, derived, device, last string
 	if err := tx.QueryRowContext(ctx, `SELECT
 		coalesce((SELECT value FROM meta WHERE key='schema_version'), ''),
@@ -122,14 +130,14 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		return edit, errors.New("invalid stored clock")
 	}
 	edit.id, edit.field, edit.before = id, field, "null"
-	err = tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind='task' AND id=? AND field=?`, id, field).Scan(&edit.before, &edit.previousStamp)
+	err := tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind='task' AND id=? AND field=?`, id, field).Scan(&edit.before, &edit.previousStamp)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return taskEdit{}, err
 	}
 	if expected != "" && edit.previousStamp != expected {
 		return taskEdit{}, nil
 	}
-	if field != "title" && field != "deleted" {
+	if field != "title" && field != "deleted" && field != "done" && field != "wont" {
 		var subtask bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks p WHERE p.id=t.eff_parent AND p.project=0)
 			FROM tasks t WHERE t.id=? AND t.purged=0`, id).Scan(&subtask); err != nil {
@@ -164,13 +172,12 @@ func writeTaskField(ctx context.Context, db *sql.DB, id, field, value, expected 
 		} else {
 			_, err = tx.ExecContext(ctx, `DELETE FROM task_tags WHERE task_id=? AND tag=?`, id, tag)
 		}
+	} else if field == "done" || field == "wont" {
+		err = projectTaskClose(ctx, tx, id)
 	} else {
 		err = projectTaskField(ctx, tx, field, projection, id, value)
 	}
 	if err != nil {
-		return edit, err
-	}
-	if err := tx.Commit(); err != nil {
 		return edit, err
 	}
 	edit.written = stamp

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -451,6 +452,63 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		hidden(original, false, false)
 		callGo("undo", "")
 		hidden(subtask, false, false)
+	})
+	t.Run("complete-parent-as-one-undo", func(t *testing.T) {
+		alreadyDone := callRust(map[string]any{"op": "addSubtask", "parent": original, "title": "Completed earlier"})["id"]
+		callRust(map[string]any{"op": "complete", "id": alreadyDone})
+		done := func(id any) sql.NullString {
+			t.Helper()
+			var result sql.NullString
+			if err := db.QueryRowContext(t.Context(), `SELECT done FROM tasks WHERE id=?`, id).Scan(&result); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		previous := done(alreadyDone)
+		if !previous.Valid || done(original).Valid || done(subtask).Valid {
+			t.Fatal("invalid initial completion states")
+		}
+		callGo := func(op string, wantStatus int) map[string]any {
+			t.Helper()
+			body, err := json.Marshal(map[string]any{"op": op, "id": original})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
+			r.AddCookie(cookies[0])
+			r.Header.Set("X-Lists", "1")
+			w := httptest.NewRecorder()
+			goWeb.ServeHTTP(w, r)
+			if w.Code != wantStatus {
+				t.Fatalf("Go %s: HTTP %d, want %d: %s", op, w.Code, wantStatus, w.Body.String())
+			}
+			var result map[string]any
+			if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		res := callGo("complete", 200)
+		parent := done(original)
+		if res["id"] != original || !parent.Valid || res["done"] != parent.String || done(subtask) != parent || done(alreadyDone) != previous {
+			t.Fatal("completion must close only the open tasks with the same moment")
+		}
+		callGo("complete", 200)
+		if callGo("undo", 200)["changed"] != float64(1) || done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
+			t.Fatal("one undo must restore only tasks closed together")
+		}
+		callGo("complete", 200)
+		parent = done(original)
+		callRust(map[string]any{"op": "reopen", "id": subtask})
+		if callGo("undo", 200)["changed"] != float64(0) || done(original) != parent || done(subtask).Valid || done(alreadyDone) != previous {
+			t.Fatal("a stale group must be left entirely untouched")
+		}
+		callRust(map[string]any{"op": "reopen", "id": original})
+		callRust(map[string]any{"op": "setRepeat", "id": original, "value": map[string]any{"freq": "daily", "interval": 1}})
+		callGo("complete", 501)
+		if done(original).Valid || done(subtask).Valid || done(alreadyDone) != previous {
+			t.Fatal("a refused repeated completion must not close anything")
+		}
 	})
 	t.Run("overview-configured-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {

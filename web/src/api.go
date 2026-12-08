@@ -47,11 +47,26 @@ func apiError(w http.ResponseWriter, status int, message string) {
 	apiJSON(w, status, map[string]string{"error": message})
 }
 
+func requestTime(r *http.Request) time.Time {
+	now := time.Now()
+	if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
+		return now.In(time.FixedZone("browser", zone*60))
+	}
+	return now
+}
+
 func webRoutes(version string, db *sql.DB, dir, password string, secure bool) http.Handler {
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
-	history := make(map[string][]taskEdit)
+	history := make(map[string][][]taskEdit)
+	pushEdit := func(session string, edits []taskEdit) {
+		stack := history[session]
+		if len(stack) == 100 {
+			stack = slices.Delete(stack, 0, 1)
+		}
+		history[session] = append(stack, edits)
+	}
 	attempts := make(map[string][]time.Time)
 	expected := sha256.Sum256([]byte(password))
 
@@ -191,10 +206,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				apiError(w, 503, "task store unavailable")
 				return
 			}
-			now := time.Now()
-			if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
-				now = now.In(time.FixedZone("browser", zone*60))
-			}
+			now := requestTime(r)
 			if r.URL.Path == "/api/overview" {
 				overview, err := store.Overview(r.Context(), db, now)
 				switch {
@@ -348,33 +360,55 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				case err != nil:
 					apiError(w, 500, "could not write task")
 				default:
-					if (field == "title" || field == "notes") && len(stack) != 0 && stack[len(stack)-1].id == id && stack[len(stack)-1].field == field && stack[len(stack)-1].written == edit.previousStamp {
-						stack[len(stack)-1].written = edit.written
-					} else {
-						if len(stack) == 100 {
-							stack = slices.Delete(stack, 0, 1)
+					if (field == "title" || field == "notes") && len(stack) != 0 && len(stack[len(stack)-1]) == 1 {
+						last := &stack[len(stack)-1][0]
+						if last.id == id && last.field == field && last.written == edit.previousStamp {
+							last.written = edit.written
+							apiJSON(w, 200, map[string]bool{"ok": true})
+							return
 						}
-						stack = append(stack, edit)
 					}
-					history[cookie.Value] = stack
+					pushEdit(cookie.Value, []taskEdit{edit})
 					apiJSON(w, 200, map[string]bool{"ok": true})
+				}
+			case "complete":
+				var id string
+				if json.Unmarshal(fields["id"], &id) != nil || id == "" || len(id) > 200 {
+					apiError(w, 400, errInvalidTaskID.Error())
+					return
+				}
+				task, edits, err := completeTask(r.Context(), db, id, requestTime(r))
+				switch {
+				case errors.Is(err, sql.ErrNoRows):
+					apiError(w, 404, "task "+id)
+				case errors.Is(err, errRepeatCompletion):
+					apiError(w, 501, err.Error())
+				case err != nil:
+					apiError(w, 500, "could not complete task")
+				default:
+					if len(edits) != 0 {
+						pushEdit(cookie.Value, edits)
+					}
+					apiJSON(w, 200, task)
 				}
 			case "undo":
 				changed := 0
 				if len(stack) != 0 {
-					step := stack[len(stack)-1]
-					edit, err := writeTaskField(r.Context(), db, step.id, step.field, step.before, step.written, time.Now())
-					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					moved, err := undoTaskEdits(r.Context(), db, stack[len(stack)-1], time.Now())
+					if err != nil {
 						apiError(w, 500, "could not undo task edit")
 						return
 					}
 					history[cookie.Value] = slices.Delete(stack, len(stack)-1, len(stack))
-					if err == nil && edit.written != "" {
+					if moved != nil {
 						changed = 1
-						for _, steps := range history {
-							for i := range steps {
-								if steps[i].id == step.id && steps[i].field == step.field && steps[i].written == step.previousStamp {
-									steps[i].written = edit.written
+						for _, actions := range history {
+							for _, steps := range actions {
+								for i := range steps {
+									step := &steps[i]
+									if stamp := moved[[3]string{step.id, step.field, step.written}]; stamp != "" {
+										step.written = stamp
+									}
 								}
 							}
 						}
