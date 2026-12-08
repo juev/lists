@@ -189,6 +189,37 @@ func TestMaterializeRustCalDAVFromRadicale(t *testing.T) {
 	}) {
 		t.Fatal("Radicale did not retain the Go calendar properties")
 	}
+	const disposable = "removed-fixture"
+	removedHref := href + disposable + ".ics"
+	const pending = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Lists test//EN\r\nBEGIN:VTODO\r\nUID:" + disposable + "\r\nSUMMARY:Remove from server\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+	if _, err := caldav.PutObject(ctx, address, user, pass, removedHref, "", pending); err != nil {
+		t.Fatal(err)
+	}
+	count, seen, err := pullCalDAVCalendar(ctx, db, root, address, user, pass, href, list, now)
+	if err != nil || count != 1 || len(seen) != 1 || seen[0].ETag == "" {
+		t.Fatalf("could not seed the removal fixture: %d/%v (%v)", count, seen, err)
+	}
+	if _, err := caldav.DeleteObject(ctx, address, user, pass, removedHref, `"stale"`); !errors.Is(err, caldav.ErrConflict) {
+		t.Fatalf("remote deletion did not reject a stale ETag: %v", err)
+	}
+	if removed, err := caldav.DeleteObject(ctx, address, user, pass, removedHref, seen[0].ETag); err != nil || !removed {
+		t.Fatalf("remote deletion with the listed ETag: %v (%v)", removed, err)
+	}
+	if err := RenameTask(ctx, db, disposable, "Local edit in Trash", now); err != nil {
+		t.Fatal(err)
+	}
+	_, seen, err = pullCalDAVCalendar(ctx, db, root, address, user, pass, href, list, now)
+	if err != nil || len(seen) != 0 {
+		t.Fatalf("deleted Radicale object remained in the listing: %v (%v)", seen, err)
+	}
+	if err := reconcileCalDAVMissingObjects(ctx, db, map[string][]caldav.ObjectRef{href: seen}, now); err != nil {
+		t.Fatal(err)
+	}
+	var deleted bool
+	var title string
+	if err := db.QueryRow(`SELECT deleted,title FROM tasks WHERE id=?`, disposable).Scan(&deleted, &title); err != nil || !deleted || title != "Local edit in Trash" {
+		t.Fatalf("confirmed deletion did not preserve the local edit in Trash: %v/%q (%v)", deleted, title, err)
+	}
 }
 
 func TestRenderCalDAVTaskRefusesToDropAttachmentState(t *testing.T) {

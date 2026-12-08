@@ -8,6 +8,21 @@ import (
 	"testing"
 )
 
+func TestDeleteObjectRejectsMissingVersionAndDirectory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unsafe DELETE reached the server: %s", r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	for _, fixture := range []struct{ href, etag string }{
+		{"/tasks/item.ics", ""}, {"/tasks/item.ics", "*"}, {"/tasks/item.ics", `W/"old"`}, {"/tasks/", `"collection"`},
+	} {
+		if removed, err := DeleteObject(t.Context(), server.URL, "", "", fixture.href, fixture.etag); err == nil || removed {
+			t.Fatalf("unsafe deletion accepted: %+v (%v)", fixture, err)
+		}
+	}
+}
+
 func TestPutObjectRequiresVersionPrecondition(t *testing.T) {
 	const body = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:one\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

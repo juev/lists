@@ -5,9 +5,43 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 var ErrConflict = errors.New("CalDAV object version conflict")
+
+// DeleteObject requires the version of a listed object and rejects directory hrefs.
+func DeleteObject(ctx context.Context, address, user, password, href, etag string) (bool, error) {
+	if !strongETag(etag) {
+		return false, errors.New("CalDAV delete requires one strong ETag")
+	}
+	c, err := openDAV(address, user, password)
+	if err != nil {
+		return false, err
+	}
+	target, err := reference(c.base, href)
+	if err != nil {
+		return false, err
+	}
+	if strings.HasSuffix(target.Path, "/") {
+		return false, errors.New("CalDAV object delete cannot target a collection")
+	}
+	r, err := c.request(ctx, http.MethodDelete, target, "", http.Header{"If-Match": {etag}})
+	if err != nil {
+		return false, err
+	}
+	defer r.Body.Close()
+	switch r.StatusCode {
+	case http.StatusOK, http.StatusNoContent:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	case http.StatusPreconditionFailed:
+		return false, ErrConflict
+	default:
+		return false, fmt.Errorf("CalDAV DELETE: HTTP %d", r.StatusCode)
+	}
+}
 
 // PutObject creates an absent object or replaces the version identified by a strong ETag.
 func PutObject(ctx context.Context, address, user, password, href, etag, body string) (string, error) {
