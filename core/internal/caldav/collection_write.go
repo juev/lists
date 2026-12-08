@@ -43,6 +43,45 @@ func CreateCalendar(ctx context.Context, address, user, password, home, slug, na
 	return target.EscapedPath(), nil
 }
 
+// DeleteEmptyCalendar acts only on an empty listing with a version for that same listing.
+func DeleteEmptyCalendar(ctx context.Context, address, user, password, href string) (bool, error) {
+	c, err := openDAV(address, user, password)
+	if err != nil {
+		return false, err
+	}
+	target, err := directory(c.base, href)
+	if err != nil {
+		return false, err
+	}
+	rows, err := c.propfind(ctx, target, "1", `<d:resourcetype/><d:getetag/>`)
+	if err != nil || len(rows) != 1 {
+		return false, err
+	}
+	row := rows[0]
+	confirmed, err := directory(target, row.Href)
+	if err != nil || confirmed.EscapedPath() != target.EscapedPath() || row.Status != "" && !propOK(row.Status) {
+		return false, errors.New("CalDAV server did not confirm the collection listing")
+	}
+	var collection bool
+	var etag string
+	for _, p := range row.Props {
+		if propOK(p.Status) {
+			collection = collection || p.Prop.Type.Calendar != nil
+			if p.Prop.ETag != "" {
+				etag = strings.TrimSpace(p.Prop.ETag)
+			}
+		}
+	}
+	if !collection || !strongETag(etag) {
+		return false, nil
+	}
+	removed, err := c.deleteVersion(ctx, target, etag)
+	if errors.Is(err, ErrConflict) {
+		return false, nil
+	}
+	return removed, err
+}
+
 // UpdateCalendar writes standard and optional properties independently, so a server
 // that rejects the private state can still retain the name and colour.
 func UpdateCalendar(ctx context.Context, address, user, password, href, name, color, state string) error {

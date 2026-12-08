@@ -20,6 +20,32 @@ var (
 	errResponseTooLarge = errors.New("CalDAV response exceeds size limit")
 )
 
+// CollectionMissing distinguishes an explicit 404 from failed listing or access.
+func CollectionMissing(ctx context.Context, address, user, password, href string) (bool, error) {
+	c, err := openDAV(address, user, password)
+	if err != nil {
+		return false, err
+	}
+	target, err := directory(c.base, href)
+	if err != nil {
+		return false, err
+	}
+	const body = `<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>`
+	r, err := c.request(ctx, "PROPFIND", target, body, http.Header{"Depth": {"0"}, "Content-Type": {"application/xml; charset=utf-8"}})
+	if err != nil {
+		return false, err
+	}
+	defer r.Body.Close()
+	switch r.StatusCode {
+	case http.StatusMultiStatus:
+		return false, nil
+	case http.StatusNotFound:
+		return true, nil
+	default:
+		return false, fmt.Errorf("CalDAV collection check: HTTP %d", r.StatusCode)
+	}
+}
+
 // ListObjects reads the immediate object URLs and ETags without classifying their contents.
 func ListObjects(ctx context.Context, address, user, password, href string) ([]ObjectRef, error) {
 	c, err := openDAV(address, user, password)

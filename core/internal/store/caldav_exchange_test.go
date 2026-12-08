@@ -69,6 +69,44 @@ func TestExchangeCalDAVFromRadicale(t *testing.T) {
 	if files, err := Attachments(ctx, db, root, rustID); err != nil || len(files) != 1 || !files[0].Present {
 		t.Fatalf("Rust attachment was not read by the pass: %v (%v)", files, err)
 	}
+	deletedList, _, err := CreateList(ctx, db, "Temporary calendar to keep", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateTask(ctx, db, deletedList, "Task removed with list", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExchangeCalDAV(ctx, db, root, address, user, pass, now); err != nil {
+		t.Fatal(err)
+	}
+	var deletedHref string
+	if err := db.QueryRow(`SELECT href FROM caldav_calendars WHERE list_id=?`, deletedList).Scan(&deletedHref); err != nil {
+		t.Fatal(err)
+	}
+	const event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Lists test//EN\r\nBEGIN:VEVENT\r\nUID:foreign-event\r\nDTSTAMP:20990101T000000Z\r\nDTSTART:20990103T090000Z\r\nSUMMARY:Foreign event\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	eventHref := deletedHref + "foreign.ics"
+	if _, err := caldav.PutObject(ctx, address, user, pass, eventHref, "", event); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteList(ctx, db, deletedList, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExchangeCalDAV(ctx, db, root, address, user, pass, now); err != nil {
+		t.Fatal(err)
+	}
+	items, err := caldav.ListObjects(ctx, address, user, pass, deletedHref)
+	if err != nil || len(items) != 1 || items[0].Href != eventHref {
+		t.Fatalf("deleted list did not keep exactly the foreign event: %v (%v)", items, err)
+	}
+	if removed, err := caldav.DeleteObject(ctx, address, user, pass, eventHref, items[0].ETag); err != nil || !removed {
+		t.Fatalf("fixture could not remove its foreign event: %v (%v)", removed, err)
+	}
+	if _, err := ExchangeCalDAV(ctx, db, root, address, user, pass, now); err != nil {
+		t.Fatal(err)
+	}
+	if missing, err := caldav.CollectionMissing(ctx, address, user, pass, deletedHref); err != nil || !missing {
+		t.Fatalf("empty deleted list calendar was not removed: %v (%v)", missing, err)
+	}
 	if _, err := db.Exec(`UPDATE meta SET value=? WHERE key='go_folder_vault'`, "other-exchange-fixture"); err != nil {
 		t.Fatal(err)
 	}

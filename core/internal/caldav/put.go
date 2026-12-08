@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -26,6 +27,10 @@ func DeleteObject(ctx context.Context, address, user, password, href, etag strin
 	if strings.HasSuffix(target.Path, "/") {
 		return false, errors.New("CalDAV object delete cannot target a collection")
 	}
+	return c.deleteVersion(ctx, target, etag)
+}
+
+func (c *davClient) deleteVersion(ctx context.Context, target *url.URL, etag string) (bool, error) {
 	r, err := c.request(ctx, http.MethodDelete, target, "", http.Header{"If-Match": {etag}})
 	if err != nil {
 		return false, err

@@ -25,8 +25,10 @@ func ExchangeCalDAV(ctx context.Context, db *sql.DB, root *os.Root, address, use
 		return report, err
 	}
 	byList := map[string]string{}
+	present := map[string]bool{}
 	checked := map[string][]caldav.ObjectRef{}
 	for _, calendar := range calendars {
+		present[calendar.Href] = true
 		id := calDAVListID(calendar.Href)
 		if byList[id] != "" {
 			continue
@@ -42,7 +44,27 @@ func ExchangeCalDAV(ctx context.Context, db *sql.DB, root *os.Root, address, use
 		}
 		checked[calendar.Href] = items
 	}
+	known, err := scanIDs(ctx, db, `SELECT href FROM caldav_calendars ORDER BY href`)
+	if err != nil {
+		return report, err
+	}
+	gone := map[string]bool{}
+	for _, href := range known {
+		if present[href] {
+			continue
+		}
+		missing, err := caldav.CollectionMissing(ctx, address, user, password, href)
+		if err != nil {
+			return report, err
+		}
+		if missing {
+			gone[href], checked[href] = true, nil
+		}
+	}
 	if err := reconcileCalDAVMissingObjects(ctx, db, checked, now); err != nil {
+		return report, err
+	}
+	if err := reconcileCalDAVMissingCollections(ctx, db, byList, gone, now); err != nil {
 		return report, err
 	}
 	for _, calendar := range calendars {
@@ -81,7 +103,7 @@ func ExchangeCalDAV(ctx context.Context, db *sql.DB, root *os.Root, address, use
 			return report, err
 		}
 		calendar := byList[list]
-		if calendar == "" {
+		if calendar == "" && !deleted {
 			continue
 		}
 		var href, oldCalendar, etag, raw string
@@ -95,12 +117,15 @@ func ExchangeCalDAV(ctx context.Context, db *sql.DB, root *os.Root, address, use
 			href = calendar + calDAVObjectName(id)
 		} else if err != nil {
 			return report, err
-		} else if oldCalendar != calendar || problem || etag == "" || raw == "" {
+		} else if !deleted && oldCalendar != calendar || problem || etag == "" || raw == "" {
 			// shortcut: keep tasks at their old href until the move path can preserve the remote object.
 			continue
 		}
 		var changed bool
 		if deleted {
+			if _, fullyRead := checked[oldCalendar]; !fullyRead {
+				continue
+			}
 			changed, err = caldav.DeleteObject(ctx, address, user, password, href, etag)
 			if err == nil {
 				_, err = db.ExecContext(ctx, `DELETE FROM caldav_items WHERE href=? AND etag=?`, href, etag)
@@ -112,6 +137,29 @@ func ExchangeCalDAV(ctx context.Context, db *sql.DB, root *os.Root, address, use
 			return report, err
 		}
 		if changed {
+			report.Pushed++
+		}
+	}
+	for _, calendar := range calendars {
+		id := calDAVListID(calendar.Href)
+		if id == "inbox" || byList[id] != calendar.Href {
+			continue
+		}
+		var deleted bool
+		if err := db.QueryRowContext(ctx, `SELECT deleted FROM lists WHERE id=?`, id).Scan(&deleted); err != nil {
+			return report, err
+		}
+		if !deleted {
+			continue
+		}
+		removed, err := caldav.DeleteEmptyCalendar(ctx, address, user, password, calendar.Href)
+		if err != nil {
+			return report, err
+		}
+		if removed {
+			if _, err := db.ExecContext(ctx, `DELETE FROM caldav_calendars WHERE href=? AND list_id=?`, calendar.Href, id); err != nil {
+				return report, err
+			}
 			report.Pushed++
 		}
 	}

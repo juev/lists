@@ -9,6 +9,43 @@ import (
 	"testing"
 )
 
+func TestDeleteEmptyCalendarDoesNotRetryAStaleListing(t *testing.T) {
+	var deletes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			if r.Header.Get("Depth") != "1" {
+				t.Error("expected a full collection listing")
+			}
+			w.WriteHeader(http.StatusMultiStatus)
+			io.WriteString(w, `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/fixture/tasks/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:getetag>"empty"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
+		case http.MethodDelete:
+			deletes.Add(1)
+			if r.Header.Get("If-Match") != `"empty"` {
+				t.Error("collection delete did not match the listing version")
+			}
+			w.WriteHeader(http.StatusPreconditionFailed)
+		default:
+			t.Errorf("unexpected request: %s", r.Method)
+		}
+	}))
+	defer server.Close()
+	if removed, err := DeleteEmptyCalendar(t.Context(), server.URL, "", "", "/fixture/tasks/"); err != nil || removed || deletes.Load() != 1 {
+		t.Fatalf("a stale listing did not stop removal: %v (%v), deletes=%d", removed, err, deletes.Load())
+	}
+}
+
+func TestCollectionMissingRequiresExplicitNotFound(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusMultiStatus} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+		missing, err := CollectionMissing(t.Context(), s.URL, "", "", "/fixture/tasks/")
+		s.Close()
+		if missing != (status == http.StatusNotFound) || (err != nil) != (status == http.StatusForbidden) {
+			t.Fatalf("HTTP %d classified as missing=%v (%v)", status, missing, err)
+		}
+	}
+}
+
 func TestUpdateCalendarRejectsFailedStandardPropstat(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
