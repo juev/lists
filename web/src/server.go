@@ -20,6 +20,17 @@ import (
 // attachmentLimitMiB is the unit of LISTS_MAX_FILE_MB and LISTS_MAX_TASK_MB.
 const attachmentLimitMiB uint64 = 1024 * 1024
 
+// The standalone server bounds every exchange with these. An upload is the one
+// streaming path: it may outlive a single window while the body keeps arriving,
+// and serveUpload re-arms the read and write deadlines per accepted piece and
+// for its reply. A sender that stops making progress still waits no longer than
+// the same read window, so the bound is kept rather than removed.
+const (
+	serverReadTimeout  = 10 * time.Second
+	serverWriteTimeout = 15 * time.Second
+	serverIdleTimeout  = 60 * time.Second
+)
+
 // attachmentLimitsFromEnvironment reads the standalone server's attachment
 // limits the way lists-web's megabytes() does: an unset, empty or unreadable
 // value keeps the Rust default, zero means no limit, and megabytes that would
@@ -70,7 +81,7 @@ func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password 
 		return err
 	}
 	srv := &http.Server{Handler: webRoutes("development", db, dir, password, secure, limits), ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+		ReadTimeout: serverReadTimeout, WriteTimeout: serverWriteTimeout, IdleTimeout: serverIdleTimeout}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 	fmt.Printf("lists-web: http://%s\n", listener.Addr())

@@ -94,6 +94,20 @@ func serveUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string,
 	if name == "" {
 		name = "file"
 	}
+	// The server's read and write deadlines bound the whole exchange for
+	// ordinary requests, but an upload is a stream: a body that keeps arriving
+	// may outlive either window. The read deadline is re-armed before each
+	// piece in saveUploadBody and the write deadline before the body, before
+	// publication and before the reply. A writer that cannot set deadlines
+	// reports http.ErrNotSupported; it keeps whatever bound its server or test
+	// already gave the connection, and the request proceeds. Any other setter
+	// failure is a setup failure: the upload stops before the next read or
+	// before publication rather than running without the bound.
+	controller := http.NewResponseController(w)
+	if err := setUploadWriteDeadline(controller); err != nil {
+		apiError(w, http.StatusInternalServerError, "could not store attachment")
+		return
+	}
 	tmpDir, err := os.MkdirTemp("", "lists-upload-")
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, "could not store attachment")
@@ -102,7 +116,16 @@ func serveUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string,
 	defer os.RemoveAll(tmpDir)
 	tmp := filepath.Join(tmpDir, "upload")
 	// R140: the body goes to the disk as it arrives; only the limit can stop it.
-	if err := saveUploadBody(r, tmp, limits.MaxFile); err != nil {
+	err = saveUploadBody(controller, r, tmp, limits.MaxFile)
+	// The reply starts now, whatever the body took; the server's write window
+	// is measured from this point rather than from the start of the request.
+	// A write deadline that cannot be re-armed here is a setup failure: the
+	// upload returns before publication, so no blob, row or undo entry exists.
+	if writeErr := setUploadWriteDeadline(controller); writeErr != nil {
+		apiError(w, http.StatusInternalServerError, "could not store attachment")
+		return
+	}
+	if err != nil {
 		var tooLarge attachmentTooLargeError
 		var read uploadReadError
 		switch {
@@ -132,12 +155,45 @@ func serveUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string,
 		}
 		return
 	}
+	// Publication can take its own time; the reply still gets a full window.
+	// The upload is already committed here, so a failure to re-arm the write
+	// deadline cannot undo it or turn it into a failure: the reply uses the
+	// bound the connection already has and the committed rows stay as they are.
+	_ = setUploadWriteDeadline(controller)
 	apiJSON(w, http.StatusOK, added)
 }
 
+// setUploadReadDeadline re-arms the connection's read deadline before a body
+// read. http.ErrNotSupported means the writer cannot control deadlines at all;
+// that is not an upload failure, because the bound its server or test already
+// put on the connection is still in force and re-arming only ever extends it.
+// Any other error means the bound cannot be renewed, so the caller stops
+// before the next read instead of reading without one.
+func setUploadReadDeadline(controller *http.ResponseController) error {
+	if err := controller.SetReadDeadline(time.Now().Add(serverReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
+// setUploadWriteDeadline re-arms the connection's write deadline. It follows
+// the same ErrNotSupported rule as setUploadReadDeadline.
+func setUploadWriteDeadline(controller *http.ResponseController) error {
+	if err := controller.SetWriteDeadline(time.Now().Add(serverWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
 // saveUploadBody writes the request body to path in pieces, so the file is
-// never held in memory whole. Zero as the limit means no limit.
-func saveUploadBody(r *http.Request, path string, limit uint64) error {
+// never held in memory whole. Zero as the limit means no limit. Each read is
+// given a fresh serverReadTimeout window on the connection: a body that keeps
+// arriving is not cut by the server's single-request ReadTimeout, while a
+// sender that stops making progress fails that read and is released. A
+// deadline that cannot be set stops the copy before the next read. The
+// canonical http.NoBody is already at EOF and takes no read deadline; every
+// other body, zero-length streams included, still gets one per read.
+func saveUploadBody(controller *http.ResponseController, r *http.Request, path string, limit uint64) error {
 	if limit != 0 && r.ContentLength > 0 && uint64(r.ContentLength) > limit {
 		return attachmentTooLargeError{"this server takes smaller files"}
 	}
@@ -149,6 +205,15 @@ func saveUploadBody(r *http.Request, path string, limit uint64) error {
 	buffer := make([]byte, 64*1024)
 	var size uint64
 	for {
+		// http.NoBody is already at EOF: there is no read to bound, and a
+		// deadline set after the body ended can fail on a real connection.
+		// Only the canonical sentinel is exempt; ContentLength is not used
+		// to classify other bodies.
+		if r.Body != http.NoBody {
+			if err := setUploadReadDeadline(controller); err != nil {
+				return err
+			}
+		}
 		read, err := r.Body.Read(buffer)
 		if read > 0 {
 			size += uint64(read)
