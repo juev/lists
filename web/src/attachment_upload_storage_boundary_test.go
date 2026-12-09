@@ -79,7 +79,7 @@ func TestFreshPublishIsWithdrawnOnCancellationBeforeCommit(t *testing.T) {
 	}
 	withdraw := func() { withdrawFreshBlob(blobs, digest, created, linked) }
 
-	if err := finishAttachmentCommit(ctx, rec, last, withdraw); !errors.Is(err, context.Canceled) {
+	if err := finishAttachmentCommit(ctx, rec, last, nil, withdraw); !errors.Is(err, context.Canceled) {
 		t.Fatalf("finishAttachmentCommit = %v, want context.Canceled", err)
 	}
 	if rec.commits != 0 {
@@ -120,7 +120,7 @@ func TestReplacedFreshPublishIsNotWithdrawnOnCancellation(t *testing.T) {
 	}
 	withdraw := func() { withdrawFreshBlob(blobs, digest, created, linked) }
 
-	if err := finishAttachmentCommit(ctx, rec, last, withdraw); !errors.Is(err, context.Canceled) {
+	if err := finishAttachmentCommit(ctx, rec, last, nil, withdraw); !errors.Is(err, context.Canceled) {
 		t.Fatalf("finishAttachmentCommit = %v, want context.Canceled", err)
 	}
 	if rec.commits != 0 {

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"io/fs"
 	"os"
 	"syscall"
 )
@@ -18,34 +17,26 @@ import (
 // non-blocking as well, so a special file that replaces the entry after the
 // check still cannot hang the upload; its fstat then fails the type check.
 // os.Root adds O_NOFOLLOW to the openat call, but a Root resolves in-root links
-// by design, so the effective no-follow guarantee is the Lstat plus comparison
-// of the opened descriptor with the checked entry: a swap to another type or
-// inode is refused, never adopted.
+// by design: a link placed at the name between the look and the open is
+// followed to its target. The descriptor therefore proves what was opened, not
+// what the name means now; openPinnedRegularWith checks the visible entry again
+// after the open.
+//
+// A regular entry that another legitimate writer withdraws and republishes
+// between the Lstat and the open is reported as errPinnedReplaced rather than
+// as a refusal: the name is in motion, not hostile, and the caller re-runs the
+// verification from the name instead of failing the upload (see
+// openVerifiedBlob). A link or a special file on either side is fs.ErrInvalid,
+// and a name that is gone is fs.ErrNotExist, as before.
 //
 // Residual scope: a rename that replaces the entry with a link to the very same
-// inode while the Lstat and the open are in flight is indistinguishable from
-// the regular entry. Mutating the private blobs directory concurrently is
-// administrative and outside the storage contract (see confirmBlobBinding).
+// inode after the late check and before the publish boundary is outside the
+// storage contract; the private blobs directory is only written by trusted
+// administration, and the publish re-checks the visible entry before adopting
+// it (see confirmBlobBinding and acceptExistingBlob). No portable operation
+// serializes arbitrary live namespace changes.
 func openPinnedRegular(blobs *os.Root, name string) (*os.File, error) {
-	entry, err := blobs.Lstat(name)
-	if err != nil {
-		return nil, err
-	}
-	if entry.Mode()&fs.ModeSymlink != 0 || !entry.Mode().IsRegular() {
-		return nil, fs.ErrInvalid
-	}
-	file, err := blobs.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
-	opened, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	if !opened.Mode().IsRegular() || !os.SameFile(entry, opened) {
-		_ = file.Close()
-		return nil, fs.ErrInvalid
-	}
-	return file, nil
+	return openPinnedRegularWith(blobs, name, func(name string) (*os.File, error) {
+		return blobs.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	})
 }

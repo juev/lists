@@ -118,7 +118,7 @@ func TestVerifyExistingBlobStopsOnCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := &cancelAfterContext{Context: context.Background(), allowed: 2}
-	err = verifyExistingBlob(ctx, blobs, digest, int64(len(body)))
+	_, err = verifyExistingBlob(ctx, blobs, digest, int64(len(body)))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("verifyExistingBlob = %v, want context.Canceled", err)
 	}
@@ -137,7 +137,7 @@ func TestFinishAttachmentCommitChecksAfterPublish(t *testing.T) {
 		published = true
 		cancel()
 		return nil
-	}, nil)
+	}, nil, nil)
 	if !published {
 		t.Fatal("publish step did not run")
 	}
@@ -149,7 +149,7 @@ func TestFinishAttachmentCommitChecksAfterPublish(t *testing.T) {
 	}
 
 	rec = &commitRecorder{}
-	if err := finishAttachmentCommit(context.Background(), rec, func() error { return fs.ErrInvalid }, nil); !errors.Is(err, fs.ErrInvalid) {
+	if err := finishAttachmentCommit(context.Background(), rec, func() error { return fs.ErrInvalid }, nil, nil); !errors.Is(err, fs.ErrInvalid) {
 		t.Fatalf("publish failure = %v, want fs.ErrInvalid", err)
 	}
 	if rec.commits != 0 {
@@ -157,7 +157,7 @@ func TestFinishAttachmentCommitChecksAfterPublish(t *testing.T) {
 	}
 
 	rec = &commitRecorder{}
-	if err := finishAttachmentCommit(context.Background(), rec, nil, nil); err != nil {
+	if err := finishAttachmentCommit(context.Background(), rec, nil, nil, nil); err != nil {
 		t.Fatalf("finishAttachmentCommit without publish: %v", err)
 	}
 	if rec.commits != 1 {

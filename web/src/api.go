@@ -26,7 +26,6 @@ import (
 
 const (
 	sessionCookie = "lists_session"
-	sessionTTL    = 30 * 24 * time.Hour
 	loginWindow   = time.Minute
 	loginLimit    = 5
 	loginClients  = 10000
@@ -34,7 +33,17 @@ const (
 	callMaxBody   = 64 * 1024 * 1024
 )
 
+// sessionTTL is how long a login lasts. It is a variable, not a constant,
+// because a test that exercises a session expiring while a request is in
+// flight pins a short lifetime; production reads the same value everywhere.
+var sessionTTL = 30 * 24 * time.Hour
+
 func apiJSON(w http.ResponseWriter, status int, value any) {
+	if reply, ok := w.(*replyValue); ok {
+		reply.status = status
+		reply.value = value
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -45,6 +54,32 @@ func apiJSON(w http.ResponseWriter, status int, value any) {
 
 func apiError(w http.ResponseWriter, status int, message string) {
 	apiJSON(w, status, map[string]string{"error": message})
+}
+
+// replyValue records a /api/call reply instead of encoding it, so the session
+// lock can be released before anything reaches the client. It holds the status
+// and the value, never the encoded response: the bytes are produced once, on
+// the real ResponseWriter, after the lock is free. A client that stops reading
+// therefore cannot hold the shared lock, and a large reply is not copied into
+// an intermediate buffer.
+type replyValue struct {
+	status int
+	value  any
+}
+
+func (r *replyValue) Header() http.Header { return http.Header{} }
+
+func (r *replyValue) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+}
+
+// Write is unreachable: apiJSON and apiError store the value instead of
+// encoding it. Returning an error makes an accidental direct write fail loudly
+// rather than silently dropping response bytes.
+func (r *replyValue) Write([]byte) (int, error) {
+	return 0, errors.New("reply is encoded after the session lock is released")
 }
 
 func requestTime(r *http.Request) time.Time {
@@ -190,7 +225,28 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool, li
 				apiError(w, 503, "task store unavailable")
 				return
 			}
-			serveUpload(w, r, db, dir, limits)
+			serveUpload(w, r, db, dir, limits, uploadHistory{
+				mu: &mu,
+				// Called with mu held before any publication and again after
+				// the upload's last filesystem step, immediately before its
+				// COMMIT. /api/call and /api/logout take the same lock, so a
+				// logout or an expiry cleanup cannot run between either check
+				// and the history entry the upload appends: a session that
+				// died while the body was still arriving leaves no attachment,
+				// restores no existing blob and leaves no unreachable history
+				// behind, and a login that expires while the publication is in
+				// flight is caught at the last boundary.
+				revalidate: func() error {
+					until, ok := sessions[cookie.Value]
+					if !ok || !time.Now().Before(until) {
+						delete(sessions, cookie.Value)
+						delete(history, cookie.Value)
+						return errUploadSessionGone
+					}
+					return nil
+				},
+				record: func(edits []taskEdit) { pushEdit(cookie.Value, edits) },
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/task":
 			if db == nil {
 				apiError(w, 503, "task store unavailable")
@@ -301,8 +357,23 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool, li
 				apiError(w, 400, "invalid operation")
 				return
 			}
+			// The reply value is deferred, not encoded, so the session lock is
+			// released before anything reaches the client, as it is for the
+			// body read above: an unbounded write must not hold other
+			// sessions out, and a large reply must not be copied into an
+			// intermediate buffer. The value is encoded on the real writer
+			// after the unlock, preserving the status and headers apiJSON and
+			// apiError set for every branch.
+			client, reply := w, &replyValue{}
+			w = reply
 			mu.Lock()
-			defer mu.Unlock()
+			defer func() {
+				mu.Unlock()
+				if reply.status == 0 {
+					reply.status = http.StatusOK
+				}
+				apiJSON(client, reply.status, reply.value)
+			}()
 			if !time.Now().Before(sessions[cookie.Value]) {
 				apiError(w, 401, "login required")
 				return
