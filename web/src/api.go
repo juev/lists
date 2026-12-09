@@ -185,6 +185,12 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				return
 			}
 			serveAttachment(w, r, db, dir)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/upload":
+			if db == nil {
+				apiError(w, 503, "task store unavailable")
+				return
+			}
+			serveUpload(w, r, db, dir)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/task":
 			if db == nil {
 				apiError(w, 503, "task store unavailable")

@@ -7,8 +7,40 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 )
+
+// Limits are the per-file and per-task attachment limits of this device.
+type Limits struct {
+	MaxFile uint64
+	MaxTask uint64
+}
+
+// Defaults of a device that has chosen no limits of its own (R140).
+const (
+	DefaultMaxFile uint64 = 512 * 1024 * 1024
+	DefaultMaxTask uint64 = 2 * 1024 * 1024 * 1024
+)
+
+// AttachmentLimits reads the limits from the store, falling back to the Rust
+// defaults for a device that has none. Zero means no limit.
+func AttachmentLimits(ctx context.Context, db *sql.DB) (Limits, error) {
+	var file, task string
+	if err := db.QueryRowContext(ctx, `SELECT
+		coalesce((SELECT value FROM meta WHERE key='max_file_bytes'), ''),
+		coalesce((SELECT value FROM meta WHERE key='max_task_bytes'), '')`).Scan(&file, &task); err != nil {
+		return Limits{}, err
+	}
+	limits := Limits{MaxFile: DefaultMaxFile, MaxTask: DefaultMaxTask}
+	if n, err := strconv.ParseUint(file, 10, 64); err == nil {
+		limits.MaxFile = n
+	}
+	if n, err := strconv.ParseUint(task, 10, 64); err == nil {
+		limits.MaxTask = n
+	}
+	return limits, nil
+}
 
 type Attachment struct {
 	ID      string `json:"id"`
@@ -36,16 +68,11 @@ func attachments(ctx context.Context, db taskQuerier, root *os.Root, task string
 		if err == nil {
 			info, err := root.Lstat(path)
 			file.Present = err == nil && info.Mode().IsRegular()
-			if file.Present && attachmentMIME(file.Name) == unknownAttachmentMIME {
+			if file.Present && AttachmentMIME(file.Name) == unknownAttachmentMIME {
 				file.Name, file.MIME = sniffAttachment(root, path, file.Name, file.MIME)
 			}
 		}
-		switch file.MIME {
-		case "image/png", "image/jpeg", "image/gif", "image/webp":
-			file.Preview = "image"
-		case "application/pdf":
-			file.Preview = "pdf"
-		}
+		file.Preview = attachmentPreview(file.MIME)
 		out = append(out, file)
 	}
 	return out, rows.Err()
@@ -61,10 +88,42 @@ func OpenAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, id str
 		return a, nil, fs.ErrInvalid
 	}
 	f, err := openBlob(root, path)
-	if err == nil && attachmentMIME(a.Name) == unknownAttachmentMIME {
+	if err == nil && AttachmentMIME(a.Name) == unknownAttachmentMIME {
 		a.Name, a.MIME = sniffAttachment(root, path, a.Name, a.MIME)
 	}
 	return a, f, err
+}
+
+// CommittedAttachment is the reply for an upload whose attachment row and blob
+// were just committed. It is built from the values the transaction wrote and
+// the bounded header read while the bytes were copied, so it never reads the
+// store back: a purge that lands after COMMIT cannot turn a successful upload
+// into a missing record.
+func CommittedAttachment(id, name string, size uint64, digest string, head []byte) Attachment {
+	file := Attachment{
+		ID:      id,
+		Name:    name,
+		MIME:    AttachmentMIME(name),
+		Size:    size,
+		Present: true,
+		digest:  digest,
+	}
+	if file.MIME == unknownAttachmentMIME {
+		file.Name, file.MIME = sniffName(file.Name, file.MIME, head)
+	}
+	file.Preview = attachmentPreview(file.MIME)
+	return file
+}
+
+// attachmentPreview names how the UI shows a type, or nothing.
+func attachmentPreview(mime string) string {
+	switch mime {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return "image"
+	case "application/pdf":
+		return "pdf"
+	}
+	return ""
 }
 
 func blobPath(digest string) (string, error) {
@@ -95,7 +154,8 @@ func openBlob(root *os.Root, path string) (*os.File, error) {
 
 const unknownAttachmentMIME = "application/octet-stream"
 
-func attachmentMIME(name string) string {
+// AttachmentMIME guesses the content type from the file name as the Rust core does.
+func AttachmentMIME(name string) string {
 	dot := strings.LastIndexByte(name, '.')
 	if dot < 0 {
 		return unknownAttachmentMIME
@@ -134,19 +194,26 @@ func sniffAttachment(root *os.Root, path, name, mime string) (string, string) {
 	defer file.Close()
 	var header [16]byte
 	n, _ := io.ReadFull(file, header[:])
-	head := string(header[:n])
-	brand := func(s string) bool { return len(head) >= 12 && head[4:12] == "ftyp"+s }
+	return sniffName(name, mime, header[:n])
+}
+
+// sniffName applies the Rust R85 content sniffing to a bounded header: a name
+// that tells no type is helped by the bytes and keeps its extension when it has
+// one, exactly as the Rust core does.
+func sniffName(name, mime string, head []byte) (string, string) {
+	headText := string(head)
+	brand := func(s string) bool { return len(head) >= 12 && string(head[4:12]) == "ftyp"+s }
 	var ext, kind string
 	switch {
-	case strings.HasPrefix(head, "\xff\xd8\xff"):
+	case strings.HasPrefix(headText, "\xff\xd8\xff"):
 		ext, kind = "jpg", "image/jpeg"
-	case strings.HasPrefix(head, "\x89PNG\r\n\x1a\n"):
+	case strings.HasPrefix(headText, "\x89PNG\r\n\x1a\n"):
 		ext, kind = "png", "image/png"
-	case strings.HasPrefix(head, "GIF87a"), strings.HasPrefix(head, "GIF89a"):
+	case strings.HasPrefix(headText, "GIF87a"), strings.HasPrefix(headText, "GIF89a"):
 		ext, kind = "gif", "image/gif"
-	case strings.HasPrefix(head, "%PDF-"):
+	case strings.HasPrefix(headText, "%PDF-"):
 		ext, kind = "pdf", "application/pdf"
-	case len(head) >= 12 && head[:4] == "RIFF" && head[8:12] == "WEBP":
+	case len(head) >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "WEBP":
 		ext, kind = "webp", "image/webp"
 	case brand("heic"), brand("heix"), brand("mif1"), brand("msf1"):
 		ext, kind = "heic", "image/heic"
