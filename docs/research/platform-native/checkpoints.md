@@ -91,3 +91,143 @@ builds nor the default branch should switch to the replacement before parity.
   blob publication after the SQL mutations, just before the commit. Retain
   complete bytes on an uncertain commit and keep Rust-writer interoperability
   and actual container-volume filesystem checks separate.
+
+## Independent review at base `82feb4e4a4fb2987998d2d0cf55d1344e1eed16b`
+
+- Go candidate `326e9c78ec0ab90d87c40a7dd2c3e320d85d9f08`: parent replayed
+  112 test cases/subtests with both Rust oracles, no skips; vet and build passed.
+  Review confirmed the statement-rollback ordering, but rejected the candidate:
+  a linked `blobs/` directory escapes storage; response readback after commit
+  can report a false 404 after concurrent purge. Web parity also requires
+  upload Undo, configured limits, the real server's bounded streaming contract
+  and write-token authorization. Next: repair the two storage issues and
+  re-review before sequencing the remaining web contract work.
+- Android candidate `c0124e36429005bde3cc7535089d83670be1d7cb`: reviewer verified
+  two executed Robolectric tests from prepared-environment reports; rejected
+  the script as evidence on a clean checkout (undeclared generated bindings,
+  host-specific prerequisites, stale/unchecked reports and unbound input
+  provenance). Next: use the repository's build preparation, exercise fresh
+  reports with fail-closed validation, and independently reproduce a synthetic
+  legacy-store upgrade control. This is still separate from app update and
+  Android Keystore testing on a device.
+- [CI 48387611480](https://github.com/juev/lists/actions/runs/48387611480)
+  on `82feb4e`: Android, Core/web and Docker passed. macOS was cancelled without
+  acquiring a runner and executed no steps. No release path changed.
+
+## Repair candidates under independent review
+
+- Go `1ce6742c5ebb71953732635ebae6ce719ab1e217`: the parent verified the exact
+  scoped tree and replayed 114 tests/subtests with both Rust oracles, without
+  test skips. All previous cases remain, plus confinement and the
+  successful-response-after-purge checks. Vet and Go build passed. The pending
+  detailed review and the remaining HTTP parity criteria still gate publication.
+- Android `002d9abbb8464b8bae4f4ff295ce6f7004e12da7`: replaces the rejected,
+  unpublished runner with a reproduction using the existing build preparation
+  and fresh test reports. The parent started a clean-source acceptance run;
+  no old-store migration, device, or Keystore result is claimed.
+
+### Independent repair review (scope only; no publication)
+
+- Go `1ce6742c5ebb71953732635ebae6ce719ab1e217`: the post-commit response fix
+  and retention of all earlier test cases were confirmed. Review rejected
+  changing `blobs/` path resolution across operations and reusing a corrupt
+  existing digest file. Next: pin the directory and require a byte-identical
+  digest target or refuse safely, with focused checks before re-review.
+- Android `002d9abbb8464b8bae4f4ff295ce6f7004e12da7`: review found the commands
+  could continue past a failed build/test, and the XML validator could accept
+  malformed or contradictory reports. It also found two overstatements about
+  generated files and the schema-999 control. Next: make the commands and
+  expected-report check fail closed; retain the clean-source run separately.
+
+### Parent acceptance runs; review pending
+
+- Go `6dca49d3a2bdc071a242ea2ff7607d6ccde48d6d`: 117 cases/subtests passed
+  with both Rust oracles, zero skips; vet and build passed. No previous tests
+  disappeared. The candidate is local; scoped storage review is pending.
+- Android `5fe57468641b0092801289bdc491ed91f46c97e8`: from isolated extracted
+  source with unchanged executable inputs, the parent generated bindings and
+  native libraries and observed Gradle execute both focused tests. The revised
+  README validator accepted both fresh reports, with no skips, failures or
+  errors. Initial preparation failed before Gradle because an overridden
+  `CARGO_TARGET_DIR` conflicts with `build-android.sh`'s literal lookup;
+  the retry used the default target directory. This is host/Robolectric
+  evidence, not legacy-schema migration or on-device acceptance.
+
+### Scoped re-review: both candidates held
+
+- Go `6dca49d3a2bdc071a242ea2ff7607d6ccde48d6d`: the independent reviewer
+  confirmed the prior rollback and successful-response fixes, but found that
+  a replaced blob directory can leave committed content unreachable, a digest
+  symlink can be accepted, a FIFO can block verification, and cancellation
+  during verification can still commit. Next: close these storage cases and
+  rerun the existing gate. The signed candidate is local only.
+- Android `5fe57468641b0092801289bdc491ed91f46c97e8`: the clean-source test
+  results stand (two executed tests, zero skips/errors), but the documentation
+  must reject reports without a direct expected testcase and distinguish
+  binding compilation, packaged native libraries and Gradle prerequisites.
+  Next: verify the narrow documentation repair against the actual reports
+  and malformed fixtures, then continue to the legacy-store upgrade gate.
+
+### Re-review of the storage and Android verification candidates
+
+- Go `28215ee1f4c518038f966dd027201646f490542e`, based on `6dca49d`: the
+  parent ran 123 cases/subtests with both Rust oracles, no skips and no lost
+  cases; vet and build passed. Review still requires a final directory check
+  on the referenced-digest path, cleanup when cancellation is known to have
+  preceded `COMMIT`, and build constraints for the FIFO-specific tests.
+- Android `029fda816f0a5ca24f22145ab48d74ef048238fc`, based on `82feb4e`: the
+  parent and reviewer accepted two actual fresh reports and rejected nested
+  controls. Remaining README changes concern the exported Android SDK path,
+  Gradle versus native build prerequisites and effective Cargo output config.
+- Next: close the bounded repairs independently. Separately reproduce
+  the legacy Rust/Kotlin schema behavior; the device, Keystore, mixed-client
+  and artifact gates remain open.
+
+### Kotlin legacy-store baseline reproduced at `82feb4e4a4fb2987998d2d0cf55d1344e1eed16b`
+
+Synthetic stores created by Lists v0.2.0 (schema/derived `1/4`) and v0.4.0
+(`2/4`) were copied for each subject. Current Rust updated both to `2/5`;
+only `1/4` created a backup before migration. Backup restoration was not
+exercised. The parent reran the four focused Robolectric cases: four passed,
+zero skips/errors. Kotlin refused the two legacy versions but both output
+copies contained a new `android_metadata` table. The flag controls left that
+table absent; the current-schema rename control passed.
+
+Next: make unsupported-store refusal non-mutating, before implementing a
+migration. This is a host/Robolectric result, not the APK upgrade, Android
+Keystore or on-device SQLite gate.
+
+### Go attachment storage sub-gate accepted; HTTP parity pending
+
+- Base `6dca49d3a2bdc071a242ea2ff7607d6ccde48d6d`; independently reviewed
+  tree `c796105cd4c2436edd1ce865d4dc271ba10be838`; signed local commit
+  `4269660b1c8cef8a2ee533568e9bdb73e307b2a6`. The parent ran 126 Go cases and
+  subtests with both Rust oracles, with no skips or lost cases, plus vet and
+  build. The review found no storage-sub-gate blockers. This does not cover
+  concurrent Rust writes, production volume support or a real ambiguous I/O
+  failure. No Go upload implementation has been pushed to the draft yet.
+- Next Go slice: configured file and task limits on a standalone server, then
+  Undo, HTTP streaming and write-token authorization. Do not count storage
+  acceptance as endpoint parity.
+- Android README `74fc1837a35f13ba2eee16c57dab2e85976e86f3`: executable blocks
+  are unchanged and both fresh reports passed. The remaining review is
+  wording only (JDK discovery and effective Cargo artifact paths). The
+  Kotlin non-mutating refusal slice continues independently.
+
+### Android reproduction accepted; Go limit repair held
+
+- Android reproduction tree `0603f63dc095e80ff291751413a23ab83e6049ae`,
+  base `82feb4e4a4fb2987998d2d0cf55d1344e1eed16b`: read-only review passed.
+  The parent verified byte-identical command/validator blocks and reran the
+  validator on both fresh reports from the isolated build (two executed tests,
+  no skips or failures). File: [Android storage reproduction](android-baseline/README.md).
+  This documents the baseline, not legacy upgrade, device or Keystore parity.
+- Go limits `47a6bf9c80f75d9503a9ba34bd2bbd866870a8c5`, base `4269660`: the
+  parent ran 136 Go cases/subtests with both Rust oracles, no skips or lost
+  cases; vet and build passed. Independent review found two blockers:
+  upload limits can be altered by another process after startup, and starting
+  on an unsupported schema can write limit metadata before refusing it.
+  Next: pin process limits and verify schema/atomicity before configuration
+  writes; exercise both with real processes before another review.
+- Kotlin refusal candidate `dd95d8dc8cce7aa586fac317d3353e82fc93a9ef` is on
+  separate review and its six-case acceptance run is in progress.
