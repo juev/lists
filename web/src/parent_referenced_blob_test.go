@@ -36,7 +36,7 @@ func TestFailedUploadPreservesBlobReferencedByAnotherAttachment(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	got := goUpload(t, web, loginUploadWeb(t, web), other, "example.pdf", strings.NewReader(uploadPDF), int64(len(uploadPDF)))
 	if got.Code != http.StatusInternalServerError {
 		t.Fatalf("Go failed-write status: %d", got.Code)

@@ -23,23 +23,45 @@ const (
 	DefaultMaxTask uint64 = 2 * 1024 * 1024 * 1024
 )
 
-// AttachmentLimits reads the limits from the store, falling back to the Rust
-// defaults for a device that has none. Zero means no limit.
-func AttachmentLimits(ctx context.Context, db *sql.DB) (Limits, error) {
-	var file, task string
-	if err := db.QueryRowContext(ctx, `SELECT
-		coalesce((SELECT value FROM meta WHERE key='max_file_bytes'), ''),
-		coalesce((SELECT value FROM meta WHERE key='max_task_bytes'), '')`).Scan(&file, &task); err != nil {
-		return Limits{}, err
+// errUnsupportedSchema refuses a store of another schema; the limits are then
+// left as they were.
+var errUnsupportedSchema = errors.New("unsupported data schema")
+
+// SetAttachmentLimits writes the limits to the store, replacing what the device
+// held before, exactly as the Rust `set_attachment_limits` does. Zero means no
+// limit and is stored as such. Both keys are written in one immediate
+// transaction, but only for a store of the schema this server writes, the same
+// contract task writes check; anything else is refused before a row is touched
+// and both keys keep their values.
+func SetAttachmentLimits(ctx context.Context, db *sql.DB, limits Limits) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	limits := Limits{MaxFile: DefaultMaxFile, MaxTask: DefaultMaxTask}
-	if n, err := strconv.ParseUint(file, 10, 64); err == nil {
-		limits.MaxFile = n
+	defer tx.Rollback()
+	var schema, derived string
+	if err := tx.QueryRowContext(ctx, `SELECT
+		coalesce((SELECT value FROM meta WHERE key='schema_version'), ''),
+		coalesce((SELECT value FROM meta WHERE key='derived_version'), '')`).Scan(&schema, &derived); err != nil {
+		return err
 	}
-	if n, err := strconv.ParseUint(task, 10, 64); err == nil {
-		limits.MaxTask = n
+	if schema != "2" || derived != "5" {
+		return errUnsupportedSchema
 	}
-	return limits, nil
+	for _, entry := range []struct {
+		key   string
+		value uint64
+	}{
+		{"max_file_bytes", limits.MaxFile},
+		{"max_task_bytes", limits.MaxTask},
+	} {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+			entry.key, strconv.FormatUint(entry.value, 10)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 type Attachment struct {

@@ -55,7 +55,7 @@ func TestFreshUploadPublishesOnlyAfterItsLastStatement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	got := goUpload(t, web, loginUploadWeb(t, web), task, "example.pdf", bytes.NewReader(body), int64(len(body)))
 	if got.Code != http.StatusInternalServerError {
 		t.Fatalf("upload with statement rollback: HTTP %d %s", got.Code, got.Body.String())

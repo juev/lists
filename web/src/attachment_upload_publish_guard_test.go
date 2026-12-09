@@ -29,7 +29,7 @@ func TestAttachmentUploadRefusesInRootSymlinkDigest(t *testing.T) {
 	temp := t.TempDir()
 	t.Setenv("TMPDIR", temp)
 	task := seedUploadTask(t, cli, dir, "in-root symlink digest target")
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 
 	body := []byte(uploadPDF + "in-root symlink probe")

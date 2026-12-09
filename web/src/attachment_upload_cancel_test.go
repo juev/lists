@@ -215,7 +215,7 @@ func TestCancelledUploadOwnsTransactionLifetime(t *testing.T) {
 		})
 	})
 	cancelOnAttachment(t, db, task)
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 
 	const rounds = 20
@@ -281,7 +281,7 @@ func TestCancelledUploadKeepsConcurrentWriterBlob(t *testing.T) {
 		})
 	})
 	cancelOnAttachment(t, db, failing)
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 
 	upload := func(ctx context.Context, task string, body []byte) *httptest.ResponseRecorder {
@@ -361,7 +361,7 @@ func TestFailedCommitKeepsPublishedBlob(t *testing.T) {
 		c.CommitHook(func() bool { return !abortCommit.Load() })
 		return nil
 	})
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 
 	body := []byte(uploadPDF + "failed commit")

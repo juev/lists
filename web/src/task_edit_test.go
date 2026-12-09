@@ -13,7 +13,7 @@ import (
 func TestTaskEditsUndoPerSession(t *testing.T) {
 	db, _, dir, id := taskStore(t)
 	ctx, base := rustTaskServer(t, dir)
-	goWeb := webRoutes("test", db, dir, "fixture-only", false)
+	goWeb := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	login := func() *http.Cookie {
 		t.Helper()
 		w := httptest.NewRecorder()

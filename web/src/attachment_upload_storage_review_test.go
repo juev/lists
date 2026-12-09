@@ -62,7 +62,7 @@ func TestAttachmentUploadRefusesLinkedBlobPaths(t *testing.T) {
 	temp := t.TempDir()
 	t.Setenv("TMPDIR", temp)
 	task := seedUploadTask(t, cli, dir, "linked blobs target")
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 
 	body := []byte(uploadPDF)
@@ -181,7 +181,7 @@ func TestAttachmentUploadReplySurvivesPurgeAfterCommit(t *testing.T) {
 	afterCommitHook.Store(&hook)
 	t.Cleanup(func() { afterCommitHook.Store(nil) })
 
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	got := goUpload(t, web, loginUploadWeb(t, web), task, "scan", bytes.NewReader(body), int64(len(body)))
 	if purgeErr != nil {
 		t.Fatalf("purge at the commit seam: %v", purgeErr)
@@ -237,7 +237,7 @@ func TestAttachmentUploadRefusesSameSizeCorruptedBlob(t *testing.T) {
 	temp := t.TempDir()
 	t.Setenv("TMPDIR", temp)
 	task := seedUploadTask(t, cli, dir, "corrupted digest target")
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 
 	body := []byte(uploadPDF + "corruption fixture body")

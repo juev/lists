@@ -55,7 +55,7 @@ func requestTime(r *http.Request) time.Time {
 	return now
 }
 
-func webRoutes(version string, db *sql.DB, dir, password string, secure bool) http.Handler {
+func webRoutes(version string, db *sql.DB, dir, password string, secure bool, limits store.Limits) http.Handler {
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
@@ -190,7 +190,7 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool) ht
 				apiError(w, 503, "task store unavailable")
 				return
 			}
-			serveUpload(w, r, db, dir)
+			serveUpload(w, r, db, dir, limits)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/task":
 			if db == nil {
 				apiError(w, 503, "task store unavailable")

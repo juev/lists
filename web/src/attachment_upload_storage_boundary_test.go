@@ -163,7 +163,7 @@ func TestReferencedUploadChecksBindingAfterWrites(t *testing.T) {
 
 	// The first upload publishes the digest and its row, so the second upload
 	// sees the digest as already referenced.
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 	first := goUpload(t, web, cookie, task, "example.pdf", bytes.NewReader(body), int64(len(body)))
 	if first.Code != http.StatusOK {

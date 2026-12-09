@@ -115,7 +115,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 	done := saveFilter(map[string]any{"status": "done", "tags": []string{"тег"}})
 	priority := saveFilter(map[string]any{"min_priority": "high", "tags": []string{"тег"}})
 
-	goWeb := webRoutes("test", db, dir, "fixture-only", false)
+	goWeb := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	login := httptest.NewRecorder()
 	goWeb.ServeHTTP(login, httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"fixture-only"}`)))
 	res := login.Result()

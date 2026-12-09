@@ -9,10 +9,43 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/juev/lists/web/internal/store"
 )
+
+// attachmentLimitMiB is the unit of LISTS_MAX_FILE_MB and LISTS_MAX_TASK_MB.
+const attachmentLimitMiB uint64 = 1024 * 1024
+
+// attachmentLimitsFromEnvironment reads the standalone server's attachment
+// limits the way lists-web's megabytes() does: an unset, empty or unreadable
+// value keeps the Rust default, zero means no limit, and megabytes that would
+// overflow bytes saturate at the largest u64 as Rust's saturating_mul does.
+func attachmentLimitsFromEnvironment() store.Limits {
+	return store.Limits{
+		MaxFile: attachmentLimitFromEnvironment("LISTS_MAX_FILE_MB", store.DefaultMaxFile),
+		MaxTask: attachmentLimitFromEnvironment("LISTS_MAX_TASK_MB", store.DefaultMaxTask),
+	}
+}
+
+func attachmentLimitFromEnvironment(name string, fallback uint64) uint64 {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	// Rust's u64 parser accepts a leading plus sign; strconv.ParseUint does not.
+	megabytes, err := strconv.ParseUint(strings.TrimPrefix(value, "+"), 10, 64)
+	if err != nil {
+		return fallback
+	}
+	if megabytes > ^uint64(0)/attachmentLimitMiB {
+		return ^uint64(0)
+	}
+	return megabytes * attachmentLimitMiB
+}
 
 func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password string, secure bool) error {
 	defer listener.Close()
@@ -27,7 +60,16 @@ func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password 
 		return err
 	}
 	defer db.Close()
-	srv := &http.Server{Handler: webRoutes("development", db, dir, password, secure), ReadHeaderTimeout: 5 * time.Second,
+	// R140: the environment is the only place the standalone server takes its
+	// limits from, so a removed variable brings its default back, as lists-web
+	// does when it opens the store. The process then keeps this pair pinned,
+	// like Rust's Store does; a later write by another process never changes
+	// what this one enforces.
+	limits := attachmentLimitsFromEnvironment()
+	if err := store.SetAttachmentLimits(openCtx, db, limits); err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: webRoutes("development", db, dir, password, secure, limits), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()

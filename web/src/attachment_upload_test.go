@@ -21,6 +21,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/juev/lists/web/internal/store"
 )
 
 const uploadPDF = "%PDF-1.4\nfixture attachment body\n"
@@ -184,7 +186,7 @@ func TestAttachmentUploadMatchesRustAndReadsBack(t *testing.T) {
 	rustSniffTask := seedUploadTask(t, cli, dir, "Rust sniff target")
 	htmlTask := seedUploadTask(t, cli, dir, "Go html target")
 
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 	ctx, base := rustTaskServer(t, dir)
 
@@ -323,11 +325,10 @@ func TestAttachmentUploadHonorsRustLimits(t *testing.T) {
 	t.Setenv("TMPDIR", temp)
 	rustTask := seedUploadTask(t, cli, dir, "Rust limited target")
 
-	web := webRoutes("test", db, dir, "fixture-only", false)
-	cookie := loginUploadWeb(t, web)
 	// The Rust oracle declares the caps through its own environment, 1 MiB per
-	// file and per task; starting it writes those bytes into the shared meta,
-	// which is where the Go handler reads them from.
+	// file and per task; starting it writes those bytes into the shared meta.
+	// The Go handler is pinned to what the store holds when it starts, so it is
+	// built after those bytes are written.
 	ctx, base := rustUploadServer(t, dir, map[string]string{
 		"LISTS_MAX_FILE_MB": "1", "LISTS_MAX_TASK_MB": "1",
 	})
@@ -340,6 +341,9 @@ func TestAttachmentUploadHonorsRustLimits(t *testing.T) {
 	if limitFile != "1048576" || limitTask != "1048576" {
 		t.Fatalf("Rust-declared limits = %q/%q, want 1 MiB per file and task", limitFile, limitTask)
 	}
+	limits := store.Limits{MaxFile: 1 << 20, MaxTask: 1 << 20}
+	web := webRoutes("test", db, dir, "fixture-only", false, limits)
+	cookie := loginUploadWeb(t, web)
 	overBody := bytes.Repeat([]byte("a"), uploadLimitBytes+1)
 	exactBody := bytes.Repeat([]byte("a"), uploadLimitBytes)
 
@@ -479,7 +483,7 @@ func TestAttachmentUploadLeavesNothingAfterFailedTransaction(t *testing.T) {
 	db, _, dir, task := taskStore(t)
 	temp := t.TempDir()
 	t.Setenv("TMPDIR", temp)
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 	ctx, base := rustTaskServer(t, dir)
 
@@ -613,7 +617,7 @@ func TestFailedUploadKeepsBlobForConcurrentGoWriter(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), trigger); err != nil {
 		t.Fatal(err)
 	}
-	web := webRoutes("test", db, dir, "fixture-only", false)
+	web := webRoutes("test", db, dir, "fixture-only", false, fixtureLimits())
 	cookie := loginUploadWeb(t, web)
 
 	const rounds = 12

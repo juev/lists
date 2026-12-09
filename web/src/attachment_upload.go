@@ -42,12 +42,9 @@ const attachmentHeaderLen = 16
 
 // serveUpload is the Rust-compatible POST /api/upload: the request body is the
 // raw file, task and name come from the query, and the reply is the attachment.
-func serveUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string) {
-	limits, err := store.AttachmentLimits(r.Context(), db)
-	if err != nil {
-		apiError(w, http.StatusInternalServerError, "could not read attachment limits")
-		return
-	}
+// The limits are the pair the process pinned when it started, as Rust's Store
+// keeps them in memory.
+func serveUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string, limits store.Limits) {
 	q := r.URL.Query()
 	task := q.Get("task")
 	name := strings.NewReplacer("/", "_", "\\", "_").Replace(q.Get("name"))
