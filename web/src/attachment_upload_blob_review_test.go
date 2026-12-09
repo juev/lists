@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -76,7 +77,7 @@ func TestAttachmentBlobWritesStayInVettedDirectory(t *testing.T) {
 
 	// The visible binding no longer names the vetted directory: publishing the
 	// digest must fail closed, and the replacement must stay untouched.
-	if _, err := publishAttachmentBlob(root, blobs, digest, staged, size); err == nil {
+	if _, _, err := publishAttachmentBlob(context.Background(), root, blobs, digest, staged, size); err == nil {
 		t.Fatal("publish accepted a replaced blobs binding")
 	}
 	if entries := readDirNames(t, disposable); len(entries) != 0 {
@@ -143,7 +144,7 @@ func TestAttachmentPublishVerifiesExistingDigestBytes(t *testing.T) {
 	corrupted := append([]byte(nil), body...)
 	corrupted[len(corrupted)/2] ^= 0xff
 	writeBlob(digest, corrupted)
-	if _, err := publishAttachmentBlob(root, blobs, digest, staged, size); err == nil {
+	if _, _, err := publishAttachmentBlob(context.Background(), root, blobs, digest, staged, size); err == nil {
 		t.Fatal("publish deduplicated on a same-length corrupted blob")
 	}
 	if got := readBlob(digest); !bytes.Equal(got, corrupted) {
@@ -152,7 +153,7 @@ func TestAttachmentPublishVerifiesExistingDigestBytes(t *testing.T) {
 
 	// A different length is refused for the same reason.
 	writeBlob(digest, body[:len(body)-1])
-	if _, err := publishAttachmentBlob(root, blobs, digest, staged, size); err == nil {
+	if _, _, err := publishAttachmentBlob(context.Background(), root, blobs, digest, staged, size); err == nil {
 		t.Fatal("publish deduplicated on a truncated blob")
 	}
 	if got := readBlob(digest); !bytes.Equal(got, body[:len(body)-1]) {
@@ -165,7 +166,7 @@ func TestAttachmentPublishVerifiesExistingDigestBytes(t *testing.T) {
 	// The exact staged bytes deduplicate without touching the existing file
 	// and consume the staged copy.
 	writeBlob(digest, body)
-	created, err := publishAttachmentBlob(root, blobs, digest, staged, size)
+	created, _, err := publishAttachmentBlob(context.Background(), root, blobs, digest, staged, size)
 	if err != nil {
 		t.Fatalf("deduplicate the exact blob: %v", err)
 	}
