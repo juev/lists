@@ -20,7 +20,7 @@ updates:
       - /core
       - /web
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       crates:
         update-types:
