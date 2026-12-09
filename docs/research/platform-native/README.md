@@ -2,6 +2,7 @@
 
 Baseline: Lists 0.8.10 at `02c173cb7172b8305df801be4561aaf04470176b`.
 This work is separate from the shared Go experiments (#505 and #506/PR #507).
+See [migration checkpoints](checkpoints.md) for exact-source evidence and next steps.
 
 This is a production replacement (R167), not a feasibility branch. The existing
 Rust application is the compatibility oracle until the replacements pass.
