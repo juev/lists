@@ -804,6 +804,20 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 		switch {
 		case push != nil && r.Method == http.MethodGet && r.URL.Path == "/api/notifications/key":
 			apiJSON(w, 200, map[string]string{"key": push.publicKey()})
+		case push != nil && r.Method == http.MethodPost && r.URL.Path == "/api/notifications/test":
+			args, ok := tokenArgs(w, r)
+			if !ok {
+				return
+			}
+			mu.Lock()
+			status, message := checkLive(nil, cookie, tokenWrite)
+			mu.Unlock()
+			if status != 0 {
+				apiError(w, status, message)
+				return
+			}
+			endpoint, _ := tokenString(args["endpoint"])
+			push.testDelivery(w, r, endpoint)
 		case push != nil && r.Method == http.MethodPost &&
 			(r.URL.Path == "/api/notifications/subscribe" || r.URL.Path == "/api/notifications/unsubscribe"):
 			args, ok := tokenArgs(w, r) // The Rust notification and token routes share the small JSON limit.

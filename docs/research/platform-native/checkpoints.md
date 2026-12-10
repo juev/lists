@@ -40,6 +40,10 @@ builds nor the default branch should switch to the replacement before parity.
   volume. It checks endpoint replacement and confirms that invalid settings
   leave the stored registry unchanged. This check covers subscription
   storage; it does not send notifications.
+- `TestWebPushTestRouteSignsEncryptsAndRetiresGoneSubscription` verifies the
+  Go test-notification route. A local TLS receiver checks the VAPID signature,
+  audience and contact, then decrypts the message. A `410` removes the
+  subscription on disk. Scheduled delivery remains a separate check.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

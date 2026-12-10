@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // Use the browser's IANA zone in the scratch image as well.
 	"unicode/utf8"
@@ -42,15 +44,16 @@ type pushBrowser struct {
 }
 
 type pushRegistry struct {
-	root *os.Root
-	key  *ecdh.PrivateKey
-	// Access from a request holds the web session lock so logout and a
-	// subscription write cannot race after the body has been read.
+	root     *os.Root
+	key      *ecdh.PrivateKey
+	client   *http.Client
+	subject  string
+	mu       sync.Mutex
 	browsers []pushBrowser
 }
 
 func openPushRegistry(root *os.Root) (*pushRegistry, error) {
-	p := &pushRegistry{root: root}
+	p := &pushRegistry{root: root, client: webPushClient, subject: pushSubject()}
 	body, err := readPushFile(root, pushFile, pushFileLimit)
 	if err == nil {
 		var saved struct{ Browsers []map[string]json.RawMessage }
@@ -205,7 +208,7 @@ func (p *pushRegistry) publicKey() string {
 	return base64.RawURLEncoding.EncodeToString(p.key.PublicKey().Bytes())
 }
 
-func (p *pushRegistry) save(rows []pushBrowser) error {
+func (p *pushRegistry) saveLocked(rows []pushBrowser) error {
 	data, err := json.Marshal(map[string][]pushBrowser{"browsers": rows})
 	if err != nil {
 		return err
@@ -247,6 +250,8 @@ func (p *pushRegistry) subscribe(args map[string]json.RawMessage) (pushSettings,
 	if err != nil {
 		return pushSettings{}, err
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	endpoint := browser.Endpoint
 	rows := slices.Clone(p.browsers)
 	allDay := "09:00"
@@ -280,13 +285,15 @@ func (p *pushRegistry) subscribe(args map[string]json.RawMessage) (pushSettings,
 	} else {
 		rows = append(rows, browser)
 	}
-	return browser.pushSettings, p.save(rows)
+	return browser.pushSettings, p.saveLocked(rows)
 }
 
 func (p *pushRegistry) unsubscribe(endpoint string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	rows := slices.DeleteFunc(slices.Clone(p.browsers), func(row pushBrowser) bool { return row.Endpoint == endpoint })
 	if len(rows) == len(p.browsers) {
 		return false, nil
 	}
-	return true, p.save(rows)
+	return true, p.saveLocked(rows)
 }
