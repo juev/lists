@@ -39,6 +39,10 @@ var (
 	// expired before the upload reached the boundary where its history entry
 	// would be created. The upload commits nothing.
 	errUploadSessionGone = errors.New("upload session ended")
+	// errUploadTokenReadOnly ends an upload whose token was narrowed to read
+	// while the body was arriving. It is a scope refusal (403), not a lost
+	// credential (401): the token still exists and is valid for reads.
+	errUploadTokenReadOnly = errors.New("upload token may only read")
 	// errBlobNeedsReverify asks the upload to release the session lock and
 	// verify the digest name again. It means the name is no longer the file
 	// that was verified before the lock, or that it was absent then and
@@ -78,7 +82,9 @@ type uploadHistory struct {
 	// the last filesystem step, immediately before COMMIT. It returns
 	// errUploadSessionGone when the session that sent the upload no longer
 	// exists, so the upload rolls back instead of publishing for, or leaving an
-	// attachment no live session can undo.
+	// attachment no live session can undo. A token that still exists but was
+	// narrowed to read returns errUploadTokenReadOnly, which is answered with
+	// 403 rather than 401.
 	revalidate func() error
 	record     func([]taskEdit)
 }
@@ -144,6 +150,8 @@ func serveUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string,
 		switch {
 		case errors.Is(err, errUploadSessionGone):
 			apiError(w, http.StatusUnauthorized, "login required")
+		case errors.Is(err, errUploadTokenReadOnly):
+			apiError(w, http.StatusForbidden, "this token may only read")
 		case errors.Is(err, sql.ErrNoRows):
 			apiError(w, http.StatusNotFound, "not found: task "+task)
 		case errors.Is(err, errAttachmentSubtask), errors.Is(err, errAttachmentNotFile):

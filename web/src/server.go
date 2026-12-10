@@ -66,6 +66,12 @@ func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password 
 	}
 	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	// R150: a malformed api-tokens.json must stop the server rather than
+	// silently run with an empty list, as Tokens::open does in Rust.
+	tokens, err := openAPITokens(dir)
+	if err != nil {
+		return err
+	}
 	db, err := openExistingStore(openCtx, dir)
 	if err != nil {
 		return err
@@ -80,7 +86,7 @@ func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password 
 	if err := store.SetAttachmentLimits(openCtx, db, limits); err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: webRoutes("development", db, dir, password, secure, limits), ReadHeaderTimeout: 5 * time.Second,
+	srv := &http.Server{Handler: webRoutesWithTokens("development", db, dir, password, secure, limits, tokens, nil), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: serverReadTimeout, WriteTimeout: serverWriteTimeout, IdleTimeout: serverIdleTimeout}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
