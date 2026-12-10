@@ -7,7 +7,7 @@ The gate has exactly one input: ``<artifact dir>/replay-input.json``. It reads n
 else -- no checkout, no runtime directory, no environment variable -- so the same bytes
 and the same executable decide the hosted run and the downloaded artifact.
 
-The input is a bounded (<= 512 KiB) JSON document. It carries the facts a decision needs:
+The input is a bounded (<= 1 MiB) JSON document. It carries the facts a decision needs:
 
 * ``identity`` -- the seven values measured on the guest;
 * ``expected`` -- optional pins (api, abi, fingerprint, sqlite, head, base, pr_number);
@@ -21,7 +21,14 @@ The input is a bounded (<= 512 KiB) JSON document. It carries the facts a decisi
 * ``manifest`` + ``fixtures`` -- the generated fixture manifest and the fixture bytes, so
   the manifest is checked against the bytes rather than against a written-down hash;
 * ``markers`` -- the Activity lifecycle and build facts as structured fields;
+* ``launch`` + ``runner`` + ``marker_log`` -- for format 3 only: the per-launch id, the
+  runner's own ``complete`` status, and the exact marker bytes that status describes. A
+  document without them is a failure: one DONE is not a completed launch;
 * ``results`` + ``done`` -- the exact A-D result bytes and one unambiguous DONE fact.
+
+Format ``api26-probe-replay/2`` is still read so an already published artifact replays to
+the same verdict bytes, but it carries no launch identity or runner status and is therefore
+never accepted as PASS.
 
 Diagnostics (a logcat tail, the Activity state, the process list) are published next to
 the input but are never read here: a diagnostic truncation cannot change the verdict.
@@ -41,13 +48,28 @@ import re
 import sys
 from pathlib import Path
 
-FORMAT = "api26-probe-replay/2"
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import markers as markerlib  # the one framing/status implementation, shared with run.sh
+
+FORMAT = "api26-probe-replay/3"
+# The format a previously published artifact was written with. It is still replayable so
+# the recorded failure keeps its exact bytes, but it has no launch identity and no runner
+# status, so it can never become a PASS (see main): an unscoped document decides nothing
+# new, it only reproduces what it already said.
+LEGACY_FORMAT = "api26-probe-replay/2"
+FORMATS = (FORMAT, LEGACY_FORMAT)
 VERDICT_FORMAT = "api26-probe-verdict/1"
-INPUT_CAP = 512 * 1024
+# The collector and this gate share the 1 MiB cap; the exact bound is documented in
+# report.py (exact fixtures, sources, manifest, A-D maximum and bounded install log).
+INPUT_CAP = 1024 * 1024
 STAMP = re.compile(r"^([0-9a-f]{12})-([0-9a-f]{4})-([0-9a-f]{12})$")
 SIDECAR = re.compile(r"^lists\.sqlite-[a-z]+$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
+LAUNCH_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+DECIMAL = re.compile(r"^0$|^[1-9][0-9]*$")
 
 failures = []
 
@@ -180,6 +202,65 @@ def exact_snapshot(label, snapshot, expected, mode):
             fail(f"{label}: {name} mode {actual.get('mode')} != {mode}")
         if actual.get("type") != "file":
             fail(f"{label}: {name} is not a regular file (type {actual.get('type')!r})")
+
+
+def check_runner(doc, results_raw, done):
+    """A launch-scoped document must carry the runner's own successful status.
+
+    The authoritative input is the exact status bytes the runner wrote, carried in the
+    document as ``runner_status``. ``run.sh`` writes them only after it accepted one DONE
+    and read the complete, bounded marker log and results file; the collector and this gate
+    parse those same bytes with ``markers.parse_status``. The structured ``runner`` copy is
+    only cross-checked against them, never trusted on its own. A status that describes some
+    other read, or a collected file that changed after the status was written, is a failure.
+    A legacy document has no such field and is only replayed for its recorded failure.
+    """
+    launch = doc.get("launch")
+    if not isinstance(launch, str) or not LAUNCH_ID.fullmatch(launch):
+        fail("runner: the document has no valid launch id")
+        launch = ""
+    structured = doc.get("runner")
+    raw_value = doc.get("runner_status")
+    raw = blob_bytes(raw_value, "runner_status") if isinstance(raw_value, dict) else None
+    if raw is None:
+        if isinstance(structured, dict) and structured.get("status") != "complete":
+            fail(f"runner: the launch status is {structured.get('status')!r}, not 'complete'")
+        else:
+            fail("runner: the launch status is missing; one DONE is not a completed launch")
+        return
+    if len(raw) > markerlib.STATUS_MAX:
+        fail(f"runner: the launch status is {len(raw)} bytes, over the "
+             f"{markerlib.STATUS_MAX}-byte bound")
+        return
+    status, reason = markerlib.parse_status(raw)
+    if status is None:
+        fail(f"runner: {reason}")
+        return
+    if not isinstance(structured, dict):
+        fail("runner: the structured launch status is missing")
+    elif any(structured.get(name) != status.get(name) for name in markerlib.STATUS_FIELDS):
+        fail("runner: the structured launch status does not match the exact status bytes")
+    if not launch or status.get("launch") != launch:
+        fail("runner: the launch status names a different launch than the document")
+
+    marker_value = doc.get("marker_log")
+    marker = blob_bytes(marker_value, "marker_log") if isinstance(marker_value, dict) else None
+    if marker is None:
+        fail("runner: the authoritative marker log is missing")
+    else:
+        if int(status["markers_bytes"]) != len(marker):
+            fail("runner: markers_bytes does not describe the marker log")
+        if status["markers_sha256"] != sha256(marker):
+            fail("runner: markers_sha256 does not describe the marker log")
+
+    if results_raw is None:
+        return
+    if int(status["results_bytes"]) != len(results_raw):
+        fail("runner: results_bytes does not describe the results file")
+    if status["results_sha256"] != sha256(results_raw):
+        fail("runner: results_sha256 does not describe the results file")
+    if status.get("done_sha256") != (done or {}).get("sha256"):
+        fail("runner: done_sha256 is not the DONE digest of the results file")
 
 
 def evaluate(doc):
@@ -578,37 +659,82 @@ def evaluate(doc):
                 fail(f"fixtures: case {case} does not declare the contract modes")
 
     # ---------------------------------------------------------------- markers
-    markers = doc.get("markers")
-    if not isinstance(markers, dict):
+    # For a launch-scoped v3 document the exact marker bytes are authoritative: every
+    # scoped field and the DONE row are recomputed from them with the shared parser. The
+    # structured ``markers``/``done`` copies are only a redundant projection and must match;
+    # a document with a valid digest but no scoped DONE cannot borrow one from a copy. The
+    # legacy v2 document has no marker bytes and keeps its recorded structured failure.
+    launch = doc.get("launch") if isinstance(doc.get("launch"), str) else ""
+    authority = None
+    if doc.get("format") == FORMAT:
+        marker_value = doc.get("marker_log")
+        marker_bytes = (blob_bytes(marker_value, "marker_log")
+                        if isinstance(marker_value, dict) else None)
+        if marker_bytes is None:
+            fail("markers: the authoritative marker log is missing")
+        elif len(marker_bytes) > markerlib.MAX_BYTES:
+            fail(f"markers: the marker log is {len(marker_bytes)} bytes, over the "
+                 f"{markerlib.MAX_BYTES}-byte bound")
+            marker_bytes = None
+        if marker_bytes is not None:
+            authority = markerlib.parse(marker_bytes, launch)
+            if authority["done_rows"] != 1:
+                fail("markers: expected exactly one DONE for this launch, "
+                     f"found {authority['done_rows']}")
+            structured = doc.get("markers")
+            if structured != authority["markers"]:
+                fail("markers: the structured marker fields do not match the exact "
+                     "marker-log bytes")
+            auth_done = authority["done"]
+            structured_done = doc.get("done") if isinstance(doc.get("done"), dict) else None
+            if auth_done is None:
+                if structured_done is not None and structured_done.get("ok") is True:
+                    fail("markers: a structured DONE claims ok=true but the exact marker "
+                         "log has no DONE")
+            elif structured_done != auth_done:
+                fail("markers: the structured DONE does not match the exact marker-log bytes")
+    marker_facts = authority["markers"] if authority is not None else doc.get("markers")
+    if not isinstance(marker_facts, dict):
         fail("markers: is not an object; the Activity markers are missing")
-        markers = {}
-    if markers.get("on_create") is not True:
+        marker_facts = {}
+    if marker_facts.get("on_create") is not True:
         fail("markers: API26ACT_ACTIVITY onCreate is missing")
-    if markers.get("on_start") is not True:
+    if marker_facts.get("on_start") is not True:
         fail("markers: API26ACT_ACTIVITY onStart is missing")
-    marker_sdk = markers.get("sdk_int")
+    marker_sdk = marker_facts.get("sdk_int")
     if not isinstance(marker_sdk, str) or not marker_sdk:
         fail("markers: android_sdk_int is missing")
     elif marker_sdk != measured["sdk"]:
         fail(f"markers: the Activity logged SDK {marker_sdk}, the guest reported {measured['sdk']}")
-    marker_fingerprint = markers.get("fingerprint")
+    marker_fingerprint = marker_facts.get("fingerprint")
     if not isinstance(marker_fingerprint, str) or not marker_fingerprint:
         fail("markers: build_fingerprint is missing")
     elif marker_fingerprint != measured["fingerprint"]:
         fail("markers: the Activity's fingerprint is not the guest's getprop fingerprint")
-    files_dir = markers.get("files_dir")
+    files_dir = marker_facts.get("files_dir")
     if not isinstance(files_dir, str) or not re.search(
             r"^/data/(user/0|data)/org\.evsyukov\.lists\.probe/files", files_dir):
         fail("markers: the probe did not run in an app-private directory")
-    marker_sqlite = markers.get("sqlite")
+    marker_sqlite = marker_facts.get("sqlite")
     if not isinstance(marker_sqlite, str) or not marker_sqlite:
         fail("markers: sqlite_version is missing")
     elif marker_sqlite != measured["sqlite"]:
         fail("markers: the SQLite version in the Activity log is not the recorded one")
 
     # ---------------------------------------------------------------- results + DONE
+    # The 64 KiB results bound is a property of the launch-scoped v3 pipeline: run.sh,
+    # the collector and this gate all enforce it on the exact bytes of one launch. The
+    # legacy v2 format carries no launch and is replayed only so its recorded failure keeps
+    # its exact bytes, so the new bound is not applied to it: an old input over 64 KiB but
+    # under the shared 1 MiB input cap must keep the failure reasons it had, not gain a
+    # cap failure it never had. (A v2 document can never become PASS regardless.)
     results_raw = blob_bytes(doc.get("results"), "results")
-    done = doc.get("done")
+    if (doc.get("format") == FORMAT and results_raw is not None
+            and len(results_raw) > markerlib.RESULTS_MAX):
+        fail(f"results: the results file is {len(results_raw)} bytes, over the "
+             f"{markerlib.RESULTS_MAX}-byte bound")
+        results_raw = None
+    done = authority["done"] if authority is not None else doc.get("done")
     if not isinstance(done, dict):
         fail("markers: DONE is missing or not an object")
         done = {}
@@ -620,6 +746,11 @@ def evaluate(doc):
         fail("markers: DONE carries no results sha256")
     elif results_raw is not None and done_sha != sha256(results_raw):
         fail("runtime: the results bytes differ from the sha256 in DONE")
+
+    # A launch-scoped document must also prove the runner completed. The legacy format has
+    # no such field; it is only replayed for its recorded failure (see main), never accepted.
+    if doc.get("format") == FORMAT:
+        check_runner(doc, results_raw, done)
 
     # Parse one RESULT record per line. A malformed line or a non-UTF-8 byte in one
     # case's record is a bounded failure for that case only; the other three records
@@ -894,9 +1025,23 @@ def load(raw):
         return None, f"replay-input.json is not JSON: {type(exc).__name__}: {exc}"
     if not isinstance(document, dict):
         return None, f"replay-input.json root is {type(document).__name__}, not an object"
-    if document.get("format") != FORMAT:
-        return None, f"replay-input.json has no supported format {FORMAT!r}"
+    if document.get("format") not in FORMATS:
+        return None, (f"replay-input.json has no supported format "
+                      f"({FORMAT!r} or {LEGACY_FORMAT!r})")
     return document, None
+
+
+def legacy_reason(document):
+    """Why a legacy document can never be a PASS, or ``None`` for a current one.
+
+    The v2 format predates the launch id and the runner status: it cannot prove that the
+    bytes it carries belong to one completed launch, so it decides nothing new. It stays
+    readable only so an already published failure replays to the same verdict bytes.
+    """
+    if document.get("format") == LEGACY_FORMAT:
+        return ("legacy: api26-probe-replay/2 has no launch-scoped runner status; "
+                "such a document is replayed for its recorded failure only")
+    return None
 
 
 def summary_lines(document):
@@ -930,7 +1075,8 @@ def main():
         return 2
 
     document, problem = load(raw)
-    if problem:
+    if problem or document is None:
+        problem = problem or "replay-input.json could not be loaded"
         failures.append(problem)
         if not no_write:
             write_verdict(directory, "INPUT_INVALID", [])
@@ -941,6 +1087,14 @@ def main():
         evaluate(document)
     except Exception as exc:  # an internal error is a FAIL, never a bare traceback
         failures.append(f"gate: unexpected error {type(exc).__name__}: {exc}")
+
+    # A legacy document carries no launch identity and no runner status. It is replayed so
+    # its recorded failure keeps its exact bytes, but it can never be turned into a PASS:
+    # an unscoped input has no way to prove this launch completed.
+    if not failures:
+        reason = legacy_reason(document)
+        if reason:
+            fail(reason)
 
     verdict = "FAIL" if failures else "PASS"
     summary = summary_lines(document) if not failures else []

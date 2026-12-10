@@ -30,6 +30,7 @@ class ProbeActivity : Activity() {
     private val tag = "API26ACT_ACTIVITY"
     private val out = StringBuilder()
     private var started = false
+    private var launch = ""
     private val worker = Executors.newSingleThreadExecutor()
 
     private val noDelete = object : DatabaseErrorHandler {
@@ -39,7 +40,11 @@ class ProbeActivity : Activity() {
 
     private fun line(s: String) {
         out.append(s).append('\n')
-        Log.i(tag, s.lineSequence().joinToString(" "))
+        // The result file keeps its exact format; only the log line is tagged. That lets the
+        // collector select this launch's lines (and only its DONE) without a global
+        // `logcat -c`, which API 26 refuses.
+        val logged = if (launch.isEmpty()) s else "launch=$launch $s"
+        Log.i(tag, logged.lineSequence().joinToString(" "))
     }
 
     private fun encode(o: Any): String = o.toString()
@@ -543,12 +548,29 @@ class ProbeActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A unique per-launch id supplied by run.sh is required, not optional: it is the
+        // only thing that makes this launch's log lines distinguishable from an earlier
+        // launch in the same boot. Without a valid one the Activity refuses here -- before
+        // it logs a scoped line, starts the worker or creates the results file.
+        val requested = intent?.getStringExtra(LAUNCH_EXTRA)
+        if (requested == null || !requested.matches(LAUNCH_ID)) {
+            Log.i(tag, "API26ACT_ACTIVITY REFUSED: missing or invalid launch id")
+            finish()
+            return
+        }
+        launch = requested
         line("API26ACT_ACTIVITY onCreate pid=${Process.myPid()} uid=${Process.myUid()}" +
             " sdk=${Build.VERSION.SDK_INT} fingerprint=${Build.FINGERPRINT}")
     }
 
     override fun onStart() {
         super.onStart()
+        // Second gate: onCreate already finished an invalid launch, and a lifecycle that
+        // still reaches onStart must not start the worker or touch the results file.
+        if (launch.isEmpty()) {
+            finish()
+            return
+        }
         line("API26ACT_ACTIVITY onStart pid=${Process.myPid()} uid=${Process.myUid()}")
         if (started) return
         started = true
@@ -587,5 +609,10 @@ class ProbeActivity : Activity() {
                 runOnUiThread { finish() }
             }
         }
+    }
+
+    companion object {
+        private const val LAUNCH_EXTRA = "API26ACT_LAUNCH_ID"
+        private val LAUNCH_ID = Regex("[A-Za-z0-9._-]{1,64}")
     }
 }

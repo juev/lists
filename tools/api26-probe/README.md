@@ -65,29 +65,105 @@ keep the run short and treat the pinned variables as the reviewed marker.
 3. The probe APK is built (`cd android && ./gradlew -p ../tools/api26-probe :app:assembleDebug`),
    checked (`scripts/check-apk.sh`: package, the real `aapt2` SDK tags `minSdkVersion:'26'`
    and `targetSdkVersion:'36'`, no permissions, no instrumentation, assets exactly equal to
-   the generated manifest), installed, started with `am start` and polled for the
-   `API26ACT_ACTIVITY DONE` marker (`run.sh`). `run.sh` refuses a guest whose SDK is not 26
+   the generated manifest), installed, started with `am start` carrying a unique per-launch
+   id, and polled for the `API26ACT_ACTIVITY DONE` marker tagged with that id (`run.sh`).
+   API 26 refuses `logcat -c` (`failed to clear the 'main' log`), so the script does not
+   clear the global log. It takes a scoped tag snapshot before the start, refuses a launch
+   id already present in it, and accepts exactly one DONE carrying this launch's id whose
+   `ok=true` and whose `sha256` equals the pulled results file. A DONE left by an earlier
+   launch is ignored, never accepted. `run.sh` refuses a guest whose SDK is not 26
    or whose ABI is not x86_64; records the guest's SDK, release, build id, fingerprint,
    product, ABI and the SQLite version the Activity measured; asserts the `adb install`
    exit status and the `Success` line (the output is redirected, so a pipeline cannot mask
    it); resolves `pm path`; and pulls the installed `base.apk` to hash it. The check-apk
    receipt, the built file and the installed-on-guest file must all hash the same **before**
    `am start`, so the Activity only starts from the APK that `check-apk.sh` checked; a changed
-   file or an install of other bytes exits 6 and never launches it. On any exit a trap leaves
-   the bounded diagnosis (install log, logcat tail, Activity state, process list) and the full
-   A-D results file with its per-case snapshots when the Activity produced it.
+   file or an install of other bytes exits 6 and never launches it.
+
+   Before anything is installed, `run.sh` runs a fail-closed shell-protocol preflight on the
+   same serial and the same `adb`, because the results read below depends on it. The whole
+   phase — the initial `wait-for-device`, `adb features` and `adb shell -T` — shares **one**
+   monotonic `DIAG_TIMEOUT` budget: each call receives that one absolute deadline (so it
+   gets only the time that is left), and the budget covers the command, the drain of both
+   channels and the capture-file closes. Acceptance checks that monotonic clock again
+   **after** the byte and status comparisons, so a late comparison cannot reuse an earlier
+   "in time" flag and slow readiness cannot buy another full timeout.
+   `DIAG_TIMEOUT` (like `READ_TIMEOUT`) is validated as digits and read explicitly in base
+   10 before any arithmetic: `08` and `010` are decimal eight and ten, not an invalid octal
+   and an octal eight. `features` must list the negotiated feature `shell_v2`; the remote
+   command must return the fixed non-zero guest exit 42 with the stdout sentinel on stdout
+   alone and the stderr sentinel on stderr alone. Every channel of every preflight call
+   (readiness, feature list and both sentinel streams) is stored at most `PREFLIGHT_CAP+1`
+   bytes: the extra byte is the overflow witness, so a channel that returns even one byte
+   over `PREFLIGHT_CAP` is refused and is never read as a truncated capture. A missing
+   feature, a merged or swapped stream, a wrong exit status, capture failure (including
+   overflow or a failed close), or expiry exits 11 before install and leaves no status.
+   On capture refusal the helper signals only the adb group it started, even after both
+   pipes reached EOF; the leader stays unreaped through that decision. File I/O runs in a
+   separate worker that does not hold the runner's output pipes. At expiry the helper
+   signals the group and worker without waiting for the kernel to finish uninterruptible
+   I/O. The runner requires a successful helper exit and exactly one LF-terminated record
+   with the status and two bounded byte counts, checked against both stored file sizes on
+   every call. The sentinel files must also match their exact expected bytes. The raw
+   channels stay in `runtime/` and a compact line (`feature`, guest exit, both byte counts)
+   records what the image negotiated. The exit trap's diagnostic
+   reads are separate from this budget and never write evidence. Nothing local substitutes
+   for it: a mock can only reproduce a mock's channel and status behaviour.
+
+   The launch is decided in this order, and every exit is terminal. The wait is real
+   monotonic elapsed time (`/proc/uptime`), each poll is bounded by the budget that is
+   left and reads at most `cap+1` bytes before it searches for a DONE, and a successful
+   poll that returns at or after the deadline (including exactly on it) is late.
+   `DEADLINE_DONE` is normalised before any arithmetic on it: digits only, at most six of
+   them, then the value is read explicitly in base 10 and required to be at least one
+   second. A leading zero is decimal there, not octal, so `08` is the eight-second deadline
+   instead of a rejected octal number, and a zero or an over-long value is refused with
+   exit 2 before `adb` runs, so `DEADLINE_DONE * 100` cannot wrap into a deadline that has
+   already passed. The order is:
+
+   - deadline expiry (exit 8), including a DONE that arrived after the real deadline, or a
+     rejected marker (exit 3) stops the run; nothing read afterwards can complete it;
+   - the authoritative marker log and the results file are then read **once** each through
+     `cap+1` bytes. The results read is `adb shell -T` (no pty, shell protocol v2) so the
+     remote `run-as ... cat` exit status is the read's status; whether the API 26 image
+     actually negotiates shell v2 is a property of the guest that only the hosted run can
+     confirm, not a mock, and the preflight above is the measurement it takes. An over-bound
+     file is terminal (exit 10) and
+     its partial bytes are removed; a non-zero `adb` exit or an empty file is terminal
+     (exit 9), even when the bytes before the failure are complete. A failed read leaves no
+     status behind, so it can never be accepted as a completion;
+   - only after that accepted snapshot does the script write `runtime/runner-status.txt`
+     (`status=complete`, the launch id, `polled_seconds`, and the byte length plus sha256 of
+     both files). That file is the only thing that tells the collector the launch finished.
+
+   The EXIT trap is best effort and bounded: it writes diagnostics only — the full
+   threadtime log, the Activity state and the process list — and never the marker log, the
+   results file or the status, so it cannot change the runner's exit or the accepted bytes.
+   The Activity itself refuses a missing or invalid launch id in `onCreate`, before it logs a
+   scoped line, starts the worker or creates the results file, and `onStart` repeats that gate.
 
 ## One input, one committed validator
 
 `scripts/report.py` is the collector, not a second validator. It turns the run into **one**
-bounded document, `receipts/replay-input.json` (deterministic JSON, hard cap 512 KiB), and
+bounded document, `receipts/replay-input.json` (deterministic JSON, hard cap 1 MiB), and
 then invokes the committed `scripts/check-results.py` on that document. The gate reads
 nothing else: no checkout, no `runtime/` tree, no environment variable. The hosted run and
 a reviewer's downloaded artifact therefore use the same bytes and the same executable.
 
+The 1 MiB cap is sized from the exact hosted inputs, not guessed: the fixtures are four
+90,112-byte main files and two 16,512-byte WALs (393,472 bytes), the attested sources are
+115,758 bytes, base64 expands those to 524,640 and 154,360 bytes, and the generated
+manifest, the A–D result file, the bounded install log and the complete tag-scoped marker
+log (at most 64 KiB, one line per Activity event) stay well inside the remaining room. The
+serialized document is therefore under 800 KiB; 1 MiB carries every byte and leaves room
+for a grown fixture. A larger document is refused, never truncated. The marker log is read
+whole and refused when it exceeds its bound; it is never scanned as a prefix, because a
+prefix could hold one DONE while the tail holds a second.
+
 The document carries only the facts a decision needs:
 
-- `identity` — the seven values measured on the guest;
+- `identity` — the seven values measured on the guest; the SQLite version is the one the
+  Activity logged **in this launch**, not a second, unscoped pass over the buffer;
 - `expected` — optional pins (`api`, `abi`, `fingerprint`, `sqlite`, `head`, `base`,
   `pr_number`), copied from the workflow's configuration; a pin is enforced only when it is
   a non-empty string, and unset pins assert nothing;
@@ -103,17 +179,44 @@ The document carries only the facts a decision needs:
   trusted as a statement about the pinned commit made by `provenance.sh` in that checkout;
 - `manifest` + `fixtures` — the generated fixture manifest and the fixture bytes, so the
   manifest is checked against the actual bytes, not against a hash written into it;
+- `launch` + `runner` + `runner_status` + `marker_log` — the per-launch id, the runner's
+  own `status=complete` record as its exact bounded bytes (`runner_status`), the parsed
+  copy (`runner`), and the exact marker bytes that record attests, by length and sha256.
+  The gate parses `runner_status` with the same `markers.parse_status` the collector used
+  and refuses a status over 4096 bytes. The status is accepted only in the exact serialization
+  `run.sh` writes: the nine fields in their fixed order, one `key=value` per line separated
+  by LF, a trailing LF, and no empty line or other separator. A document without a complete
+  status, or with a status that does not describe the collected bytes, is a failure;
 - `markers` — `onCreate`/`onStart`, `android_sdk_int`, `build_fingerprint`, `files_dir`
-  and `sqlite_version` as structured fields;
-- `results` + `done` — the exact A-D result bytes and one DONE fact. There is one DONE
-  interpretation: an absent or duplicated DONE line leaves `done.ok` false, and the
-  declared digest must equal the digest of the result bytes. A missing DONE can never be
-  read as a pass.
+  and `sqlite_version` as structured fields, all parsed from launch-tagged lines only. For
+  format 3 the gate recomputes them and the DONE from the exact `marker_log` bytes (refusing
+  more than 64 KiB) and only cross-checks this projection, so a structured copy cannot
+  supply a field the bytes do not contain;
+- `results` + `done` — the exact A-D result bytes and one DONE fact. For format 3 the bytes
+  are bounded at 64 KiB, the same limit the runner and collector enforce; the legacy v2
+  format is not re-bounded by that new limit (only by the shared 1 MiB input cap) so its
+  published failure keeps its original reasons. There is one DONE interpretation: the
+  row is taken from the exact marker bytes, an absent or duplicated DONE line leaves the
+  row missing, and the declared digest must equal the digest of the result bytes. A missing
+  DONE can never be read as a pass.
+
+The input format is `api26-probe-replay/3`. The previous `api26-probe-replay/2` is still
+read so an already published artifact replays to the same verdict bytes, but it carries no
+launch identity and no runner status, so it is never accepted as `PASS`: an unscoped
+document can only reproduce the failure it already records.
+
+A line is this launch's only when it carries the logcat delimiter exactly once and the text
+after it matches one known message completely (`onCreate`, `onStart`, `DONE`, and the four
+identity lines). A second delimiter, extra text before or after the message, a longer id
+that merely starts with this one, or an untagged DONE is not this launch's evidence. The
+runner's acceptance (`scripts/markers.py --accept`), the collector and the gate use the same
+module, so there is one framing, not three.
 
 The gate verifies the guest identity (API 26 and x86_64, plus `fingerprint`/`sqlite` only
 when pinned), the three APK digests, the install result and the observed package version,
 the provenance and the recomputed source digests, the fixture manifest against the fixture
-bytes, the Activity markers, the DONE digest, the A/B/C accepted and D refused outcomes,
+bytes, the launch id and the runner status against the exact marker and results bytes, the
+Activity markers, the DONE digest, the A/B/C accepted and D refused outcomes,
 the exact task lists, the permission modes, the per-checkpoint snapshots and the title
 register. A malformed manifest entry or RESULT record is one bounded failure; the other
 cases are still judged. A malformed *document* is `INPUT_INVALID`, a parsed document with
@@ -133,7 +236,7 @@ descriptor, so the process exit and the packaged verdict belong to one invocatio
 pathname replaced afterwards is not what is read. Only after every published byte is final
 does it compute `REPORT-MANIFEST.sha256` over the
 exact inventory. It then re-lists the directory through the same descriptor, re-reads every
-file, and checks the exact allowlist, every per-file cap and the 1 MiB total.
+file, and checks the exact allowlist, every per-file cap and the 2 MiB total.
 `integrity: COMPLETE` and exit 0 mean those checks passed, **even when the probe verdict is
 FAIL** — a bounded, labeled failure is worth uploading. An over-cap replay input, an
 existing output, a failed write or a stale index prints `integrity: INCOMPLETE`, exits 1,

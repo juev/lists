@@ -17,14 +17,14 @@ Two phases, with a hard boundary between them:
 1. **Collect** the bounded facts this run produced -- the measured identity, the three
    APK digests, the install/package observations, the provenance attestation (with the
    exact source bytes it names), the generated fixture manifest and fixture bytes, the
-   Activity markers, the exact A-D bytes and one DONE fact -- into a single
-   ``receipts/replay-input.json``. The document is deterministic and capped at 512 KiB.
-   It is the *only* input the gate will read.
+   runner's own launch status, the complete launch-scoped marker log, the exact A-D bytes
+   and one DONE fact -- into a single ``receipts/replay-input.json``. The document is
+   deterministic and capped at 1 MiB. It is the *only* input the gate will read.
 2. **Decide and publish**: invoke the committed ``check-results.py`` on that directory
    (the same entrypoint a reviewer runs on a downloaded artifact), then write the
    human report and the bounded diagnostic tails, compute ``REPORT-MANIFEST.sha256``
    over the exact published inventory, and verify that inventory, every per-file cap,
-   the 1 MiB total and every digest on disk.
+   the 2 MiB total and every digest on disk.
 
 Integrity and verdict are separate. ``receipts/verdict.json`` is PASS/FAIL/
 INPUT_INVALID; the process exit status is 0 exactly when the *artifact* is complete and
@@ -51,11 +51,36 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import markers  # noqa: E402  (the one framing implementation, shared with run.sh)
+
 GATE = HERE / "check-results.py"
 PROBE = Path(os.environ.get("PROBE", "tools/api26-probe"))
-FORMAT = "api26-probe-replay/2"
-INPUT_CAP = 512 * 1024
-TOTAL_LIMIT = 1024 * 1024
+FORMAT = "api26-probe-replay/3"
+# The exact bound, not a round guess: the hosted fixtures are four 90,112-byte main files
+# and two 16,512-byte WALs (393,472 bytes), the attested sources are 115,758 bytes (the two
+# Kotlin files duplicated for the compiled copy, core/src/db.rs twice, and the fixture
+# template), base64 expands those to 524,640 + 154,360 bytes, the generated manifest is
+# under 6 KiB, the A-D result file is under 64 KiB, the bounded install blob is at most
+# 16 KiB and the complete tag-scoped marker log is a few KiB. A conforming replay is
+# therefore under 800 KiB; 1 MiB keeps every exact byte and leaves margin for a grown
+# fixture without ever truncating. The gate reads the same cap.
+INPUT_CAP = 1024 * 1024
+# The authoritative marker input is the complete tag-scoped log, one line per Activity
+# event, bounded by markers.MAX_BYTES. An over-bound log is refused, never scanned as a
+# prefix: a prefix scan could see one DONE and miss a second. Its base64 form adds at most
+# 87 KiB to the document, which the cap above carries.
+MARKER_CAP = markers.MAX_BYTES
+# The complete results file and the runner status are bounded by the same constants the
+# runner stops at and the gate refuses over. A larger read is a packaging refusal, never a
+# truncated document: complete bytes or nothing.
+RESULTS_CAP = markers.RESULTS_MAX
+STATUS_CAP = markers.STATUS_MAX
+# The published inventory can hold the 1 MiB replay plus every per-file diagnostic cap
+# (131072+131072+65536+262144+16384+8192+8192 = 622,592); 2 MiB bounds their sum while the
+# per-file caps still bound each name independently.
+TOTAL_LIMIT = 2 * 1024 * 1024
 # The one documented exit status per machine verdict; the decision, the process that made
 # it and the artifact-alone replay are only consistent when all three agree.
 EXIT_FOR = {"PASS": 0, "FAIL": 1, "INPUT_INVALID": 2}
@@ -64,6 +89,7 @@ EXIT_FOR = {"PASS": 0, "FAIL": 1, "INPUT_INVALID": 2}
 # the package they read has exactly that identity.
 PACKAGE_ENV = "API26_PACKAGE_SHA256"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+LAUNCH_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 LIMITS = {
     "replay-input.json": INPUT_CAP,
@@ -88,8 +114,12 @@ IDENTITY_FILES = {
     "fingerprint": "ro.build.fingerprint.txt",
     "product": "ro.product.name.txt",
     "abi": "ro.product.cpu.abi.txt",
-    "sqlite": "sqlite-version.txt",
 }
+# The runner's own status, one ``key=value`` line per field, written by run.sh only after an
+# accepted read. The collector copies the exact bytes into the input and parses them with
+# ``markers.parse_status`` -- the same function the gate calls on those same bytes. A status
+# that is missing, incomplete, over-bound or does not describe the collected bytes is a
+# failure.
 SOURCE_PATHS = (
     "android/app/src/main/java/org/evsyukov/lists/NativeStore.kt",
     "android/app/src/main/java/org/evsyukov/lists/LogicalClock.kt",
@@ -207,40 +237,6 @@ def parse_provenance(raw):
     return fields, files
 
 
-def markers_from_logcat(raw):
-    """One DONE fact, no fallback: zero or two DONE lines leave it unset."""
-    lines = raw.decode("utf-8", "replace").splitlines()
-
-    def last(pattern, flags=0):
-        found = None
-        for line in lines:
-            match = re.search(pattern, line, flags)
-            if match:
-                found = match
-        return found
-
-    done_rows = [line for line in lines if "API26ACT_ACTIVITY DONE" in line]
-    done = None
-    if len(done_rows) == 1:
-        match = re.search(r"API26ACT_ACTIVITY DONE ok=(\w+) results=\S+ sha256=([0-9a-f]{64})",
-                          done_rows[0])
-        if match:
-            done = {"ok": match.group(1) == "true", "sha256": match.group(2)}
-    sdk = last(r"android_sdk_int=(\d+)")
-    fingerprint = last(r"build_fingerprint=(\S+)")
-    files_dir = last(r"files_dir=(\S+)")
-    sqlite = last(r"sqlite_version=([0-9][0-9.]*)")
-    markers = {
-        "on_create": any("API26ACT_ACTIVITY onCreate" in line for line in lines),
-        "on_start": any("API26ACT_ACTIVITY onStart" in line for line in lines),
-        "sdk_int": sdk.group(1) if sdk else "",
-        "fingerprint": fingerprint.group(1) if fingerprint else "",
-        "files_dir": files_dir.group(1) if files_dir else "",
-        "sqlite": sqlite.group(1) if sqlite else "",
-    }
-    return markers, done
-
-
 def fixture_bundle(errors):
     """Fixture bytes and any non-regular entry; the manifest never suppresses this."""
     root = PROBE / "app/src/main/assets/fixtures"
@@ -349,8 +345,9 @@ def observed_version(path):
 
 
 def collect(out):
-    """Returns (document, verdict_problems, contradictions). Missing facts are verdict
-    failures; a contradicted base absence is a packaging refusal."""
+    """Returns (document, verdict_problems, refusals). Missing facts are verdict
+    failures; a contradicted base absence or an over-bound authoritative input is a
+    packaging refusal, because such a document could only be built from a partial read."""
     errors = []
 
     identity = {key: read_text(out / "runtime" / name, 65536).strip()
@@ -374,13 +371,61 @@ def collect(out):
                 absent_base.add(rel)
 
     fixtures, violations = fixture_bundle(errors)
-    sources, contradictions = source_bundle(out, errors, absent_base)
+    sources, refusals = source_bundle(out, errors, absent_base)
 
-    markers, done = markers_from_logcat(read_bytes(out / "runtime/logcat.txt", SCAN))
+    # The per-launch id run.sh recorded. Without it there is no way to tell this launch's
+    # evidence from an older one, so the marker set stays empty and the verdict is a FAIL;
+    # nothing is ever filled in from an untagged log line.
+    launch_id = read_text(out / "runtime/launch-id.txt", 128).strip()
+    if not LAUNCH_ID.fullmatch(launch_id):
+        errors.append("runtime/launch-id.txt is missing or malformed; no per-launch marker")
+        launch_id = ""
 
-    results_raw = read_bytes(out / "runtime/probe-act-results.txt", INPUT_CAP + 1)
+    # The complete tag-scoped log, read once and bounded. An over-bound log is refused
+    # instead of scanned as a prefix: a prefix could hold one DONE while the tail holds a
+    # second, so a partial read cannot decide this launch.
+    marker_raw = read_bytes(out / "runtime/markers.log", MARKER_CAP + 1)
+    if len(marker_raw) > MARKER_CAP:
+        refusals.append(f"runtime/markers.log is over the {MARKER_CAP}-byte bound; "
+                        "refusing to scan a prefix")
+        marker_raw = b""
+    parsed = markers.parse(marker_raw, launch_id)
+    marker_facts, done = parsed["markers"], parsed["done"]
+    # The SQLite version is the one the Activity measured in this launch, not a second,
+    # unscoped pass over the buffer.
+    identity["sqlite"] = marker_facts["sqlite"]
+
+    results_raw = read_bytes(out / "runtime/probe-act-results.txt", RESULTS_CAP + 1)
+    if len(results_raw) > RESULTS_CAP:
+        refusals.append(f"runtime/probe-act-results.txt is over the {RESULTS_CAP}-byte "
+                        "bound; refusing a truncated results file")
+        results_raw = b""
     install_raw = read_bytes(out / "runtime/install.txt", 16384)
 
+    # The runner's own status, read with one byte over the bound so an oversized file is
+    # refused rather than cut. Its exact bytes travel into the document; the collector and
+    # the gate parse those same bytes with one parser.
+    status_raw = read_bytes(out / "runtime/runner-status.txt", STATUS_CAP + 1)
+    if len(status_raw) > STATUS_CAP:
+        refusals.append(f"runtime/runner-status.txt is over the {STATUS_CAP}-byte bound; "
+                        "refusing a truncated status")
+        status_raw = b""
+    runner, runner_problem = markers.parse_status(status_raw)
+    if runner is None or runner_problem:
+        errors.append(runner_problem or "runtime/runner-status.txt is unreadable")
+    else:
+        if runner["launch"] != launch_id:
+            errors.append("runtime/runner-status.txt names a different launch than launch-id.txt")
+        if int(runner["markers_bytes"]) != len(marker_raw) or \
+                runner["markers_sha256"] != sha256(marker_raw):
+            errors.append("runtime/runner-status.txt does not describe markers.log")
+        if not results_raw:
+            errors.append("runtime/probe-act-results.txt is missing; the status has no results")
+        elif int(runner["results_bytes"]) != len(results_raw) or \
+                runner["results_sha256"] != sha256(results_raw):
+            errors.append("runtime/runner-status.txt does not describe probe-act-results.txt")
+        elif done is None or runner["done_sha256"] != done["sha256"]:
+            errors.append("runtime/runner-status.txt does not attest this launch's DONE sha256")
     document = {
         "format": FORMAT,
         "expected": {
@@ -407,7 +452,14 @@ def collect(out):
         "manifest": manifest_blob,
         "fixtures": fixtures,
         "fixture_violations": violations,
-        "markers": markers,
+        # The launch identity, the runner's own status and the exact bytes that status
+        # describes. The gate refuses a document that lacks any of them or whose digests
+        # do not match: a DONE alone is not evidence that the launch completed.
+        "launch": launch_id,
+        "runner": runner if runner is not None else {"status": "missing"},
+        "runner_status": blob(status_raw) if status_raw else None,
+        "marker_log": blob(marker_raw) if marker_raw else None,
+        "markers": marker_facts,
         "results": blob(results_raw) if results_raw else None,
     }
     if done is not None:
@@ -417,7 +469,7 @@ def collect(out):
         document["done"] = {"ok": False, "sha256": ""}
     if install_raw:
         document["install"] = blob(install_raw)
-    return document, errors, contradictions
+    return document, errors, refusals
 
 
 def serialize(document):
@@ -561,7 +613,7 @@ def read_verdict(dir_fd):
     return raw, payload, None
 
 
-def build_report(payload, head, base, run_id, repository, gate_stdout):
+def build_report(payload, head, base, run_id, repository, gate_stdout, runner=None):
     verdict = payload["verdict"]
     lines = [
         "## API 26 storage probe",
@@ -573,6 +625,14 @@ def build_report(payload, head, base, run_id, repository, gate_stdout):
         "- replay: `replay-input.json` is the single gate input; the gate reads no other file",
         "",
     ]
+    if isinstance(runner, dict) and "launch" in runner:
+        lines.extend([
+            f"- runner: status={runner.get('status')} launch={runner.get('launch')} "
+            f"polled_seconds={runner.get('polled_seconds')}",
+            "- accepted snapshot: `markers.log` and `probe-act-results.txt`, by the byte "
+            "lengths and sha256 values in the runner status",
+            "",
+        ])
     if payload.get("summary"):
         lines.extend(["### Verdict detail", "~~~", *payload["summary"], "~~~", ""])
     failures = payload.get("failures") or []
@@ -855,7 +915,7 @@ def main():
         print("integrity: INCOMPLETE")
         return 1
 
-    document, errors, contradictions = collect(out)
+    document, errors, refusals = collect(out)
     replay = serialize(document)
     if len(replay) > INPUT_CAP:
         print(f"FAIL replay-input.json is {len(replay)} bytes, over the {INPUT_CAP}-byte cap; "
@@ -866,11 +926,11 @@ def main():
         # A missing fact is a verdict failure, but it must also be visible in the log.
         print(f"note: {problem}")
     # A base absence that provenance.txt declares but the output directory contradicts, or
-    # one that cannot be inspected at all, is not a fact the gate can replay. Refuse to
-    # package instead of writing a document whose note only exists in this run's log.
-    for problem in contradictions:
+    # an authoritative input that is over its bound, is not a fact the gate can replay.
+    # Refuse to package instead of writing a document built from a partial read.
+    for problem in refusals:
         print(f"FAIL {problem}")
-    if contradictions:
+    if refusals:
         print("integrity: INCOMPLETE")
         return 1
 
@@ -943,11 +1003,12 @@ def main():
         base = document["provenance"].get("pr_base", "")
         report = file_cap("report.md", build_report(
             payload, head, base, os.environ.get("GITHUB_RUN_ID", "local"),
-            os.environ.get("GITHUB_REPOSITORY", "?"), gate_stdout))
+            os.environ.get("GITHUB_REPOSITORY", "?"), gate_stdout,
+            document.get("runner")))
         diagnostics = {
             "diag-logcat.txt": (
                 b"[DIAGNOSTIC: never part of the verdict]\n"
-                + tail(out / "runtime/logcat.txt", LIMITS["diag-logcat.txt"])),
+                + tail(out / "runtime/logcat-full.txt", LIMITS["diag-logcat.txt"])),
             "diag-activity-state.txt": (
                 b"[DIAGNOSTIC: never part of the verdict]\n"
                 + file_cap("diag-activity-state.txt",
