@@ -24,7 +24,12 @@ builds nor the default branch should switch to the replacement before parity.
   ID token, explicit verification for email allowlist entries, and exact
   case for a subject allowlist entry. Use the provider's exact subject if it
   does not send an `email_verified` claim. No hosted provider or reverse
-  proxy was exercised. The Go server still binds only to loopback.
+  proxy was exercised.
+- Go `4b85e0e` created a SQLite 2/5 store in an empty data directory. After
+  Go restarted, Rust read the task from that store and kept the device ID.
+  The new schema matched Rust's column and index declarations before Rust
+  opened it. Tests also cover canceled initialization, retry and refusal to
+  replace an existing database.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

@@ -60,9 +60,11 @@ func attachmentLimitFromEnvironment(name string, fallback uint64) uint64 {
 
 func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAuthConfig) error {
 	defer listener.Close()
-	addr, ok := listener.Addr().(*net.TCPAddr)
-	if !ok || !addr.IP.IsLoopback() || (auth.password == "" && auth.oidc == nil) {
-		return errors.New("the Go port currently requires a loopback listener and password or OIDC authentication")
+	if _, ok := listener.Addr().(*net.TCPAddr); !ok {
+		return errors.New("lists-web requires a TCP listener")
+	}
+	if auth.password == "" && auth.oidc == nil {
+		return errors.New("set LISTS_WEB_PASSWORD or configure LISTS_OIDC_*")
 	}
 	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

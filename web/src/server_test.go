@@ -2,14 +2,79 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestContainerListenerRequiresAuthentication(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "volume")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rejected, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serveWeb(ctx, rejected, dir, webAuthConfig{}); err == nil {
+		t.Fatal("the wildcard listener accepted an unauthenticated configuration")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("refused startup touched the data directory: %v", err)
+	}
+
+	listener, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	password := rand.Text()
+	done := make(chan error, 1)
+	go func() { done <- serveWeb(ctx, listener, dir, webAuthConfig{password: password}) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve authenticated container listener: %v", err)
+		}
+	})
+	base := "http://127.0.0.1:" + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	request := func(method, path, body string, session *http.Cookie, want int) []*http.Cookie {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session != nil {
+			req.AddCookie(session)
+		}
+		client := handoffLoopbackClient(5 * time.Second)
+		defer client.CloseIdleConnections()
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if _, err := io.Copy(io.Discard, res.Body); err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != want {
+			t.Fatalf("%s %s: HTTP %d, want %d", method, path, res.StatusCode, want)
+		}
+		return res.Cookies()
+	}
+	const tasks = "/api/tasks?scope=inbox"
+	request(http.MethodGet, tasks, "", nil, 401)
+	cookies := request(http.MethodPost, "/api/login", `{"password":"`+password+`"}`, nil, 200)
+	if len(cookies) != 1 {
+		t.Fatal("the password did not establish a session")
+	}
+	request(http.MethodGet, tasks, "", cookies[0], 200)
+}
 
 func TestPasswordServerStartsWithExistingStore(t *testing.T) {
 	_, _, dir, id := taskStore(t)

@@ -19,6 +19,22 @@ unchanged. The database contains authoritative per-field registers (`fields`),
 plus derived tables such as `tasks`. Preserving only the derived rows would
 appear to work locally but would not preserve merge semantics.
 
+## Go OCI candidate
+
+The `go-oci` label on draft #509 runs the image probe on the exact draft head.
+On an amd64 Linux host with Docker, run the same check from the repository root:
+
+```sh
+scratch=$(mktemp -d)
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$scratch/lists-web" ./web/src
+bash docs/research/platform-native/check-go-image.sh "$scratch/lists-web"
+```
+
+The probe builds from the static binary and CA roots, then creates a fresh
+volume and starts the server as an unprivileged user on a read-only root.
+It checks health, password authentication, attachment upload, graceful
+shutdown, and readback after restart. It does not publish an image.
+
 ## Baseline check: passed on Linux
 
 With Rust 1.100.0 and Python SQLite 3.53.1, the pinned Rust CLI created a disposable
