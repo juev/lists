@@ -26,7 +26,7 @@ func exchangePlainWebDAVBlobs(ctx context.Context, db *sql.DB, local *os.Root, a
 	if err != nil {
 		return syncBlobReport{}, err
 	}
-	return exchangeSyncBlobs(ctx, db, local, webDAVBlobFiles{remote}, maxFile, func() error { return verifyPlainVault(remote, vault) })
+	return exchangeSyncBlobs(ctx, db, local, webDAVBlobFiles{remote}, maxFile, func() error { return verifyPlainVault(remote, vault) }, nil)
 }
 
 func openPlainWebDAVBinding(ctx context.Context, db *sql.DB, address, user, password string) (*webdav.Store, string, error) {

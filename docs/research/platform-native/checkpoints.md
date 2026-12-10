@@ -216,10 +216,16 @@ builds nor the default branch should switch to the replacement before parity.
   tests check that a vault read and a compaction listing allow local SQLite
   writes to complete. A stalled WebDAV DELETE allows a concurrent attachment
   upload. The local bytes stay readable and a later pass uploads them again.
+- `TestStandaloneFetchesAttachmentAheadOfWebDAVWorker` holds a background
+  download while Go serves a different file published by Rust. GET returns
+  the original bytes, HEAD caches another file without a response body,
+  and a cached file still serves byte ranges after its remote copy is
+  removed. Parallel requests for the same file use one WebDAV GET.
+  Missing and corrupt files return 502 and stay pending. After the task
+  is purged, Go returns 404 without requesting its content (S35).
 - This covers a handoff, with one server owning the data directory at a
-  time. First-time folder/WebDAV setup, vault transitions, on-demand
-  attachment downloads and ntfy sync nudges remain open. The release image
-  still builds Rust.
+  time. First-time folder/WebDAV setup, vault transitions and ntfy sync
+  nudges remain open. The release image still builds Rust.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

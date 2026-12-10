@@ -857,7 +857,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 				apiError(w, 503, "task store unavailable")
 				return
 			}
-			serveAttachment(w, r, db, dir)
+			serveAttachment(w, r, db, dir, exchange)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/upload":
 			if db == nil {
 				apiError(w, 503, "task store unavailable")
@@ -1100,7 +1100,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 			if op == "sync" {
 				ctx := r.Context()
 				if exchange != nil {
-					deadline := time.Now().Add(webSyncManual)
+					deadline := time.Now().Add(webSyncRequestTimeout)
 					controller := http.NewResponseController(w)
 					if err := controller.SetWriteDeadline(deadline.Add(serverWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 						apiError(w, 500, "could not set sync response deadline")

@@ -81,7 +81,7 @@ func (s *sealedSyncFiles) exchangeRegisters(ctx context.Context, db *sql.DB, now
 }
 
 func (s *sealedSyncFiles) exchangeBlobs(ctx context.Context, db *sql.DB, local *os.Root, maxFile uint64) (syncBlobReport, error) {
-	return exchangeSyncBlobs(ctx, db, local, s, maxFile, s.checkVault)
+	return exchangeSyncBlobs(ctx, db, local, s, maxFile, s.checkVault, nil)
 }
 
 func syncMarker(name string) bool {

@@ -107,7 +107,7 @@ The author of the project does not plan to publish an iOS app, so the phone is s
 
 Notifications on the web go through Web Push (#335). The browser has no notification scheduler, so the server sends them: each subscribed browser is a separate device for it, with its own R36 settings and its own time zone. Every 30 seconds the server asks the core what has come due in the past window (`due_notifications`), encrypts the message for the browser (RFC 8291) and signs the request with its VAPID key (RFC 8292). The cryptography comes from the RustCrypto crates, without OpenSSL. The text of the notification is put together by the service worker at the moment it is shown. The service worker also keeps the page for when the server is unreachable.
 
-The standalone Go migration build opens the same SQLite store. It serializes manual and scheduled field passes and runs folder and WebDAV attachment transfers in a separate worker. The release image still builds the Rust server.
+The standalone Go migration build opens the same SQLite store. It serializes manual and scheduled field passes and runs folder and WebDAV attachment transfers in a separate worker. Requests for pending attachments stream and verify one file independently of that worker. The release image still builds the Rust server.
 
 ## Markdown in notes: parsing in the core
 

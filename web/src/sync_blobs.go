@@ -13,10 +13,13 @@ import (
 	"math"
 	"os"
 	"path"
+	"sync"
 	"time"
 
 	"github.com/juev/lists/web/internal/store"
 )
+
+var errSyncBlobHash = errors.New("attachment content does not match its SHA-256")
 
 type syncBlobReport struct {
 	Uploaded, Downloaded, Waiting int
@@ -55,12 +58,12 @@ func exchangePlainFolderBlobs(ctx context.Context, db *sql.DB, local, folder *os
 		return syncBlobReport{}, err
 	}
 	remote := folderSyncFiles{folder}
-	return exchangeSyncBlobs(ctx, db, local, remote, maxFile, func() error { return verifyPlainVault(remote, vault) })
+	return exchangeSyncBlobs(ctx, db, local, remote, maxFile, func() error { return verifyPlainVault(remote, vault) }, nil)
 }
 
 // exchangeSyncBlobs transfers content after the field pass. Its caller
 // serializes blob passes; field passes may continue while bytes are moving.
-func exchangeSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, maxFile uint64, checkVault func() error) (syncBlobReport, error) {
+func exchangeSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, maxFile uint64, checkVault func() error, pruning *sync.RWMutex) (syncBlobReport, error) {
 	var report syncBlobReport
 	blobs, err := attachmentBlobs(local)
 	if err != nil {
@@ -98,25 +101,33 @@ func exchangeSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote s
 		if blob.uploaded && !downloaded {
 			continue
 		}
-		// If a field pass merged a newer S48 removal while we were copying,
-		// it has invalidated this observation. Let the next pass check again.
-		result, err := db.ExecContext(ctx, `INSERT INTO blobs_uploaded(sha256)
-			SELECT ? WHERE coalesce((SELECT stamp FROM fields WHERE kind='blob' AND id=? AND field='gone'),'')=?
-			ON CONFLICT(sha256) DO UPDATE SET sha256=excluded.sha256`, blob.digest, blob.digest, blob.goneStamp)
+		acknowledged, err := acknowledgeSyncBlob(ctx, db, blob.digest, blob.goneStamp)
 		if err != nil {
 			return report, err
 		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return report, err
-		}
-		if n == 0 {
+		if !acknowledged {
 			report.Waiting++
 		}
+	}
+	if pruning != nil {
+		pruning.Lock()
+		defer pruning.Unlock()
 	}
 	problems, err := pruneSyncBlobs(ctx, db, blobs, remote, time.Now(), checkBinding)
 	report.Problems = append(report.Problems, problems...)
 	return report, err
+}
+
+func acknowledgeSyncBlob(ctx context.Context, db *sql.DB, digest, goneStamp string) (bool, error) {
+	// A newer S48 removal invalidates an observation made while copying.
+	result, err := db.ExecContext(ctx, `INSERT INTO blobs_uploaded(sha256)
+		SELECT ? WHERE coalesce((SELECT stamp FROM fields WHERE kind='blob' AND id=? AND field='gone'),'')=?
+		ON CONFLICT(sha256) DO UPDATE SET sha256=excluded.sha256`, digest, digest, goneStamp)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n != 0, err
 }
 
 func listWantedSyncBlobs(ctx context.Context, db *sql.DB) ([]wantedSyncBlob, error) {
@@ -143,15 +154,9 @@ func listWantedSyncBlobs(ctx context.Context, db *sql.DB) ([]wantedSyncBlob, err
 
 func transferSyncBlob(ctx context.Context, local *os.Root, remote syncBlobFiles, blob wantedSyncBlob, maxFile uint64, checkBinding func() error) (uploaded, downloaded bool, err error) {
 	digest := blob.digest
-	remoteName := "lists/blobs/" + digest[:2] + "/" + digest
 	file, err := openPinnedRegular(local, digest)
 	if errors.Is(err, fs.ErrNotExist) {
-		file, err := remote.openBlob(remoteName)
-		if err != nil {
-			return false, false, err
-		}
-		defer file.Close()
-		downloaded, err = copySyncBlob(ctx, local, digest, digest, file, maxFile, checkBinding)
+		downloaded, err = downloadSyncBlob(ctx, local, remote, digest, maxFile, checkBinding)
 		return false, downloaded, err
 	}
 	if err != nil {
@@ -161,8 +166,18 @@ func transferSyncBlob(ctx context.Context, local *os.Root, remote syncBlobFiles,
 	if blob.uploaded {
 		return false, false, nil
 	}
+	remoteName := "lists/blobs/" + digest[:2] + "/" + digest
 	uploaded, err = remote.uploadBlob(ctx, remoteName, digest, file, checkBinding)
 	return uploaded, false, err
+}
+
+func downloadSyncBlob(ctx context.Context, local *os.Root, remote syncBlobFiles, digest string, maxFile uint64, checkBinding func() error) (bool, error) {
+	file, err := remote.openBlob("lists/blobs/" + digest[:2] + "/" + digest)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	return copySyncBlob(ctx, local, digest, digest, file, maxFile, checkBinding)
 }
 
 func copySyncBlob(ctx context.Context, root *os.Root, name, digest string, source io.Reader, limit uint64, checkBinding func() error) (bool, error) {
@@ -227,7 +242,7 @@ func verifySyncBlob(ctx context.Context, dest io.Writer, source io.Reader, diges
 		return errors.New("attachment exceeds the file limit")
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != digest {
-		return errors.New("attachment content does not match its SHA-256")
+		return errSyncBlobHash
 	}
 	return nil
 }

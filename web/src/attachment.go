@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -10,12 +11,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/juev/lists/web/internal/store"
 )
 
-func serveAttachment(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string) {
+func serveAttachment(w http.ResponseWriter, r *http.Request, db *sql.DB, dir string, exchange *webSyncRuntime) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		apiError(w, 500, "could not read attachment")
@@ -23,7 +25,33 @@ func serveAttachment(w http.ResponseWriter, r *http.Request, db *sql.DB, dir str
 	}
 	defer root.Close()
 	q := r.URL.Query()
-	a, file, err := store.OpenAttachment(r.Context(), db, root, q.Get("task"), q.Get("id"))
+	task, id := q.Get("task"), q.Get("id")
+	a, file, err := store.OpenAttachment(r.Context(), db, root, task, id)
+	if errors.Is(err, fs.ErrNotExist) && exchange.canFetchAttachments() {
+		deadline := time.Now().Add(webSyncRequestTimeout)
+		controller := http.NewResponseController(w)
+		if err := controller.SetWriteDeadline(deadline.Add(serverWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			apiError(w, 500, "could not set attachment response deadline")
+			return
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		fetchErr := exchange.fetchAttachment(ctx, a.Digest())
+		cancel()
+		if fetchErr != nil {
+			message := "could not download attachment from storage"
+			switch {
+			case errors.Is(fetchErr, fs.ErrNotExist):
+				message = "the content of this attachment has not reached the storage yet"
+			case errors.Is(fetchErr, errSyncBlobHash):
+				message = "the content in the storage does not match its hash"
+			}
+			apiError(w, http.StatusBadGateway, message)
+			return
+		}
+		// The task or attachment may have changed while we read the storage.
+		// Reopen by task and attachment ID and use the normal response path.
+		a, file, err = store.OpenAttachment(r.Context(), db, root, task, id)
+	}
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
 		apiError(w, http.StatusNotFound, "no such attachment")
 		return

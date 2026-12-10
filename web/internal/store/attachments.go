@@ -74,6 +74,9 @@ type Attachment struct {
 	digest  string
 }
 
+// Digest is the content address stored for this attachment, outside its JSON representation.
+func (a Attachment) Digest() string { return a.digest }
+
 func attachments(ctx context.Context, db taskQuerier, root *os.Root, task string) ([]Attachment, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id,name,mime,size,sha256 FROM attachments WHERE task_id=? AND deleted=0 ORDER BY id`, task)
 	if err != nil {
@@ -102,7 +105,9 @@ func attachments(ctx context.Context, db taskQuerier, root *os.Root, task string
 
 func OpenAttachment(ctx context.Context, db *sql.DB, root *os.Root, task, id string) (Attachment, *os.File, error) {
 	a := Attachment{ID: id}
-	if err := db.QueryRowContext(ctx, `SELECT name,mime,size,sha256 FROM attachments WHERE task_id=? AND id=? AND deleted=0`, task, id).Scan(&a.Name, &a.MIME, &a.Size, &a.digest); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT a.name,a.mime,a.size,a.sha256 FROM attachments a
+		WHERE a.task_id=? AND a.id=? AND a.deleted=0
+		AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=a.task_id AND t.purged=1)`, task, id).Scan(&a.Name, &a.MIME, &a.Size, &a.digest); err != nil {
 		return a, nil, err
 	}
 	path, err := blobPath(a.digest)

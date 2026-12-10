@@ -8,13 +8,16 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/juev/lists/web/internal/store"
 )
 
 const (
-	webSyncQuiet    = 2 * time.Second
-	webSyncInterval = time.Minute
-	webSyncManual   = 2 * time.Minute
+	webSyncQuiet          = 2 * time.Second
+	webSyncInterval       = time.Minute
+	webSyncRequestTimeout = 2 * time.Minute
 )
 
 var errWebSyncFailed = errors.New("synchronization failed")
@@ -28,6 +31,8 @@ type webSyncRuntime struct {
 	fields   chan struct{}
 	edits    chan struct{}
 	contents chan struct{}
+	pruning  sync.RWMutex
+	fetches  sync.Map // digest -> *attachmentFetch
 }
 
 func newWebSyncRuntime(ctx context.Context, db *sql.DB, root *os.Root, config webSyncConfig, maxFile uint64) *webSyncRuntime {
@@ -233,7 +238,86 @@ func (s *webSyncRuntime) exchangeContents() {
 	if files.folder != nil {
 		defer files.folder.Close()
 	}
-	_, _ = exchangeSyncBlobs(s.ctx, s.db, s.root, files.blobs, s.maxFile, files.verify)
+	_, _ = exchangeSyncBlobs(s.ctx, s.db, s.root, files.blobs, s.maxFile, files.verify, &s.pruning)
+}
+
+func (s *webSyncRuntime) canFetchAttachments() bool {
+	return s != nil && (s.config.Kind == "folder" || s.config.Kind == "webdav")
+}
+
+type attachmentFetch struct {
+	done chan struct{}
+	err  error
+}
+
+func (s *webSyncRuntime) fetchAttachment(ctx context.Context, digest string) error {
+	if !store.ValidBlobDigest(digest) {
+		return errors.New("invalid attachment hash")
+	}
+	fetch := &attachmentFetch{done: make(chan struct{})}
+	if active, exists := s.fetches.LoadOrStore(digest, fetch); exists {
+		fetch := active.(*attachmentFetch)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-fetch.done:
+			return fetch.err
+		}
+	}
+	defer s.fetches.Delete(digest)
+	defer close(fetch.done)
+	fetch.err = s.downloadAttachment(ctx, digest)
+	return fetch.err
+}
+
+func (s *webSyncRuntime) downloadAttachment(ctx context.Context, digest string) error {
+	blobs, err := attachmentBlobs(s.root)
+	if err != nil {
+		return err
+	}
+	defer blobs.Close()
+	// Another request or the background pass may have filled the cache
+	// since the handler first looked for the file.
+	file, err := openPinnedRegular(blobs, digest)
+	if err == nil {
+		return file.Close()
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var goneStamp string
+	if err := s.db.QueryRowContext(ctx, `SELECT coalesce((SELECT stamp FROM fields
+		WHERE kind='blob' AND id=? AND field='gone'),'')`, digest).Scan(&goneStamp); err != nil {
+		return err
+	}
+	files, err := s.openFiles(ctx)
+	if err != nil {
+		// A missing vault is not a missing file within a verified vault.
+		return errors.New("could not open attachment storage")
+	}
+	if files.folder != nil {
+		defer files.folder.Close()
+	}
+	// A removal in flight can invalidate the remote copy. Fetch the bytes
+	// without waiting, but leave the acknowledgement to a later pass.
+	canAcknowledge := s.pruning.TryRLock()
+	if canAcknowledge {
+		defer s.pruning.RUnlock()
+	}
+	checkBinding := func() error {
+		if err := files.verify(); err != nil {
+			return err
+		}
+		return checkBlobBinding(s.root, blobs)
+	}
+	if _, err := downloadSyncBlob(ctx, blobs, files.blobs, digest, s.maxFile, checkBinding); err != nil {
+		return err
+	}
+	if !canAcknowledge {
+		return nil
+	}
+	_, err = acknowledgeSyncBlob(ctx, s.db, digest, goneStamp)
+	return err
 }
 
 type webSyncFiles struct {
@@ -285,7 +369,7 @@ func (s *webSyncRuntime) openFiles(ctx context.Context) (webSyncFiles, error) {
 }
 
 func (s *webSyncRuntime) waitingAttachments(ctx context.Context) (int, error) {
-	if s == nil || s.config.Kind == "caldav" {
+	if !s.canFetchAttachments() {
 		return 0, nil
 	}
 	wanted, err := listWantedSyncBlobs(ctx, s.db)

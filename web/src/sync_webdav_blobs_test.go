@@ -236,7 +236,7 @@ func TestExchangePlainWebDAVBlobsWithRust(t *testing.T) {
 	}
 	download := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/file?task="+url.QueryEscape(rustTask)+"&id="+url.QueryEscape(added.ID), nil)
-	serveAttachment(download, req, db, goDir)
+	serveAttachment(download, req, db, goDir, nil)
 	if download.Code != http.StatusOK || !bytes.Equal(download.Body.Bytes(), goBody) {
 		t.Fatalf("local attachment after WebDAV DELETE: HTTP %d (%d bytes)", download.Code, download.Body.Len())
 	}
