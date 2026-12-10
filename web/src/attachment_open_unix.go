@@ -36,7 +36,11 @@ import (
 // it (see confirmBlobBinding and acceptExistingBlob). No portable operation
 // serializes arbitrary live namespace changes.
 func openPinnedRegular(blobs *os.Root, name string) (*os.File, error) {
-	return openPinnedRegularWith(blobs, name, func(name string) (*os.File, error) {
-		return blobs.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	return openPinnedRegularMode(blobs, name, os.O_RDONLY)
+}
+
+func openPinnedRegularMode(root *os.Root, name string, mode int) (*os.File, error) {
+	return openPinnedRegularWith(root, name, func(name string) (*os.File, error) {
+		return root.OpenFile(name, mode|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	})
 }

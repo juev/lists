@@ -322,6 +322,89 @@ func (s *Store) createWithCheckedMove(parent, probe, name string, upload objectU
 	return move(name)
 }
 
+// ReplaceByte applies a bounded edit only to the version read from the server.
+// The probe keeps a server that ignores If-Match from replacing a vault header.
+func (s *Store) ReplaceByte(name string, limit int64, value byte, locate func([]byte) (int64, error)) error {
+	if !filePath(name) {
+		return fs.ErrInvalid
+	}
+	res, err := s.request(http.MethodGet, name, nil, map[string]string{"Accept-Encoding": "identity"})
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return statusError(http.MethodGet, res.StatusCode)
+	}
+	body, err := readBody(res.Body, limit)
+	if err != nil {
+		return err
+	}
+	offset, err := locate(body)
+	if err != nil {
+		return err
+	}
+	if offset < 0 || offset >= int64(len(body)) {
+		return fs.ErrInvalid
+	}
+	tags := res.Header.Values("ETag")
+	if len(tags) != 1 || !strongETag(tags[0]) {
+		return errors.New("WebDAV header update requires a strong ETag")
+	}
+	if err := s.checkIfMatch(path.Dir(name)); err != nil {
+		return err
+	}
+	body[offset] = value
+	code, err := s.status(http.MethodPut, name, sizedBody{bytes.NewReader(body), int64(len(body))},
+		map[string]string{"If-Match": tags[0]})
+	if err != nil || successful(code) {
+		return err
+	}
+	return statusError(http.MethodPut, code)
+}
+
+func strongETag(tag string) bool {
+	if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for i := 1; i < len(tag)-1; i++ {
+		if tag[i] <= ' ' || tag[i] == '"' || tag[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) checkIfMatch(parent string) error {
+	probe := path.Join(parent, ".lists-"+rand.Text()+".part")
+	defer s.Remove(probe)
+	const original = "probe"
+	code, err := s.status(http.MethodPut, probe, sizedBody{strings.NewReader(original), int64(len(original))}, nil)
+	if err != nil {
+		return err
+	}
+	if !successful(code) {
+		return statusError(http.MethodPut, code)
+	}
+	const changed = "changed"
+	code, err = s.status(http.MethodPut, probe, sizedBody{strings.NewReader(changed), int64(len(changed))},
+		map[string]string{"If-Match": `"` + rand.Text() + `"`})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusPreconditionFailed {
+		return errors.New("WebDAV did not honor If-Match")
+	}
+	body, err := s.Get(probe, int64(len(changed)))
+	if err != nil {
+		return err
+	}
+	if string(body) != original {
+		return errors.New("WebDAV changed the object despite If-Match")
+	}
+	return nil
+}
+
 // PutStream publishes an immutable object. The caller supplies its size and
 // checks both staged and existing content with verify, without buffering it.
 func (s *Store) PutStream(name string, source io.ReaderAt, size int64, verify func(io.Reader) error, beforePublish func() error) (bool, error) {

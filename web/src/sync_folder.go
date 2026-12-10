@@ -74,6 +74,31 @@ func (s folderSyncFiles) Create(name string, body []byte) error {
 	return s.Put(name, body, false, func() error { return nil })
 }
 
+func (s folderSyncFiles) ReplaceByte(name string, limit int64, value byte, locate func([]byte) (int64, error)) error {
+	file, err := openPinnedRegularMode(s.Root, name, os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	data, err := readFolderFileBody(file, name, limit)
+	if err != nil {
+		return err
+	}
+	offset, err := locate(data)
+	if err != nil {
+		return err
+	}
+	if offset < 0 || offset >= int64(len(data)) {
+		return fs.ErrInvalid
+	}
+	// Rust publishes replacement headers by rename. Writing the byte on the
+	// descriptor can only change the old file, never the replacement.
+	if _, err := file.WriteAt([]byte{value}, offset); err != nil {
+		return err
+	}
+	return file.Sync()
+}
+
 func (s folderSyncFiles) OpenRead(name string) (io.ReadCloser, error) {
 	return openPinnedRegular(s.Root, name)
 }
@@ -147,16 +172,30 @@ func logNameFromMarker(name string) string {
 	return name
 }
 
-func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote plainVaultFiles, kind string, matches func(storedSyncConfig) (bool, error), join, allowCreate bool) (string, error) {
-	return bindSyncStorage(ctx, db, remote, kind, false, matches, func(state syncBindingState) (string, error) {
-		if state.join == "" {
-			return readPlainVault(remote)
-		}
-		if !join {
+func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote plainVaultFiles, kind string, matches func(storedSyncConfig) (bool, error), fieldPass, allowCreate bool) (string, error) {
+	var upgrade bool
+	vault, err := bindSyncStorage(ctx, db, remote, kind, false, matches, func(state syncBindingState) (string, error) {
+		if !fieldPass && state.join != "" {
 			return "", errors.New("the first field sync has not opened the vault yet")
+		}
+		header, err := readPlainVaultHeader(remote, fieldPass)
+		if err == nil && header.Format == plainVaultFormat1 {
+			upgrade = true
+			return header.ID, checkFormat1Layout(remote, header.ID)
+		}
+		if state.join == "" || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
+			return header.ID, err
 		}
 		return openInitialPlainVault(remote, state.join, allowCreate && !state.used && state.bound == "" && state.queued == 0)
 	})
+	if err != nil || !upgrade {
+		return vault, err
+	}
+	// Validate the ID and local history before making any change to an old vault.
+	if err := upgradePlainVault(remote, vault); err != nil {
+		return "", err
+	}
+	return vault, nil
 }
 
 func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind string, sealed bool, matches func(storedSyncConfig) (bool, error), openVault func(syncBindingState) (string, error)) (string, error) {
@@ -337,6 +376,10 @@ func readFolderFile(folder *os.Root, name string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
+	return readFolderFileBody(file, name, limit)
+}
+
+func readFolderFileBody(file *os.File, name string, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("folder file %q exceeds %d bytes", name, limit)

@@ -16,5 +16,11 @@ import (
 // platforms, so the caller re-verifies the name instead of failing the upload;
 // a link or a special file stays fs.ErrInvalid.
 func openPinnedRegular(blobs *os.Root, name string) (*os.File, error) {
-	return openPinnedRegularWith(blobs, name, blobs.Open)
+	return openPinnedRegularMode(blobs, name, os.O_RDONLY)
+}
+
+func openPinnedRegularMode(root *os.Root, name string, mode int) (*os.File, error) {
+	return openPinnedRegularWith(root, name, func(name string) (*os.File, error) {
+		return root.OpenFile(name, mode, 0)
+	})
 }

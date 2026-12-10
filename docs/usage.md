@@ -161,7 +161,7 @@ Open Settings → Sync and choose the kind:
 
 On macOS and Android, Test connection asks the server with the address, user name and password as typed, before anything is saved, and says whether it answered. For WebDAV it also says when the folder at the address does not exist yet and the first sync will create it. Saving does not require the test.
 
-The web server takes sync settings from the environment. In the web interface, click the sync status to run a pass immediately. On first setup, the standalone Go migration build can create a plaintext vault in an empty folder or WebDAV location, or join an existing format 2 vault. In that build, `LISTS_SYNC=off` pauses sync while keeping its settings and progress.
+The web server takes sync settings from the environment. In the web interface, click the sync status to run a pass immediately. The standalone Go migration build can create a plaintext vault in an empty folder or WebDAV location, or join an existing one in `lists/`. Its first sync upgrades a format 1 header to format 2 and keeps the vault ID. In that build, `LISTS_SYNC=off` pauses sync while keeping its settings and progress.
 
 Use the same kind and the same address on every device. After that sync needs no attention: a small icon shows the state, and an error does not block work. With WebDAV and a folder the content of attachments moves after the tasks themselves; the icon on macOS and Settings → Sync on both apps show how many attachments still wait, and a file that the storage refuses does not stop the rest. On Android sync also runs in the background every 15 minutes, and a change made on the phone is sent even if the app is closed right after.
 

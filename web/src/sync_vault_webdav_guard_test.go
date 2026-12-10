@@ -6,8 +6,11 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/juev/lists/web/internal/webdav"
 )
 
 func TestWebDAVFirstJoinStorageGuards(t *testing.T) {
@@ -118,6 +121,75 @@ func TestWebDAVFirstJoinStorageGuards(t *testing.T) {
 				if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
 					t.Errorf("%s must remain absent, stat error: %v", name, err)
 				}
+			}
+		})
+	}
+}
+
+func TestFormat1WebDAVUpgradePreservesNewHeader(t *testing.T) {
+	dav := os.Getenv("LISTS_RUST_WEBDAV")
+	if dav == "" {
+		t.Skip("set LISTS_RUST_WEBDAV to the compiled Rust WebDAV example")
+	}
+	const original = `{"format":1,"vault":"original"}`
+	const encrypted = `{"format":4,"vault":"original","key":"wrapped"}`
+	for _, mode := range []string{"concurrent encryption", "ignores If-Match", "weak ETag"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			folder := folderSyncFiles{openFolderTestRoot(t, root)}
+			if err := folder.Create(plainVaultPath, []byte(original)); err != nil {
+				t.Fatal(err)
+			}
+			want := original
+			if mode == "concurrent encryption" {
+				// The DAV fixture applies this change immediately before evaluating
+				// the precondition of Go's PUT to the real header.
+				err := os.WriteFile(filepath.Join(root, ".race"), []byte(plainVaultPath+"\n"+encrypted), 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = encrypted
+			}
+
+			upstream := startRustWebDAV(t, dav, root)
+			var putStatus atomic.Int32
+			proxy := &httputil.ReverseProxy{
+				Rewrite: func(req *httputil.ProxyRequest) {
+					req.SetURL(upstream)
+					if mode == "ignores If-Match" {
+						req.Out.Header.Del("If-Match")
+					}
+				},
+				ModifyResponse: func(res *http.Response) error {
+					if res.Request.URL.Path == "/"+plainVaultPath {
+						if res.Request.Method == http.MethodPut {
+							putStatus.Store(int32(res.StatusCode))
+						}
+						if mode == "weak ETag" {
+							res.Header.Set("ETag", `W/"version"`)
+						}
+					}
+					return nil
+				},
+			}
+			server := httptest.NewServer(proxy)
+			defer server.Close()
+			remote, err := webdav.Open(t.Context(), server.URL, "user", "secret")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := upgradePlainVault(remote, "original"); err == nil {
+				t.Fatal("upgrade succeeded without a valid precondition")
+			}
+			var wantStatus int32
+			if mode == "concurrent encryption" {
+				wantStatus = http.StatusPreconditionFailed
+			}
+			if got := putStatus.Load(); got != wantStatus {
+				t.Fatalf("target PUT status = %d, want %d", got, wantStatus)
+			}
+			if got := string(folderTestRead(t, filepath.Join(root, plainVaultPath))); got != want {
+				t.Fatalf("header = %s, want %s", got, want)
 			}
 		})
 	}

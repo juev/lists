@@ -247,6 +247,11 @@ builds nor the default branch should switch to the replacement before parity.
   is a file, Go writes no header.
 - Each local data directory has one server owner. Vault transitions remain
   open, and the release image still builds Rust.
+- The S46 cases in `TestStandaloneFileSyncFirstJoinInterop` upgrade a format 1
+  header in `lists/` over folder and WebDAV. Go preserves the vault ID and the
+  old log and snapshot bytes, writes a format 2 log, and produces a compressed
+  snapshot that Rust reads after the Go restart. The move from `lists/v1/`
+  remains open.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

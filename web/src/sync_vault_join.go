@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"io/fs"
@@ -10,15 +12,18 @@ import (
 )
 
 const (
-	plainVaultPath  = "lists/vault.json"
-	legacyVaultPath = "lists/v1/vault.json"
-	movedVault      = 3
+	plainVaultPath    = "lists/vault.json"
+	legacyVaultPath   = "lists/v1/vault.json"
+	plainVaultFormat1 = 1
+	movedVault        = 3
+	vaultHeaderLimit  = 4096
 )
 
 type plainVaultFiles interface {
 	syncFiles
 	Entries(dir string) ([]string, error)
 	Create(name string, body []byte) error
+	ReplaceByte(name string, limit int64, value byte, locate func([]byte) (int64, error)) error
 }
 
 type fileVaultHeader struct {
@@ -27,11 +32,15 @@ type fileVaultHeader struct {
 }
 
 func readFileVaultHeader(remote syncFiles, name string) (fileVaultHeader, error) {
-	var vault fileVaultHeader
-	raw, err := remote.Get(name, 4096)
+	raw, err := remote.Get(name, vaultHeaderLimit)
 	if err != nil {
-		return vault, err
+		return fileVaultHeader{}, err
 	}
+	return decodeFileVaultHeader(raw)
+}
+
+func decodeFileVaultHeader(raw []byte) (fileVaultHeader, error) {
+	var vault fileVaultHeader
 	if json.Unmarshal(raw, &vault) != nil || vault.ID == "" {
 		return fileVaultHeader{}, errors.New("unreadable vault header")
 	}
@@ -39,14 +48,76 @@ func readFileVaultHeader(remote syncFiles, name string) (fileVaultHeader, error)
 }
 
 func readPlainVault(remote syncFiles) (string, error) {
+	vault, err := readPlainVaultHeader(remote, false)
+	return vault.ID, err
+}
+
+func readPlainVaultHeader(remote syncFiles, allowUpgrade bool) (fileVaultHeader, error) {
 	vault, err := readFileVaultHeader(remote, plainVaultPath)
 	if err != nil {
-		return "", err
+		return fileVaultHeader{}, err
 	}
-	if vault.Format != syncwire.Format {
-		return "", errors.New("sync requires a plaintext format 2 vault")
+	if vault.Format != syncwire.Format && !(allowUpgrade && vault.Format == plainVaultFormat1) {
+		return fileVaultHeader{}, errors.New("sync requires a plaintext format 2 vault")
 	}
-	return vault.ID, nil
+	return vault, nil
+}
+
+func checkFormat1Layout(remote plainVaultFiles, id string) error {
+	marker, err := readFileVaultHeader(remote, legacyVaultPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return requireEmptyVaultNamespace(remote, "lists/v1")
+	}
+	if err != nil {
+		return err
+	}
+	if marker != (fileVaultHeader{movedVault, id}) {
+		return errors.New("legacy vault must be moved before upgrading")
+	}
+	return refuseUnmovedLogs(remote)
+}
+
+// S46: only the current header changes. Both formats of logs and snapshots
+// remain readable, and concurrent upgrades publish the same format 2 header.
+func upgradePlainVault(remote plainVaultFiles, id string) error {
+	writeErr := remote.ReplaceByte(plainVaultPath, vaultHeaderLimit, '2', func(raw []byte) (int64, error) {
+		return format1VersionOffset(raw, id)
+	})
+	// Another device may already have upgraded, or the write response was lost.
+	if err := verifyPlainVault(remote, id); err != nil {
+		return errors.Join(writeErr, err)
+	}
+	return remote.SyncDir("lists")
+}
+
+func format1VersionOffset(raw []byte, id string) (int64, error) {
+	current, err := decodeFileVaultHeader(raw)
+	if err != nil {
+		return 0, err
+	}
+	if current != (fileVaultHeader{plainVaultFormat1, id}) {
+		return 0, errors.New("vault changed before format upgrade")
+	}
+	d := jsontext.NewDecoder(bytes.NewReader(raw))
+	// The entire object was validated above; only top-level members matter.
+	if _, err := d.ReadToken(); err != nil {
+		return 0, err
+	}
+	for d.PeekKind() == '"' {
+		key, err := d.ReadToken()
+		if err != nil {
+			return 0, err
+		}
+		isFormat := key.String() == "format"
+		value, err := d.ReadValue()
+		if err != nil {
+			return 0, err
+		}
+		if isFormat && bytes.Equal(value, []byte("1")) {
+			return d.InputOffset() - 1, nil
+		}
+	}
+	return 0, errors.New("vault format is not a single version byte")
 }
 
 func openInitialPlainVault(remote plainVaultFiles, candidate string, allowCreate bool) (string, error) {

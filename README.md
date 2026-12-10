@@ -174,7 +174,7 @@ Docker image, from the repository root:
 docker build -t lists-web .
 ```
 
-For migration testing, build the standalone Go server with `go build -o lists-web-go ./web/src` from the repository root. Stop the Rust server before testing Go on the same data directory. Start Go with `LISTS_WEB_DATA`, `LISTS_WEB_PASSWORD` and the [sync settings](docs/self-hosting.md#settings), including `LISTS_PUSH_SERVER` and `LISTS_PUSH_TOKEN` if you use ntfy. Go can create a plaintext folder or WebDAV vault or join an existing format 2 vault. The Docker build still uses Rust.
+For migration testing, build the standalone Go server with `go build -o lists-web-go ./web/src` from the repository root. Stop the Rust server before testing Go on the same data directory. Start Go with `LISTS_WEB_DATA`, `LISTS_WEB_PASSWORD` and the [sync settings](docs/self-hosting.md#settings), including `LISTS_PUSH_SERVER` and `LISTS_PUSH_TOKEN` if you use ntfy. Go can create a plaintext folder or WebDAV vault or join an existing one under `lists/`, upgrading format 1 to 2 on first sync. The Docker build still uses Rust.
 
 ### Trying sync without a server
 

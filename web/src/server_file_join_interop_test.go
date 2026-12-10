@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,13 +14,13 @@ import (
 	"testing"
 )
 
-// S12, S49: a standalone Go server configured only through its environment
-// creates or joins a file vault and exchanges edits with a separate Rust device.
+// S12, S46, S49: a standalone Go server creates, joins or upgrades a file
+// vault and exchanges edits with a separate Rust device.
 func TestStandaloneFileSyncFirstJoinInterop(t *testing.T) {
 	cli := importOracle(t)
 	goWeb := buildStandaloneGoWeb(t)
 	for _, mode := range []string{"folder", "webdav"} {
-		for _, remoteState := range []string{"empty", "existing"} {
+		for _, remoteState := range []string{"empty", "existing", "format1"} {
 			t.Run(mode+"/"+remoteState, func(t *testing.T) {
 				remote := t.TempDir()
 				env := map[string]string{"LISTS_SYNC": mode, "LISTS_SYNC_PATH": remote}
@@ -37,14 +39,15 @@ func TestStandaloneFileSyncFirstJoinInterop(t *testing.T) {
 					}
 					rustConfig = []string{mode, address, "user"}
 				}
-				testStandaloneFileSyncFirstJoin(t, goWeb, cli, remote, env, rustConfig, remoteState == "existing")
+				testStandaloneFileSyncFirstJoin(t, goWeb, cli, remote, env, rustConfig, remoteState)
 			})
 		}
 	}
 }
 
-func testStandaloneFileSyncFirstJoin(t *testing.T, goWeb, cli, remote string, env map[string]string, rustConfig []string, existing bool) {
+func testStandaloneFileSyncFirstJoin(t *testing.T, goWeb, cli, remote string, env map[string]string, rustConfig []string, remoteState string) {
 	t.Helper()
+	existing := remoteState != "empty"
 	goDir, rustDir := t.TempDir(), t.TempDir()
 	rust := standaloneSyncRust(t, cli, env["LISTS_SYNC_PASSWORD"], "")
 	ctx := t.Context()
@@ -115,13 +118,21 @@ func testStandaloneFileSyncFirstJoin(t *testing.T, goWeb, cli, remote string, en
 		}
 	}
 
-	var goID, rustID string
+	var goID, rustID, goDevice string
 	const rustTitle = "Task published by Rust before Go joined"
+	var initialNote string
+	var format1Files map[string][]byte
 	if existing {
 		rust(rustDir, rustConfig...)
 		rustID = strings.TrimSpace(rust(rustDir, "add", rustTitle))
 		rust(rustDir, "sync")
 		original, originalMarker = assertHeaders()
+		if remoteState == "format1" {
+			initialNote = "Note from the format 1 log"
+			rust(rustDir, "note", rustID, initialNote)
+			rust(rustDir, "sync")
+			format1Files = writeFormat1Fixture(t, remote, original)
+		}
 
 		offline, session := start(map[string]string{"LISTS_SYNC": "off"})
 		goID = add(offline, session)
@@ -142,8 +153,39 @@ func testStandaloneFileSyncFirstJoin(t *testing.T, goWeb, cli, remote string, en
 	syncGo()
 	if existing {
 		assertUnchangedHeaders()
-		assertTask(process, session, rustID, rustTitle, "")
+		assertTask(process, session, rustID, rustTitle, initialNote)
 		assertTask(process, session, goID, goTitle, "")
+		for name, want := range format1Files {
+			if got := folderTestRead(t, name); !bytes.Equal(got, want) {
+				t.Fatalf("format 1 file changed during the upgrade: %s", name)
+			}
+		}
+		if format1Files != nil {
+			logs, err := filepath.Glob(filepath.Join(remote, "lists/log/*.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(logs) != 2 {
+				t.Fatalf("expected the old Rust log and a new Go log, got %v", logs)
+			}
+			for _, name := range logs {
+				if _, old := format1Files[name]; old {
+					continue
+				}
+				device, _, ok := parseFolderBatchName(filepath.Base(name))
+				if !ok {
+					t.Fatalf("invalid Go log name %s", name)
+				}
+				goDevice = device
+				var header struct {
+					Version int `json:"v"`
+				}
+				line, _, _ := bytes.Cut(folderTestRead(t, name), []byte("\n"))
+				if err := json.Unmarshal(line, &header); err != nil || header.Version != 2 {
+					t.Fatalf("new log header: %s (%v)", line, err)
+				}
+			}
+		}
 	} else {
 		original, originalMarker = assertHeaders()
 		goID = add(process, session)
@@ -171,16 +213,66 @@ func testStandaloneFileSyncFirstJoin(t *testing.T, goWeb, cli, remote string, en
 	process, session = start(env)
 	assertTask(process, session, taskID, taskTitle, rustNote)
 
-	const goNote = "Note edited by Go after restart"
+	goNote := "Note edited by Go after restart"
+	if goDevice != "" {
+		goNote += strings.Repeat("x", 17<<10) // Cross the initial compaction threshold (S45).
+	}
 	var edited struct{ OK bool }
-	call(process, session, `{"op":"setNotes","id":`+strconv.Quote(taskID)+`,"value":"`+goNote+`"}`, &edited)
+	call(process, session, `{"op":"setNotes","id":`+strconv.Quote(taskID)+`,"value":`+strconv.Quote(goNote)+`}`, &edited)
 	if !edited.OK {
 		t.Fatalf("setNotes did not report success: %+v", edited)
 	}
 	syncGo()
+	if goDevice != "" {
+		snapshots, err := filepath.Glob(filepath.Join(remote, "lists/snap", goDevice+"-*.jsonl"))
+		if err != nil || len(snapshots) != 1 {
+			t.Fatalf("expected one Go snapshot, got %v (%v)", snapshots, err)
+		}
+		if !bytes.HasPrefix(folderTestRead(t, snapshots[0]), []byte{0x1f, 0x8b}) {
+			t.Fatal("Go wrote an uncompressed snapshot after the upgrade")
+		}
+	}
 	rust(rustDir, "sync")
 	if got := strings.TrimSpace(rust(rustDir, "note", taskID)); got != strconv.Quote(goNote) {
-		t.Fatalf("Rust read note %s, want %q", got, goNote)
+		t.Fatal("Rust did not receive the note edited by Go after restart")
 	}
 	assertUnchangedHeaders()
+}
+
+// Model a format 1 vault using the snapshot and log published by Rust.
+func writeFormat1Fixture(t *testing.T, remote string, current []byte) map[string][]byte {
+	t.Helper()
+	root := filepath.Join(remote, "lists")
+	logs, err := filepath.Glob(filepath.Join(root, "log/*.jsonl"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("expected one Rust log, got %v (%v)", logs, err)
+	}
+	snapshots, err := filepath.Glob(filepath.Join(root, "snap/*.jsonl"))
+	if err != nil || len(snapshots) != 1 {
+		t.Fatalf("expected one Rust snapshot, got %v (%v)", snapshots, err)
+	}
+	compressed, err := gzip.NewReader(bytes.NewReader(folderTestRead(t, snapshots[0])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compressed.Close()
+	snapshot, err := io.ReadAll(compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, body []byte) {
+		t.Helper()
+		if err := os.WriteFile(name, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bodies := map[string][]byte{
+		snapshots[0]: bytes.Replace(snapshot, []byte(`"v":2`), []byte(`"v":1`), 1),
+		logs[0]:      bytes.Replace(folderTestRead(t, logs[0]), []byte(`"v":2`), []byte(`"v":1`), 1),
+	}
+	for name, body := range bodies {
+		write(name, body)
+	}
+	write(filepath.Join(root, "vault.json"), bytes.Replace(current, []byte(`"format":2`), []byte(`"format":1`), 1))
+	return bodies
 }

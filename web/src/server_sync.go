@@ -360,7 +360,7 @@ type webSyncFiles struct {
 	verify    func() error
 }
 
-func (s *webSyncRuntime) openFiles(ctx context.Context, join bool) (webSyncFiles, error) {
+func (s *webSyncRuntime) openFiles(ctx context.Context, fieldPass bool) (webSyncFiles, error) {
 	var sealed bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key='sealed_vault' AND value<>'')`).Scan(&sealed); err != nil {
 		return webSyncFiles{}, err
@@ -380,7 +380,7 @@ func (s *webSyncRuntime) openFiles(ctx context.Context, join bool) (webSyncFiles
 			return webSyncFiles{folder, files, files, files.checkVault}, nil
 		}
 		files := folderSyncFiles{folder}
-		vault, err := openPlainSyncBinding(ctx, s.db, files, cfg.Kind, folderBindingMatch(folder), join, cfg.passphrase == "")
+		vault, err := openPlainSyncBinding(ctx, s.db, files, cfg.Kind, folderBindingMatch(folder), fieldPass, cfg.passphrase == "")
 		if err != nil {
 			folder.Close()
 			return webSyncFiles{}, err
@@ -398,7 +398,7 @@ func (s *webSyncRuntime) openFiles(ctx context.Context, join bool) (webSyncFiles
 	if err != nil {
 		return webSyncFiles{}, err
 	}
-	vault, err := openPlainSyncBinding(ctx, s.db, remote, cfg.Kind, webDAVBindingMatch(remote), join, cfg.passphrase == "")
+	vault, err := openPlainSyncBinding(ctx, s.db, remote, cfg.Kind, webDAVBindingMatch(remote), fieldPass, cfg.passphrase == "")
 	if err != nil {
 		return webSyncFiles{}, err
 	}
