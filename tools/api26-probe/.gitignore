@@ -1,0 +1,10 @@
+# Written by the probe build, never checked in: the candidate sources are copied here by
+# scripts/provenance.sh, the fixtures and the manifest by scripts/make-manifest.py.
+app/src/main/java/org/evsyukov/lists/NativeStore.kt
+app/src/main/java/org/evsyukov/lists/LogicalClock.kt
+app/src/main/assets/fixtures/
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties

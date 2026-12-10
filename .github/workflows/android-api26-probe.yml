@@ -1,0 +1,247 @@
+name: API 26 storage probe
+
+# Opt-in, explicit reviewed head/base only. The job starts from the pull request head, not
+# from the synthetic merge commit GitHub checks out for a normal `pull_request` run:
+# provenance.sh records both commits and refuses a checkout that is not the head.
+# `workflow_dispatch` is not used because GitHub offers it only for a workflow on the
+# default branch, which a draft pull request does not have.
+#
+# A reviewer pins the exact head and base to measure in the repository variables
+# API26_PROBE_HEAD and API26_PROBE_BASE (full 40-character commit SHAs, not secrets), then
+# adds the `api26-probe` label. Only that one label starts a run, and only while the
+# labelled pull request still is that pinned head and base. There is no `synchronize` and
+# no `reopened` trigger, so a push or an unrelated label cannot re-run an unreviewed
+# revision; clearing the variables, or moving the branch, makes the condition false and the
+# job is skipped instead of measuring something else.
+on:
+  pull_request:
+    types: [labeled]
+    paths:
+      - .github/workflows/android-api26-probe.yml
+      - android/app/src/main/java/org/evsyukov/lists/NativeStore.kt
+      - android/app/src/main/java/org/evsyukov/lists/LogicalClock.kt
+      - tools/api26-probe/**
+      - core/src/db.rs
+
+permissions:
+  # Read-only job token. `upload-artifact` uses the Actions runtime token and needs no
+  # repository write scope, so no other permission is granted.
+  contents: read
+
+concurrency:
+  group: api26-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: API 26 NativeStore Activity probe
+    # The explicit per-candidate opt-in: this repository's draft #509, the one reviewed
+    # label, and the exact head/base pinned in the repository variables. An unset variable
+    # compares unequal, so an unreviewed revision spends no runner. The variables are read
+    # as plain strings in this condition only; they are never evaluated as code or passed
+    # to a shell.
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'api26-probe' &&
+      github.event.pull_request.number == 509 &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.sha == vars.API26_PROBE_HEAD &&
+      github.event.pull_request.base.sha == vars.API26_PROBE_BASE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PROBE: tools/api26-probe
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      # The API level and ABI are the image package this job installs
+      # (`system-images;android-26;default;x86_64`); run.sh refuses anything else. The build
+      # fingerprint, build id and SQLite version are recorded from the running guest. Pin
+      # them in API26_PROBE_FINGERPRINT / API26_PROBE_SQLITE only after a run has measured
+      # them; empty values record the observation without asserting an unverified build.
+      # These are copied into the artifact's `expected` object, so the gate itself never
+      # reads the environment.
+      EXPECTED_API: '26'
+      EXPECTED_ABI: x86_64
+      EXPECTED_FINGERPRINT: ${{ vars.API26_PROBE_FINGERPRINT }}
+      EXPECTED_SQLITE: ${{ vars.API26_PROBE_SQLITE }}
+    steps:
+      # `runner` is not available in a job-level `env`, so the run directory is resolved in
+      # a step where RUNNER_TEMP exists and exported through GITHUB_ENV.
+      - name: Resolve the run output directory
+        run: echo "OUT=${RUNNER_TEMP}/api26-probe" >> "$GITHUB_ENV"
+
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The base commit is attested next to the head. It is usually an ancestor of the head,
+      # but a base branch that moved after the branch was cut is not; fetch it explicitly so
+      # provenance can read the base version of each contract file.
+      - name: Fetch the pull request base
+        run: git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+
+      # Copies the two contract sources out of this checkout and records the hashes of the
+      # head, of the copies the Gradle module actually compiles, and of the base. No commit or
+      # hash is written into the scripts: a rejected revision cannot pass.
+      - name: Take the contract sources from the checkout
+        run: bash "$PROBE/scripts/provenance.sh"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - name: Install the SDK packages
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+
+      # The fixture writer is a probe file under tools/, not a core example: an ordinary
+      # checkout never compiles it. It is materialised for this one command and removed even
+      # if the command fails, so it cannot enter a core build or lint.
+      - name: Write the fixtures with the Rust store
+        run: |
+          set -euo pipefail
+          example=core/examples/api26_fixtures.rs
+          if [ -e "$example" ]; then
+            echo "refusing to replace the existing $example" >&2
+            exit 1
+          fi
+          # Both outputs must be fresh: neither this run's fixture tree nor the probe's
+          # assets may be an existing path that a writer could delete or reuse.
+          if [ -e "$OUT/fixtures" ]; then
+            echo "refusing existing fixture output $OUT/fixtures" >&2
+            exit 1
+          fi
+          if [ -e "$PROBE/app/src/main/assets/fixtures" ]; then
+            echo "refusing existing assets $PROBE/app/src/main/assets/fixtures" >&2
+            exit 1
+          fi
+          trap 'rm -f "$example"' EXIT
+          install -m 0644 "$PROBE/api26_fixtures.rs" "$example"
+          cargo run --locked --quiet --manifest-path core/Cargo.toml \
+            --example api26_fixtures -- "$OUT/fixtures"
+          rm -f "$example"
+          trap - EXIT
+          test ! -e "$example"
+          python3 "$PROBE/scripts/make-manifest.py" "$OUT/fixtures" "$PROBE/app/src/main/assets/fixtures"
+
+      - name: Build the probe APK
+        working-directory: android
+        run: ./gradlew -p "$GITHUB_WORKSPACE/$PROBE" :app:assembleDebug --no-daemon --console=plain --max-workers=2
+
+      - name: Check the APK before installing it
+        run: bash "$PROBE/scripts/check-apk.sh"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run the probe on API 26
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 26
+          target: default
+          arch: x86_64
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          script: |
+            SERIAL=emulator-5554 APK="$PROBE/app/build/outputs/apk/debug/app-debug.apk" OUT="$OUT/runtime" bash "$PROBE/run.sh"
+
+      # Runs even when a step above failed. `report.py` collects whatever facts exist into
+      # one bounded `replay-input.json`, runs the committed `check-results.py` on it with a
+      # cleared environment, and publishes `verdict.json`/`verdict.txt`, the human report and
+      # bounded diagnostic tails. It exits nonzero only when the *artifact* is incomplete or
+      # over its caps, never merely because the probe verdict is FAIL. The same step both
+      # decides and finalizes, so the index is written after every byte it covers.
+      - name: Build the artifact and run the gate
+        id: receipts
+        if: always()
+        run: |
+          set -uo pipefail
+          OUT="${OUT:-$RUNNER_TEMP/api26-probe}"
+          python3 "$PROBE/scripts/report.py" "$OUT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The pre-upload replay. The packaging step recorded one fixed package identity,
+      # sha256(REPORT-MANIFEST.sha256), as the `package-sha256` output. This step reads the
+      # published inventory once through a held no-follow descriptor, requires that exact
+      # identity, writes only the checked `replay-input.json` bytes to a fresh directory,
+      # and runs the committed `check-results.py` there with cleared environment. Its own
+      # process status must agree with its machine verdict and both verdict files must be
+      # byte-identical to the checked published bytes. No `cp`, `open()` or `cmp` by name
+      # decides the replay.
+      - name: Replay the committed gate from the artifact alone
+        id: replay
+        if: always() && steps.receipts.outcome == 'success'
+        env:
+          API26_PACKAGE_SHA256: ${{ steps.receipts.outputs.package-sha256 }}
+        run: |
+          set -euo pipefail
+          OUT="${OUT:-$RUNNER_TEMP/api26-probe}"
+          python3 "$PROBE/scripts/report.py" --replay "$OUT"
+
+      # Upload only the script-built allowlist, one explicit name per line, as one named
+      # artifact. This step is skipped when `report.py` found the artifact incomplete, over
+      # a cap or unwritable, so an over-budget or internally inconsistent receipt is never
+      # uploaded. A bounded, labeled FAIL is uploaded: the gate's verdict is in the
+      # artifact, not in the exit status of the packaging step. The installed APK, the raw
+      # runtime directory and any environment dump are never listed; retention is the
+      # minimum GitHub accepts and the job token stays read-only.
+      - name: Upload the bounded receipts
+        id: upload
+        if: always() && steps.receipts.outcome == 'success' && steps.replay.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api26-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: false
+          path: |
+            ${{ runner.temp }}/api26-probe/receipts/replay-input.json
+            ${{ runner.temp }}/api26-probe/receipts/verdict.json
+            ${{ runner.temp }}/api26-probe/receipts/verdict.txt
+            ${{ runner.temp }}/api26-probe/receipts/report.md
+            ${{ runner.temp }}/api26-probe/receipts/diag-logcat.txt
+            ${{ runner.temp }}/api26-probe/receipts/diag-activity-state.txt
+            ${{ runner.temp }}/api26-probe/receipts/diag-processes.txt
+            ${{ runner.temp }}/api26-probe/receipts/REPORT-MANIFEST.sha256
+
+      # Exact upload/download readback. The pinned download action fetches the one artifact
+      # this run uploaded into a fresh directory; its own digest check (default `error`)
+      # rejects a corrupted transfer before anything is judged. `report.py --final` then
+      # re-reads exactly the eight allowlisted names, recomputes
+      # sha256(REPORT-MANIFEST.sha256), and requires the identity recorded by the packaging
+      # step. This distinguishes the pre-upload replay above from after-download identity;
+      # it does not claim one atomic operation across the two.
+      - name: Read the uploaded artifact back
+        id: readback
+        if: always() && steps.receipts.outcome == 'success' && steps.replay.outcome == 'success' && steps.upload.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: api26-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/api26-readback/receipts
+          digest-mismatch: error
+
+      # The probe verdict turns the job red, after the bounded artifact has been uploaded.
+      - name: Enforce the verdict
+        if: always() && steps.readback.outcome == 'success'
+        env:
+          API26_PACKAGE_SHA256: ${{ steps.receipts.outputs.package-sha256 }}
+        run: |
+          set -euo pipefail
+          # Decide from the downloaded artifact, not the local packaging directory.
+          OUT="${RUNNER_TEMP}/api26-readback"
+          # The final status is the checked downloaded verdict, read once through a
+          # no-follow descriptor and index, and its package sha256 must equal the identity
+          # recorded before upload. This is an identity check, not an atomic proof across
+          # two separate operations.
+          python3 "$PROBE/scripts/report.py" --final "$OUT"
