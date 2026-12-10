@@ -26,7 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (dir, command, rest) = match args.as_slice() {
         [dir, command, rest @ ..] => (dir.clone(), command.as_str(), rest.to_vec()),
-        _ => return Err("usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|subtasks|projects|selection".into()),
+        _ => {
+            return Err(
+                "usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|subtasks|projects|selection".into(),
+            )
+        }
     };
     let store = Store::open(dir.clone())?;
     match command {
@@ -98,7 +102,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        _ => return Err("usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|subtasks|projects|selection".into()),
+        _ => {
+            return Err(
+                "usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|subtasks|projects|selection".into(),
+            )
+        }
     }
     Ok(())
 }
