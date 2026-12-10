@@ -570,14 +570,14 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		if !previous.Valid || done(original).Valid || done(subtask).Valid {
 			t.Fatal("invalid initial completion states")
 		}
-		callGo := func(op string, wantStatus int) map[string]any {
+		call := func(session *http.Cookie, op string, id any, wantStatus int) map[string]any {
 			t.Helper()
-			body, err := json.Marshal(map[string]any{"op": op, "id": original})
+			body, err := json.Marshal(map[string]any{"op": op, "id": id})
 			if err != nil {
 				t.Fatal(err)
 			}
 			r := httptest.NewRequest("POST", "/api/call", bytes.NewReader(body))
-			r.AddCookie(cookies[0])
+			r.AddCookie(session)
 			r.Header.Set("X-Lists", "1")
 			w := httptest.NewRecorder()
 			goWeb.ServeHTTP(w, r)
@@ -590,6 +590,10 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			}
 			return result
 		}
+		callGo := func(op string, wantStatus int) map[string]any {
+			t.Helper()
+			return call(cookies[0], op, original, wantStatus)
+		}
 		res := callGo("complete", 200)
 		parent := done(original)
 		if res["id"] != original || !parent.Valid || res["done"] != parent.String || done(subtask) != parent || done(alreadyDone) != previous {
@@ -601,11 +605,17 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		}
 		callGo("complete", 200)
 		parent = done(original)
-		callRust(map[string]any{"op": "reopen", "id": subtask})
+		// A second session changes the register without relying on a Rust
+		// process whose in-memory clock did not observe the Go writes.
+		other := tokenLogin(t, goWeb)
+		call(other, "reopen", subtask, 200)
+		if done(subtask).Valid {
+			t.Fatal("the second session did not reopen the subtask")
+		}
 		if callGo("undo", 200)["changed"] != float64(0) || done(original) != parent || done(subtask).Valid || done(alreadyDone) != previous {
 			t.Fatal("a stale group must be left entirely untouched")
 		}
-		callRust(map[string]any{"op": "reopen", "id": original})
+		call(other, "reopen", original, 200)
 		wont := func(id any) bool {
 			t.Helper()
 			var result bool
