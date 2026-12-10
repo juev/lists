@@ -1,4 +1,11 @@
-"""Compare the Swift read-only list projection with Rust ``Store.lists``.
+"""Compare the Swift read-only list reads with Rust ``Store``.
+
+The first claim is the list projection: ``NativeStore.lists`` against
+``Store.lists``. The second is the list picker's settings: ``inboxHidden`` and
+``defaultListId(lastUsed:)`` against ``Store.inbox_hidden`` and
+``Store.default_list_id``. Each picker case starts from a byte copy of the same
+fixture, changes only the shared ``settings`` registers (or the derived
+``lists`` rows the fallback reads), and both readers see the same store.
 
 The Rust debug example builds a disposable store in a temporary directory with
 every sort mode and priority, an archived list, a deleted list, empty and set
@@ -32,6 +39,21 @@ Copies with an unsupported schema or derived version, a text column stored as a
 blob, invalid UTF-8 text, a text instead of an integer, and a real instead of an
 integer must be refused without changing their logical data or main file, and a
 path that does not exist must not be created.
+
+The picker settings are JSON at the exact Rust boundary: a value holding
+UTF-16LE bytes is not UTF-8 JSON and must not read as a string, while escaped
+characters (an escaped list id, or an escaped U+0000) are valid strings. One
+fixture adds a live list whose id really contains U+0000, and a second live
+list with the bytes before that NUL: escaped JSON must select the exact id,
+while a raw NUL at the same byte must be malformed and fall back to the
+distinct first list, so a binding that truncates at NUL is caught. The
+equal-position case adds a disposable fixture-only index in the opposite id
+order and runs both ``ORDER BY pos`` and ``ORDER BY pos, id``, requiring
+different exact rows, so a dropped tie-break cannot pass by the table's
+storage order. The read wrapper's open mode is checked directly: the reads
+must report ``sqlite3_db_readonly`` 1 on a writable file, where a READWRITE
+connection reports 0, so the no-mutation checks cannot hide a switched open
+mode.
 
 Usage:
     check-lists-swift.py <rust lists-probe> <swift read-lists>
@@ -170,17 +192,17 @@ def copy_database(source, destination):
         src.backup(dst)
 
 
-def swift_read(native, file):
-    result = run([str(native), str(file)], SWIFT_TIMEOUT)
+def swift_read(native, file, *mode):
+    result = run([str(native), str(file), *mode], SWIFT_TIMEOUT)
     assert result.returncode == 0, result.stderr
     return rows(result.stdout)
 
 
-def swift_read_checked(native, file):
+def swift_read_checked(native, file, *mode):
     """A read whose main file and existing WAL must keep their exact bytes."""
     fields = ("main", "wal", "shm")
     before = {"main": digest(file), "wal": sidecar(file, "-wal"), "shm": sidecar(file, "-shm")}
-    result = swift_read(native, file)
+    result = swift_read(native, file, *mode)
     after = {"main": digest(file), "wal": sidecar(file, "-wal"), "shm": sidecar(file, "-shm")}
     assert_same(
         {key: after[key] for key in ("main", "wal")},
@@ -199,7 +221,7 @@ def prepare(source, destination, mutate):
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
-def expect_refusal(native, file, message):
+def expect_refusal(native, file, message, *mode):
     # A read-only open of a WAL store cannot rely on creating the shared-memory
     # index beside it: macOS answers "unable to open database file" and the read
     # never reaches the schema check. This connection therefore stays open while
@@ -209,7 +231,7 @@ def expect_refusal(native, file, message):
         before = snapshot(db)
         before_main = digest(file)
         before_side = sidecar_state(file)
-        refused = run([str(native), str(file)], SWIFT_TIMEOUT)
+        refused = run([str(native), str(file), *mode], SWIFT_TIMEOUT)
         after_main = digest(file)
         after_side = sidecar_state(file)
         db.rollback()  # end the read snapshot so the rows are read again
@@ -228,6 +250,126 @@ def expect_refusal(native, file, message):
         )
     assert after_main == before_main, "the refused read changed the main file"
     assert_same(after, before, "the refused read changed logical data")
+
+
+def rust_selection(rust, folder, lasts):
+    """The core's own `inbox_hidden` and `default_list_id` for each last used."""
+    return run([str(rust), str(folder), "selection", *lasts], RUST_TIMEOUT)
+
+
+def put_setting(db, field, value):
+    """Writes one shared settings register, keeping the SQLite storage class."""
+    db.execute(
+        "INSERT INTO fields(kind,id,field,value,stamp,dirty) "
+        "VALUES('settings','app',?,?,'000000000001-0000-000000000000',0) "
+        "ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value",
+        (field, value),
+    )
+
+
+def put_raw_text(db, field, payload):
+    """Writes TEXT whose bytes are ``payload``, NUL bytes included.
+
+    ``sqlite3`` binds ``bytes`` as a BLOB, so the cast makes the storage class
+    TEXT without the driver interpreting the bytes as UTF-8 for us.
+    """
+    put_setting(db, field, "")
+    db.execute(
+        "UPDATE fields SET value = CAST(? AS TEXT) "
+        "WHERE kind = 'settings' AND id = 'app' AND field = ?",
+        (payload, field),
+    )
+    kind, size = db.execute(
+        "SELECT typeof(value), length(CAST(value AS BLOB)) FROM fields "
+        "WHERE kind = 'settings' AND id = 'app' AND field = ?",
+        (field,),
+    ).fetchone()
+    assert kind == "text" and size == len(payload), (kind, size, len(payload))
+
+
+def json_escaped_first(value):
+    """The JSON string of ``value`` with its first character escaped as \\uXXXX."""
+    assert value and value.isascii(), value
+    assert all(char in "0123456789abcdef-" for char in value), value
+    return '"\\u%04x%s"' % (ord(value[0]), value[1:])
+
+
+def put_list(db, list_id, name, pos):
+    """Inserts one live list row with the exact bytes of ``list_id``.
+
+    The picker reads the derived ``lists`` table, so this is the row its
+    ``id = ?1`` lookup and its ``ORDER BY pos, id`` fallback see. The id may
+    contain U+0000: the checker asserts the stored bytes below so a driver
+    that truncated at the NUL could not pass silently.
+    """
+    db.execute(
+        "INSERT INTO lists(id, name, pos, archived, deleted) VALUES (?1, ?2, ?3, 0, 0)",
+        (list_id, name, pos),
+    )
+    stored = db.execute(
+        "SELECT typeof(id), length(CAST(id AS BLOB)), hex(id) FROM lists WHERE name = ?1",
+        (name,),
+    ).fetchone()
+    assert stored == ("text", len(list_id.encode("utf-8")), list_id.encode("utf-8").hex().upper()), stored
+
+
+def selection_case(source, folder, rust, native, name, mutate, lasts):
+    """One picker state: the core's answer and Swift's, on the same store."""
+    target = folder / name / "lists.sqlite"
+    prepare(source, target, mutate)
+    oracle = rust_selection(rust, target.parent, lasts)
+    assert oracle.returncode == 0, (name, oracle.stderr)
+    expected = rows(oracle.stdout)
+    assert len(expected) == len(lasts), (name, expected, lasts)
+    with closing(sqlite3.connect(str(target))) as db:
+        before = snapshot(db)
+        found, _, _ = swift_read_checked(native, target, "selection", *lasts)
+        db.rollback()
+        after = snapshot(db)
+    assert_same(found, expected, f"{name}: Swift and Rust disagree on the list picker")
+    assert_same(after, before, f"{name}: the read changed logical data")
+    return expected
+
+
+def selection_refusal(source, folder, rust, native, name, mutate, message):
+    """A setting the core cannot read as a value: both readers refuse."""
+    target = folder / name / "lists.sqlite"
+    prepare(source, target, mutate)
+    core = rust_selection(rust, target.parent, ["-"])
+    assert core.returncode != 0, f"{name}: the core accepted a malformed setting"
+    # The list projection does not read the settings: it still succeeds. This
+    # connection owns the -wal/-shm pair the read-only reader needs on macOS;
+    # a real table read (not ``SELECT 1``) makes the sidecar exist before the
+    # positive control runs.
+    with closing(sqlite3.connect(str(target))) as db:
+        db.execute("SELECT count(*) FROM lists").fetchone()
+        assert sidecar(target, "-shm") is not None, "the keeper connection has no -shm"
+        swift_read(native, target)
+    expect_refusal(native, target, message, "selection", "-")
+
+
+def open_mode_control(native, source, folder):
+    """The read wrapper reports READONLY on a writable file.
+
+    A READWRITE connection to the same file reports read-write through the same
+    SQLite API, and the reader's own control line opens exactly that, so the
+    byte checks are not the only evidence: a silent switch of the open flags
+    flips the first line. A delete-journal copy avoids the read-only WAL
+    sidecar rules of the hosted macOS runner.
+    """
+    target = folder / "open-mode" / "lists.sqlite"
+    target.parent.mkdir(parents=True)
+    copy_database(source, target)
+    with closing(sqlite3.connect(str(target))) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+        before = snapshot(db)
+    before_main = digest(target)
+    result = run([str(native), str(target), "open-mode"], SWIFT_TIMEOUT)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["read:read-only", "control:read-write"], result.stdout
+    assert digest(target) == before_main, "the open-mode control changed the main file"
+    with closing(sqlite3.connect(str(target))) as db:
+        assert_same(snapshot(db), before, "the open-mode control changed logical data")
 
 
 def self_check():
@@ -283,6 +425,10 @@ def self_check():
     assert invalid["probe"][1][0] == (b"text", b"\xff\xfe"), (
         "an invalid UTF-8 TEXT value was not captured as bytes"
     )
+    escaped_probe = "0f3c2a1b-0000-7000-8000-000000000000"
+    assert json.loads(json_escaped_first(escaped_probe)) == escaped_probe, (
+        "the escaped-id builder does not round-trip"
+    )
 
 
 def main():
@@ -325,6 +471,15 @@ def main():
 
         omega = next(row for row in oracle if row["name"] == "Ωmega")
         projects = next(row for row in oracle if row["name"] == "Projects 🚀")
+        personal = next(row for row in oracle if row["name"] == "Личное")
+        zeta = next(row for row in oracle if row["name"] == "zeta")
+        # A live id with U+0000 inside it, and the same bytes without that
+        # byte as a separate live list. A binding that stopped at the NUL
+        # would find the prefix row and answer with it instead of the exact
+        # id; the Rust oracle keeps the whole value, so the two must differ.
+        nul_prefix = "nul-prefix"
+        nul_id = nul_prefix + "\x00" + "chosen"
+        assert "\x00" in nul_id and "\x00" not in nul_prefix, (nul_id, nul_prefix)
         position = {row["id"]: index for index, row in enumerate(oracle)}
 
         # One live writer keeps every change below in the WAL and out of main.
@@ -335,6 +490,7 @@ def main():
             guard.execute("PRAGMA wal_autocheckpoint=0")
             busy, _, _ = guard.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             assert busy == 0, f"the fixture WAL could not be checkpointed: {busy}"
+            gone = guard.execute("SELECT id FROM lists WHERE name = 'Gone'").fetchone()[0]
 
             baseline_main = digest(file)
             baseline_logical = snapshot(guard)
@@ -418,6 +574,281 @@ def main():
         finally:
             guard.close()
 
+        # The list picker: `Store.inbox_hidden` and `Store.default_list_id` on
+        # copies of the same fixture. Each case changes only the shared settings
+        # registers (or the derived `lists` rows the fallback reads), so both
+        # readers see the same store; `-` means no list was used last.
+        picker = root / "selection"
+        no_last = "-"
+
+        def hidden(value):
+            return lambda db: put_setting(db, "inbox_hidden", value)
+
+        def choice(value):
+            return lambda db: put_setting(db, "new_task_list", value)
+
+        def both(hidden_value, choice_value):
+            def mutate(db):
+                put_setting(db, "inbox_hidden", hidden_value)
+                put_setting(db, "new_task_list", choice_value)
+            return mutate
+
+        def hidden_without_lists(choice_value):
+            def mutate(db):
+                put_setting(db, "inbox_hidden", "true")
+                put_setting(db, "new_task_list", choice_value)
+                db.execute("UPDATE lists SET archived = 1 WHERE id != 'inbox'")
+            return mutate
+
+        def hidden_utf16(choice_value):
+            def mutate(db):
+                put_setting(db, "inbox_hidden", "true")
+                put_raw_text(db, "new_task_list", choice_value.encode("utf-16-le"))
+            return mutate
+
+        def hidden_raw_nul(choice_value):
+            def mutate(db):
+                put_setting(db, "inbox_hidden", "true")
+                put_raw_text(db, "new_task_list", b'"\x00' + choice_value.encode() + b'"')
+            return mutate
+
+        def escaped_live_nul():
+            """Escaped JSON of the live id that really holds U+0000."""
+            def mutate(db):
+                put_list(db, nul_prefix, "nul prefix", "y")
+                put_list(db, nul_id, "nul chosen", "z")
+                put_setting(db, "inbox_hidden", "false")
+                put_setting(db, "new_task_list", json.dumps(nul_id))
+            return mutate
+
+        def hidden_raw_live_nul():
+            """The same id bytes in JSON, with the NUL left raw: malformed."""
+            def mutate(db):
+                put_list(db, nul_prefix, "nul prefix", "y")
+                put_list(db, nul_id, "nul chosen", "z")
+                put_setting(db, "inbox_hidden", "true")
+                put_raw_text(db, "new_task_list", b'"' + nul_id.encode("utf-8") + b'"')
+            return mutate
+
+        def hidden_first(candidate):
+            """The candidate sorts first, so removing its filter would select it."""
+            def mutate(db):
+                put_setting(db, "inbox_hidden", "true")
+                put_setting(db, "new_task_list", '"inbox"')
+                db.execute("UPDATE lists SET pos = '' WHERE id = ?", (candidate,))
+            return mutate
+
+        def hidden_pos_tie():
+            def mutate(db):
+                put_setting(db, "inbox_hidden", "true")
+                put_setting(db, "new_task_list", '"inbox"')
+                db.execute(
+                    "UPDATE lists SET pos = '' "
+                    "WHERE deleted = 0 AND archived = 0 AND id != 'inbox'"
+                )
+                # Fixture-only, in the disposable copy: a covering index in
+                # the opposite id order. `ORDER BY pos` can scan it and
+                # returns the greatest id; `ORDER BY pos, id` has to sort the
+                # last term and returns the least. Without this the WITHOUT
+                # ROWID table is already in id order, so dropping the
+                # tie-break would still look right. The checker runs both
+                # queries and requires different exact rows, instead of
+                # trusting the plan.
+                db.execute(
+                    "CREATE INDEX picker_pos_tie_probe "
+                    "ON lists(pos ASC, id DESC, deleted, archived)"
+                )
+            return mutate
+
+        def invalid_text(field):
+            def mutate(db):
+                put_setting(db, field, "true")
+                db.execute(
+                    "UPDATE fields SET value = CAST(X'FFFE' AS TEXT) "
+                    "WHERE kind = 'settings' AND id = 'app' AND field = ?",
+                    (field,),
+                )
+            return mutate
+
+        selection_cases = [
+            # R121 visibility: only the JSON literal `true` hides Inbox.
+            ("absent", lambda db: None, [no_last]),
+            ("hidden-true", hidden("true"), [no_last]),
+            ("hidden-false", hidden("false"), [no_last]),
+            ("hidden-number", hidden("1"), [no_last]),
+            ("hidden-string", hidden('"true"'), [no_last]),
+            ("hidden-null", hidden("null"), [no_last]),
+            ("hidden-invalid-json", hidden("not json"), [no_last]),
+            ("hidden-empty", hidden(""), [no_last]),
+            # R40 selection while Inbox is shown: the chosen list, `last`, or Inbox.
+            ("choice-inbox", choice('"inbox"'), [no_last]),
+            ("choice-empty", choice('""'), [no_last]),
+            ("choice-number", choice("42"), [no_last]),
+            ("choice-null", choice("null"), [no_last]),
+            ("choice-missing", choice('"nope"'), [no_last]),
+            ("choice-list", choice(json.dumps(projects["id"])), [no_last]),
+            ("choice-archived", choice(json.dumps(personal["id"])), [no_last]),
+            ("choice-deleted", choice(json.dumps(gone)), [no_last]),
+            # A valid id with a character written as a JSON escape must still
+            # select that non-default list, not fall back to Inbox.
+            ("choice-escaped-list", choice(json_escaped_first(projects["id"])), [no_last]),
+            # The core parses UTF-8 JSON only: UTF-16LE bytes and a raw NUL are
+            # malformed, while an escaped U+0000 is a valid (non-list) string.
+            ("hidden-choice-utf16le-list", hidden_utf16(json.dumps(projects["id"])), [no_last]),
+            ("hidden-choice-raw-nul-list", hidden_raw_nul(projects["id"]), [no_last]),
+            ("hidden-choice-escaped-nul", both("true", '"\\u0000"'), [no_last]),
+            # The live id itself holds U+0000. Its escaped JSON selects that
+            # exact id (and a truncated binding would hit the prefix list);
+            # the same bytes with a raw NUL are malformed JSON and fall back
+            # to zeta, which is neither list.
+            ("choice-escaped-live-nul", escaped_live_nul(), [no_last]),
+            ("hidden-choice-raw-live-nul", hidden_raw_live_nul(), [no_last]),
+            ("last-shown", choice('"last"'),
+             [no_last, projects["id"], personal["id"], gone, "inbox", "nope"]),
+            # Hidden Inbox is not a candidate; the fallback is the first live list.
+            ("hidden-choice-inbox", both("true", '"inbox"'), [no_last]),
+            ("hidden-choice-list", both("true", json.dumps(projects["id"])), [no_last]),
+            ("hidden-choice-archived", both("true", json.dumps(personal["id"])), [no_last]),
+            ("hidden-last", both("true", '"last"'),
+             [no_last, projects["id"], personal["id"], gone, "inbox"]),
+            ("hidden-no-list", hidden_without_lists('"inbox"'), [no_last]),
+            # The fallback's filters are load-bearing: each candidate sorts
+            # first and would win if its deleted/archived filter were removed.
+            ("hidden-first-deleted", hidden_first(gone), [no_last]),
+            ("hidden-first-archived", hidden_first(personal["id"]), [no_last]),
+            # Equal positions must tie-break on the id in the picker fallback,
+            # not only in the list projection's query.
+            ("hidden-pos-tie", hidden_pos_tie(), [no_last]),
+        ]
+        selection_refusals = [
+            ("hidden-blob", hidden(b"true"), "invalid text column"),
+            ("hidden-invalid-utf8", invalid_text("inbox_hidden"), "invalid UTF-8 text column"),
+            ("choice-blob", choice(b'"inbox"'), "invalid text column"),
+            ("choice-invalid-utf8", invalid_text("new_task_list"), "invalid UTF-8 text column"),
+        ]
+        picker_expected = {}
+        for name, mutate, lasts in selection_cases:
+            picker_expected[name] = selection_case(file, picker, rust, native, name, mutate, lasts)
+        for name, mutate, message in selection_refusals:
+            selection_refusal(file, picker, rust, native, name, mutate, message)
+
+        # The oracle must show the intended rule, not only agree with Swift.
+        assert picker_expected["absent"][0] == {
+            "inbox_hidden": False, "last_used": None, "default_list_id": "inbox"}
+        assert picker_expected["hidden-true"][0] == {
+            "inbox_hidden": True, "last_used": None, "default_list_id": zeta["id"]}
+        assert picker_expected["hidden-number"][0]["inbox_hidden"] is False
+        assert picker_expected["choice-archived"][0]["default_list_id"] == "inbox"
+        assert picker_expected["choice-deleted"][0]["default_list_id"] == "inbox"
+        assert picker_expected["last-shown"][1]["default_list_id"] == projects["id"]
+        assert picker_expected["last-shown"][2]["default_list_id"] == "inbox"
+        assert picker_expected["hidden-last"][1]["default_list_id"] == projects["id"]
+        assert picker_expected["hidden-last"][2]["default_list_id"] == zeta["id"]
+        assert picker_expected["hidden-last"][4]["default_list_id"] == zeta["id"]
+        assert picker_expected["hidden-no-list"][0]["default_list_id"] == "inbox"
+        assert picker_expected["choice-escaped-list"][0]["default_list_id"] == projects["id"]
+        # UTF-16LE and a raw NUL are malformed JSON here; an escaped U+0000 is a
+        # valid non-list string. With Inbox hidden the expected answer is the
+        # first live list, not the list a UTF-16 guess would decode or Inbox.
+        assert picker_expected["hidden-choice-utf16le-list"][0]["default_list_id"] == zeta["id"]
+        assert picker_expected["hidden-choice-raw-nul-list"][0]["default_list_id"] == zeta["id"]
+        assert picker_expected["hidden-choice-escaped-nul"][0]["default_list_id"] == zeta["id"]
+        # The exact live id, not its prefix and not a fallback: escaped JSON
+        # decodes U+0000 to a real NUL byte and the `lists` lookup keeps it.
+        assert picker_expected["choice-escaped-live-nul"][0]["default_list_id"] == nul_id
+        # A raw NUL in the same JSON is malformed, so the hidden-Inbox
+        # fallback is zeta, distinct from both the exact id and its prefix.
+        assert picker_expected["hidden-choice-raw-live-nul"][0]["default_list_id"] == zeta["id"]
+        assert zeta["id"] not in (nul_id, nul_prefix, "inbox"), zeta["id"]
+        assert picker_expected["hidden-first-deleted"][0]["default_list_id"] == zeta["id"]
+        assert picker_expected["hidden-first-archived"][0]["default_list_id"] == zeta["id"]
+        live_ids = [row["id"] for row in oracle if row["id"] != "inbox" and not row["archived"]]
+        assert picker_expected["hidden-pos-tie"][0]["default_list_id"] == min(live_ids)
+
+        # Bytes, not only the parsed answer: the live id holds a real U+0000,
+        # its escaped setting holds the backslash-u escape, and the raw-NUL
+        # copy holds the byte itself. The prefix row is live and distinct, so
+        # a binding that stopped at the NUL would answer with the prefix and
+        # disagree with the Rust oracle.
+        escaped_copy = picker / "choice-escaped-live-nul" / "lists.sqlite"
+        with closing(sqlite3.connect(str(escaped_copy))) as db:
+            stored = db.execute(
+                "SELECT typeof(id), length(CAST(id AS BLOB)), hex(id) FROM lists "
+                "WHERE name = 'nul chosen'"
+            ).fetchone()
+            exact = db.execute(
+                "SELECT count(*) FROM lists WHERE id = ?1 AND deleted = 0 AND archived = 0",
+                (nul_id,),
+            ).fetchone()[0]
+            prefix = db.execute(
+                "SELECT count(*) FROM lists WHERE id = ?1 AND deleted = 0 AND archived = 0",
+                (nul_prefix,),
+            ).fetchone()[0]
+            escaped = db.execute(
+                "SELECT typeof(value), length(CAST(value AS BLOB)), hex(value) "
+                "FROM fields WHERE kind = 'settings' AND id = 'app' AND field = 'new_task_list'"
+            ).fetchone()
+        wanted_escaped = json.dumps(nul_id).encode("utf-8")
+        assert stored == ("text", len(nul_id.encode("utf-8")), nul_id.encode("utf-8").hex().upper()), stored
+        assert exact == 1 and prefix == 1, (exact, prefix)
+        assert escaped == ("text", len(wanted_escaped), wanted_escaped.hex().upper()), escaped
+        assert b"\x00" not in wanted_escaped, wanted_escaped
+
+        raw_copy = picker / "hidden-choice-raw-live-nul" / "lists.sqlite"
+        with closing(sqlite3.connect(str(raw_copy))) as db:
+            raw = db.execute(
+                "SELECT typeof(value), length(CAST(value AS BLOB)), hex(value) "
+                "FROM fields WHERE kind = 'settings' AND id = 'app' AND field = 'new_task_list'"
+            ).fetchone()
+        wanted_raw = b'"' + nul_id.encode("utf-8") + b'"'
+        assert raw == ("text", len(wanted_raw), wanted_raw.hex().upper()), raw
+        assert b"\x00" in wanted_raw
+
+        # The fallback filters are load-bearing, not merely present: the
+        # candidate each case moves first would be selected without its filter.
+        def first_list(path, deleted=True, archived=True):
+            query = "SELECT id FROM lists WHERE id != 'inbox'"
+            if deleted:
+                query += " AND deleted = 0"
+            if archived:
+                query += " AND archived = 0"
+            query += " ORDER BY pos, id LIMIT 1"
+            with closing(sqlite3.connect(str(path))) as db:
+                return db.execute(query).fetchone()[0]
+
+        deleted_copy = picker / "hidden-first-deleted" / "lists.sqlite"
+        assert first_list(deleted_copy) == zeta["id"]
+        assert first_list(deleted_copy, deleted=False) == gone, (
+            "the deleted fallback candidate does not win without its filter"
+        )
+        archived_copy = picker / "hidden-first-archived" / "lists.sqlite"
+        assert first_list(archived_copy) == zeta["id"]
+        assert first_list(archived_copy, archived=False) == personal["id"], (
+            "the archived fallback candidate does not win without its filter"
+        )
+        tie_copy = picker / "hidden-pos-tie" / "lists.sqlite"
+        with closing(sqlite3.connect(str(tie_copy))) as db:
+            tied = [row[0] for row in db.execute(
+                "SELECT id FROM lists WHERE deleted = 0 AND archived = 0 AND id != 'inbox'")]
+            positions = {db.execute("SELECT pos FROM lists WHERE id = ?", (one,)).fetchone()[0]
+                         for one in tied}
+            wanted = db.execute(
+                "SELECT id FROM lists WHERE deleted = 0 AND archived = 0 AND id != 'inbox' "
+                "ORDER BY pos, id LIMIT 1"
+            ).fetchone()[0]
+            control = db.execute(
+                "SELECT id FROM lists WHERE deleted = 0 AND archived = 0 AND id != 'inbox' "
+                "ORDER BY pos LIMIT 1"
+            ).fetchone()[0]
+        assert len(tied) >= 2 and positions == {""}, (tied, positions)
+        assert wanted == min(tied), (wanted, tied)
+        assert control in tied and control != wanted, (
+            "the pos-tie fixture does not discriminate: ORDER BY pos returns "
+            f"{control!r}, ORDER BY pos, id returns {wanted!r} on {tied!r}"
+        )
+
+        open_mode_control(native, file, root / "controls")
+
         # An unsupported schema or derived version is refused before any row is
         # read, and the file is left as it was.
         for name, key in [("bad-schema", "schema_version"), ("bad-derived", "derived_version")]:
@@ -476,10 +907,21 @@ def main():
     print(
         "PASS: Swift read-only lists equal Rust Store.lists (order, archived, deleted, "
         "Unicode, every sort/priority, counts) on a WAL store, including uncheckpointed "
-        "WAL visibility, id tie-break and log_of; logical data (meta, fields, lists, tasks "
-        "with storage classes) and main/WAL bytes unchanged; unsupported schema/derived "
-        "version and malformed storage/UTF-8 refused without mutation or partial output; "
-        "no database created"
+        "WAL visibility, id tie-break and log_of; the list picker's inboxHidden and "
+        "defaultListId(lastUsed:) equal Store.inbox_hidden and Store.default_list_id for "
+        "visibility, selection and fallback cases (UTF-16LE and raw NUL read as malformed "
+        "JSON, an escaped id and an escaped U+0000 as strings, a live id with an embedded "
+        "U+0000 is selected exactly while the same bytes with a raw NUL fall back to the "
+        "distinct first list, and the prefix row makes a NUL-truncating bind visible; "
+        "deleted/archived fallback candidates would win without their filters; a "
+        "fixture-only opposite-id index makes equal positions return different exact rows "
+        "for ORDER BY pos and ORDER BY pos, id), "
+        "and both refuse a settings value that is not UTF-8 TEXT; the reads report a "
+        "read-only SQLite connection while the control reports read-write; every picker read "
+        "was checked for unchanged logical data and main/WAL bytes; the projection's logical "
+        "data (meta, fields, lists, tasks with storage classes) and main/WAL bytes unchanged; "
+        "unsupported schema/derived version and malformed storage/UTF-8 refused without "
+        "mutation or partial output; no database created"
     )
 
 

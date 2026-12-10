@@ -1,13 +1,17 @@
 //! A test-only oracle for the native list projection: it builds a disposable
 //! store with the pinned Rust rules and prints `Store.lists` as JSON, one
-//! object per line, in the order the core returns them.
+//! object per line, in the order the core returns them, or the two shared
+//! settings of the list picker as `Store.inbox_hidden` and
+//! `Store.default_list_id` read them.
 //!
 //! ```text
 //! cargo run --example lists-probe -- <data folder> fixture
 //! cargo run --example lists-probe -- <data folder> lists
+//! cargo run --example lists-probe -- <data folder> selection [<last used>...]
 //! ```
 //!
-//! It is not part of a product target. The checker in
+//! In `selection`, `-` stands for no list used last. It is not part of a
+//! product target. The checker in
 //! `docs/research/platform-native/check-lists-swift.py` points it at a
 //! temporary directory only.
 
@@ -15,9 +19,9 @@ use lists_core::{NewTask, Priority, SortMode, Store};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (dir, command) = match args.as_slice() {
-        [dir, command] => (dir.clone(), command.as_str()),
-        _ => return Err("usage: lists-probe <data folder> fixture|lists".into()),
+    let (dir, command, rest) = match args.as_slice() {
+        [dir, command, rest @ ..] => (dir.clone(), command.as_str(), rest.to_vec()),
+        _ => return Err("usage: lists-probe <data folder> fixture|lists|selection".into()),
     };
     let store = Store::open(dir)?;
     match command {
@@ -41,7 +45,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        _ => return Err("usage: lists-probe <data folder> fixture|lists".into()),
+        "selection" => {
+            let hidden = store.inbox_hidden()?;
+            let lasts: Vec<Option<&str>> = if rest.is_empty() {
+                vec![None]
+            } else {
+                rest.iter()
+                    .map(|raw| if raw.as_str() == "-" { None } else { Some(raw.as_str()) })
+                    .collect()
+            };
+            for last in lasts {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "inbox_hidden": hidden,
+                        "last_used": last,
+                        "default_list_id": store.default_list_id(last.map(str::to_string))?,
+                    })
+                );
+            }
+        }
+        _ => return Err("usage: lists-probe <data folder> fixture|lists|selection".into()),
     }
     Ok(())
 }
