@@ -77,9 +77,14 @@ builds nor the default branch should switch to the replacement before parity.
   acknowledgement, Go retries without replacing the file. Compaction
   keeps the log until its marker is published; a fresh Rust device
   reads the Go gzip snapshot after the log is gone (S8–S11, S45, S46).
+- `TestExchangePlainFolderBlobsWithRust` transfers attachments in both
+  directions, rejects a bad hash and an over-limit download, and retries
+  the download when the correct bytes arrive. An incomplete field pass
+  keeps unneeded content. After a complete pass, Go deletes it and
+  retries the `gone` register write if interrupted (S13, S34, S47, S48).
 - The server still disables sync. The folder pass does not yet create
-  or switch vaults, move legacy storage, transfer attachments, or
-  support encrypted data.
+  or switch vaults, move legacy storage, fetch on demand, or support
+  encrypted data.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 
