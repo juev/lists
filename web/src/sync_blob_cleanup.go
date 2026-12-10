@@ -12,7 +12,7 @@ import (
 	"github.com/juev/lists/web/internal/store"
 )
 
-func prunePlainFolderBlobs(ctx context.Context, db *sql.DB, local, folder *os.Root, now time.Time, checkBinding func() error) ([]error, error) {
+func prunePlainBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, now time.Time, checkBinding func() error) ([]error, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -29,14 +29,14 @@ func prunePlainFolderBlobs(ctx context.Context, db *sql.DB, local, folder *os.Ro
 	w := importWriter{registerProjector: registerProjector{ctx: ctx, tx: tx}}
 	dropped, err := w.strings(`SELECT a.sha256 FROM attachments a JOIN fields f
 		ON (f.kind='attachment' AND f.id=a.id AND f.field='deleted') OR (f.kind='task' AND f.id=a.task_id AND f.field='purged')
-		WHERE a.sha256 NOT IN (` + neededFolderBlobs + `)
+		WHERE a.sha256 NOT IN (` + neededSyncBlobs + `)
 		GROUP BY a.sha256 HAVING coalesce(
 			(SELECT g.stamp FROM fields g WHERE g.kind='blob' AND g.id=a.sha256 AND g.field='gone'),'')<=max(f.stamp)
 		ORDER BY a.sha256`)
 	if err != nil {
 		return nil, err
 	}
-	needed, err := w.strings(neededFolderBlobs)
+	needed, err := w.strings(neededSyncBlobs)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +55,7 @@ func prunePlainFolderBlobs(ctx context.Context, db *sql.DB, local, folder *os.Ro
 		if err := checkBinding(); err != nil {
 			return problems, err
 		}
-		if err := removeFolderBlob(folder, "lists/blobs/"+digest[:2]+"/"+digest); err != nil {
+		if err := remote.removeBlob("lists/blobs/" + digest[:2] + "/" + digest); err != nil {
 			problems = append(problems, err)
 			continue
 		}

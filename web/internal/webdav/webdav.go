@@ -63,6 +63,12 @@ func (s *Store) request(method, name string, body io.Reader, headers map[string]
 	if err != nil {
 		return nil, err
 	}
+	if data, ok := body.(sizedBody); ok {
+		req.ContentLength = data.size
+		if data.size == 0 {
+			req.Body = http.NoBody
+		}
+	}
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
@@ -94,19 +100,27 @@ func readBody(body io.Reader, limit int64) ([]byte, error) {
 }
 
 func (s *Store) Get(name string, limit int64) ([]byte, error) {
+	body, err := s.OpenRead(name)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	return readBody(body, limit)
+}
+
+func (s *Store) OpenRead(name string) (io.ReadCloser, error) {
 	res, err := s.request(http.MethodGet, name, nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
-	switch res.StatusCode {
-	case http.StatusOK:
-		return readBody(res.Body, limit)
-	case http.StatusNotFound:
-		return nil, fs.ErrNotExist
-	default:
-		return nil, statusError(http.MethodGet, res.StatusCode)
+	if res.StatusCode == http.StatusOK {
+		return res.Body, nil
 	}
+	res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, fs.ErrNotExist
+	}
+	return nil, statusError(http.MethodGet, res.StatusCode)
 }
 
 func (s *Store) List(dir string) ([]string, error) {
@@ -186,80 +200,133 @@ func (s *Store) SyncDir(string) error { return nil }
 // Put stages a complete object, then publishes it with MOVE. Immutable
 // objects can be acknowledged on retry only if their stored bytes match.
 func (s *Store) Put(name string, body []byte, replace bool, beforePublish func() error) error {
-	if !filePath(name) {
-		return fs.ErrInvalid
-	}
-	if err := beforePublish(); err != nil {
-		return err
-	}
-	if !replace {
-		found, err := s.sameObject(name, body)
-		if err != nil || found {
+	verify := func(source io.Reader) error {
+		current, err := readBody(source, int64(len(body)))
+		if err != nil {
 			return err
 		}
-	}
-	part := path.Join(path.Dir(name), ".lists-"+rand.Text()+".part")
-	defer s.Remove(part)
-	code, err := s.putWithParents(part, body, nil)
-	if err != nil {
-		return err
-	}
-	if !successful(code) {
-		return statusError(http.MethodPut, code)
-	}
-	if err := beforePublish(); err != nil {
-		return err
-	}
-	overwrite := "F"
-	if replace {
-		overwrite = "T"
-	}
-	code, err = s.status("MOVE", part, nil, map[string]string{"Destination": s.target(name).String(), "Overwrite": overwrite})
-	if err != nil || successful(code) {
-		return err
-	}
-	if code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented {
-		// S49: a server without MOVE can still publish with a conditional PUT.
-		if err := beforePublish(); err != nil {
-			return err
+		if !bytes.Equal(current, body) {
+			return fmt.Errorf("different WebDAV object already exists: %w", fs.ErrExist)
 		}
-		headers := map[string]string{}
-		if !replace {
-			headers["If-None-Match"] = "*"
-		}
-		code, err = s.putWithParents(name, body, headers)
-		if err != nil || successful(code) {
-			return err
-		}
-		if code != http.StatusPreconditionFailed || replace {
-			return statusError(http.MethodPut, code)
-		}
-	} else if code != http.StatusPreconditionFailed || replace {
-		return statusError("MOVE", code)
+		return nil
 	}
-	found, err := s.sameObject(name, body)
-	if err != nil || found {
-		return err
-	}
-	return statusError("MOVE", code)
+	upload := objectUpload{name: name, source: bytes.NewReader(body), size: int64(len(body)), replace: replace, verify: verify}
+	_, err := s.publish(upload, beforePublish)
+	return err
 }
 
-func (s *Store) sameObject(name string, body []byte) (bool, error) {
-	current, err := s.Get(name, int64(len(body)))
+// PutStream publishes an immutable object. The caller supplies its size and
+// checks both staged and existing content with verify, without buffering it.
+func (s *Store) PutStream(name string, source io.ReaderAt, size int64, verify func(io.Reader) error, beforePublish func() error) (bool, error) {
+	return s.publish(objectUpload{name: name, source: source, size: size, verify: verify, verifyStaged: true}, beforePublish)
+}
+
+type sizedBody struct {
+	io.Reader
+	size int64
+}
+
+type objectUpload struct {
+	name         string
+	source       io.ReaderAt
+	size         int64
+	replace      bool
+	verify       func(io.Reader) error
+	verifyStaged bool
+}
+
+func (s *Store) publish(upload objectUpload, beforePublish func() error) (bool, error) {
+	if !filePath(upload.name) || upload.size < 0 {
+		return false, fs.ErrInvalid
+	}
+	if err := beforePublish(); err != nil {
+		return false, err
+	}
+	if !upload.replace {
+		found, err := s.checkObject(upload.name, upload.verify)
+		if err != nil || found {
+			return false, err
+		}
+	}
+	part := path.Join(path.Dir(upload.name), ".lists-"+rand.Text()+".part")
+	defer s.Remove(part)
+	code, err := s.putWithParents(part, upload, nil)
+	if err != nil {
+		return false, err
+	}
+	if !successful(code) {
+		return false, statusError(http.MethodPut, code)
+	}
+	if upload.verifyStaged {
+		if err := s.verifyUploaded(part, upload.verify); err != nil {
+			return false, err
+		}
+	}
+	if err := beforePublish(); err != nil {
+		return false, err
+	}
+	overwrite := "F"
+	if upload.replace {
+		overwrite = "T"
+	}
+	code, err = s.status("MOVE", part, nil, map[string]string{"Destination": s.target(upload.name).String(), "Overwrite": overwrite})
+	if err != nil || successful(code) {
+		return err == nil, err
+	}
+	if code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented {
+		// A server without MOVE can still publish with a conditional PUT.
+		if err := beforePublish(); err != nil {
+			return false, err
+		}
+		headers := map[string]string{}
+		if !upload.replace {
+			headers["If-None-Match"] = "*"
+		}
+		code, err = s.putWithParents(upload.name, upload, headers)
+		if err != nil {
+			return false, err
+		}
+		if successful(code) {
+			if upload.verifyStaged {
+				err = s.verifyUploaded(upload.name, upload.verify)
+			}
+			return err == nil, err
+		}
+		if code != http.StatusPreconditionFailed || upload.replace {
+			return false, statusError(http.MethodPut, code)
+		}
+	} else if code != http.StatusPreconditionFailed || upload.replace {
+		return false, statusError("MOVE", code)
+	}
+	return false, s.verifyUploaded(upload.name, upload.verify)
+}
+
+func (s *Store) checkObject(name string, verify func(io.Reader) error) (bool, error) {
+	body, err := s.OpenRead(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if !bytes.Equal(current, body) {
-		return false, fmt.Errorf("different WebDAV object already exists: %w", fs.ErrExist)
-	}
-	return true, nil
+	return true, errors.Join(verify(body), body.Close())
 }
 
-func (s *Store) putWithParents(name string, data []byte, headers map[string]string) (int, error) {
-	put := func() (int, error) { return s.status(http.MethodPut, name, bytes.NewReader(data), headers) }
+func (s *Store) verifyUploaded(name string, verify func(io.Reader) error) error {
+	found, err := s.checkObject(name, verify)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("WebDAV did not retain the uploaded object")
+	}
+	return nil
+}
+
+func (s *Store) putWithParents(name string, upload objectUpload, headers map[string]string) (int, error) {
+	put := func() (int, error) {
+		return s.status(http.MethodPut, name, sizedBody{io.NewSectionReader(upload.source, 0, upload.size), upload.size}, headers)
+	}
 	code, err := put()
 	parent := path.Dir(name) + "/"
 	if err != nil {

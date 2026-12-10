@@ -86,7 +86,7 @@ builds nor the default branch should switch to the replacement before parity.
   or switch vaults, move legacy storage, fetch on demand, or support
   encrypted data.
 
-## WebDAV: plaintext registers
+## WebDAV: plaintext registers and attachments
 
 - `TestExchangePlainWebDAVRegistersWithRust` uses the Rust WebDAV example
   and two Rust CLI stores. Go reads a Rust edit and publishes its own.
@@ -98,9 +98,15 @@ builds nor the default branch should switch to the replacement before parity.
   a dropped connection. It also checks that a connection failure into
   an existing collection is not retried. The transport tests reject a
   redirect and use a conditional PUT when the server does not allow MOVE.
-- This covers a register pass on an existing plaintext WebDAV vault.
-  The server does not yet run it. WebDAV attachment transfer, encryption,
-  and migration from the old vault layout remain open.
+- `TestExchangePlainWebDAVBlobsWithRust` transfers attachments in both
+  directions. Go rejects corrupt bytes before saving a download or
+  publishing a staged upload. After a successful attachment `MOVE`
+  with a lost reply, Go verifies the existing file and records it
+  without another upload. After a complete pull, Go removes unneeded
+  content on WebDAV and queues the `gone` register (S13, S34, S47, S48).
+- These tests use an existing plaintext WebDAV vault. The server does
+  not yet run sync. Fetch on demand, encryption, and migration from
+  the old vault layout remain open.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

@@ -58,16 +58,7 @@ func TestExchangePlainWebDAVRegistersWithRust(t *testing.T) {
 
 	sender, receiver := t.TempDir(), t.TempDir()
 	id := strings.TrimSpace(importRust(t, cli, sender, "add", "Go and Rust share a vault"))
-	rust := func(data string, args ...string) string {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), cli, append([]string{data}, args...)...)
-		cmd.Env = append(os.Environ(), "LISTS_PASSWORD=secret")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("Rust %v: %v: %s", args, err, out)
-		}
-		return string(out)
-	}
+	rust := rustWebDAVCLI(t, cli)
 	rust(sender, "webdav", address, "user")
 	rust(sender, "sync")
 	rust(receiver, "webdav", address, "user")
@@ -143,6 +134,20 @@ func TestExchangePlainWebDAVRegistersWithRust(t *testing.T) {
 	rust(fresh, "sync")
 	if got := rust(fresh, "list"); got != "inbox\t\t"+title+"\n" {
 		t.Fatalf("new Rust device did not recover from the Go snapshot: %q", got)
+	}
+}
+
+func rustWebDAVCLI(t *testing.T, cli string) func(string, ...string) string {
+	t.Helper()
+	return func(data string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), cli, append([]string{data}, args...)...)
+		cmd.Env = append(os.Environ(), "LISTS_PASSWORD=secret")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Rust %v: %v: %s", args, err, out)
+		}
+		return string(out)
 	}
 }
 
