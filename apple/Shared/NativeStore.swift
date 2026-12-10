@@ -225,9 +225,26 @@ struct NativeStore {
     /// `Store.subtasks`: non-deleted, non-purged rows of this effective parent,
     /// in position and id order. The parent itself need not be present.
     func subtasks(parentID: String) throws -> [TaskItem] {
+        try queryTasks(
+            "WHERE t.eff_parent = ?1 AND t.deleted = 0 AND t.purged = 0 ORDER BY t.pos, t.id",
+            [parentID]
+        )
+    }
+
+    /// `Store.projects`: open, live top-level projects in effective list order.
+    /// A missing list is not archived; its position sorts as NULL after Inbox.
+    func projects() throws -> [TaskItem] {
+        try queryTasks("""
+            WHERE t.eff_deleted = 0 AND t.log_of IS NULL
+              AND t.eff_list NOT IN (SELECT id FROM lists WHERE archived = 1)
+              AND t.project = 1 AND t.done IS NULL AND t.eff_parent IS NULL
+            ORDER BY t.eff_list != 'inbox', (SELECT pos FROM lists WHERE id = t.eff_list), t.eff_list, t.pos, t.id
+            """)
+    }
+
+    private func queryTasks(_ tail: String, _ values: [String] = []) throws -> [TaskItem] {
         try read { db in
-            let sql = Self.taskProjection + " WHERE t.eff_parent = ?1 AND t.deleted = 0 AND t.purged = 0 ORDER BY t.pos, t.id"
-            return try Self.statement(db, sql, [parentID]) { row -> [TaskItem] in
+            try Self.statement(db, Self.taskProjection + " " + tail, values) { row -> [TaskItem] in
                 var tasks: [TaskItem] = []
                 while true {
                     switch sqlite3_step(row) {
@@ -513,8 +530,8 @@ struct NativeStore {
         FROM lists l WHERE l.deleted = 0 ORDER BY l.id != 'inbox', l.pos, l.id
         """
 
-    /// `TASK_COLUMNS` (core/src/store.rs), shared by `Store.task` and
-    /// `Store.subtasks`, including effective project dates and `undoable`.
+    /// `TASK_COLUMNS` (core/src/store.rs), including effective project dates
+    /// and `undoable`.
     private static let taskProjection = """
         SELECT
         t.id, t.eff_list, t.eff_parent,

@@ -34,6 +34,12 @@ fixture distinguishes effective from raw parents, ties, deleted/purged children,
 and children that are themselves projects, repeat logs or in an archived list.
 Swift reads the uncheckpointed WAL; Rust opens a separate SQLite backup.
 
+The fifth claim is ``NativeStore.projects()`` against ``Store.projects``.
+It compares ordered, complete rows and a successful empty read, and refuses a
+malformed later row without printing a prefix. It uses the same WAL/backup split
+as subtasks, with synthetic rows that distinguish the exact effective-state
+predicates from filters on raw flags or list existence.
+
 Both sides are compared as parsed JSON, not as text: a ``bool`` is not the
 integer ``1``, an integer is not the real ``1.0``, the key order of an object is
 immaterial and the row order of the projection is kept. The same strict rule
@@ -741,17 +747,18 @@ def task_claim(native, rust, root):
                    index["full"], tables=TASK_SNAPSHOT_TABLES)
 
     subtasks_claim(native, rust, source, root, index)
+    projects_claim(native, rust, source, root)
 
 
-def rust_subtasks(rust, target, root, parent_id, before):
+def rust_task_collection(rust, target, root, before, *mode):
     # Store::open can checkpoint. Give it its own copy of all committed pages,
     # including those that have not reached the Swift fixture's main file.
-    with tempfile.TemporaryDirectory(prefix="subtasks-rust-", dir=root) as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"{mode[0]}-rust-", dir=root) as tmp:
         copy = Path(tmp) / "lists.sqlite"
         copy_database(target, copy)
         with closing(sqlite3.connect(str(copy))) as db:
-            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the Rust subtask snapshot differs")
-        core = run([str(rust), tmp, "subtasks", parent_id], RUST_TIMEOUT)
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the Rust backup snapshot differs")
+        core = run([str(rust), tmp, *mode], RUST_TIMEOUT)
         with closing(sqlite3.connect(str(copy))) as db:
             assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the oracle changed its fixture rows")
         return core
@@ -822,7 +829,7 @@ def subtasks_claim(native, rust, source, root, index):
 
         before = snapshot(db, TASK_SNAPSHOT_TABLES)
         for parent_id, expected_ids in cases:
-            core = rust_subtasks(rust, target, root, parent_id, before)
+            core = rust_task_collection(rust, target, root, before, "subtasks", parent_id)
             assert core.returncode == 0, (parent_id, core.stderr)
             oracle = rows(core.stdout)
             assert all(set(row) == TASK_KEYS for row in oracle), (parent_id, oracle)
@@ -843,13 +850,131 @@ def subtasks_claim(native, rust, source, root, index):
         malformed = snapshot(db, TASK_SNAPSHOT_TABLES)
         malformed_wal = sidecar(target, "-wal")
         assert malformed_wal is not None and malformed_wal["bytes"] > wal["bytes"]
-        core = rust_subtasks(rust, target, root, parent, malformed)
+        core = rust_task_collection(rust, target, root, malformed, "subtasks", parent)
         assert core.returncode != 0 and core.stdout == "", (core.returncode, core.stdout, core.stderr)
         assert "Invalid column type" in core.stderr, core.stderr
         assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), malformed, "the malformed Swift fixture rows changed")
         assert digest(target) == baseline_main, "the WAL fixture was checkpointed"
         assert sidecar(target, "-wal") == malformed_wal, "the malformed fixture WAL changed before the read"
         expect_refusal(native, target, "invalid text column", "subtasks", parent, tables=TASK_SNAPSHOT_TABLES)
+
+
+PROJECT_IDS = [
+    "s6-inbox", "s6-missing", "s6-first", "s6-a", "s6-z", "s6-wont-only", "s6-purged-only",
+    "s6-other-list", "s6-last",
+]
+
+
+def projects_fixture(db):
+    def add(task_id, eff_list="inbox", pos="20", **overrides):
+        values = {
+            "id": task_id, "eff_list": eff_list, "pos": pos, "raw_list": eff_list,
+            "raw_parent": None, "eff_parent": None, "project": 1, "done": None,
+            "wont": 0, "deleted": 0, "purged": 0, "eff_deleted": 0, "log_of": None,
+        }
+        values.update(overrides)
+        db.execute(
+            "INSERT INTO tasks(id, title, eff_list, pos, list_id, parent_id, eff_parent, "
+            "project, done, wont, deleted, purged, eff_deleted, log_of) VALUES "
+            "(:id, :id, :eff_list, :pos, :raw_list, :raw_parent, :eff_parent, "
+            ":project, :done, :wont, :deleted, :purged, :eff_deleted, :log_of)",
+            values,
+        )
+
+    # Keep these deliberately mismatched raw/effective rows when Rust opens its copy.
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('tidy_hold', '1')")
+    db.execute("UPDATE tasks SET project = 0 WHERE project != 0")
+    db.execute("UPDATE lists SET pos = '99' WHERE id = 'inbox'")
+    db.executemany("INSERT INTO lists(id, pos, archived, deleted) VALUES (?, ?, ?, ?)", [
+        ("s6-a-list", "10", 0, 0), ("s6-z-list", "10", 2, 1),
+        ("s6-0-last-list", "90", 0, 0), ("s6-archive", "05", 1, 1),
+    ])
+    add("s6-inbox", deleted=1)  # A raw trash flag alone does not exclude the row.
+    add("s6-missing", "s6-no-list")  # No matching list: NULL list pos, but still eligible.
+    add("s6-z", "s6-a-list")
+    add("s6-a", "s6-a-list", raw_list="s6-archive", raw_parent="s6-absent-parent")
+    add("s6-first", "s6-a-list", "10", raw_list="inbox")
+    add("s6-wont-only", "s6-a-list", "30", wont=1)  # `done IS NULL`, not `wont = 0`.
+    add("s6-purged-only", "s6-a-list", "40", purged=1)  # LIVE does not test raw purged.
+    add("s6-other-list", "s6-z-list", "00")  # Equal list pos: list id sorts before task pos.
+    add("s6-last", "s6-0-last-list")
+    add("s6-child", "s6-a-list", eff_parent="s6-a")  # Raw parent is NULL.
+    add("s6-child-done", "s6-a-list", eff_parent="s6-a", project=0, done="2026-02-04T09:00")
+    add("s6-ordinary", project=0)
+    add("s6-project-two", project=2)
+    add("s6-done", done="2026-02-04T09:00")
+    add("s6-wont-done", done="2026-02-04T09:00", wont=1)
+    add("s6-archived", "s6-archive", raw_list="inbox")
+    add("s6-log", log_of="s6-a")
+    add("s6-effective-deleted", eff_deleted=1)
+    add("s6-trash", deleted=1, eff_deleted=1)
+    add("s6-purge", purged=1, eff_deleted=1)
+    db.execute("UPDATE tasks SET title = 'Project Ω', notes = 'Synthetic notes', start = '2026-02-05', "
+               "due = '2026-02-06', priority = 3, repeat = ?, remind = '2026-02-05T09:00' WHERE id = 's6-a'",
+               ('{"freq":"weekly","interval":2,"weekdays":[1,5]}',))
+    db.executemany("INSERT INTO task_tags VALUES ('s6-a', ?)", [("zeta",), ("alpha",)])
+    db.execute("INSERT INTO attachments(id, task_id, deleted) VALUES ('s6-attachment', 's6-a', 0), "
+               "('s6-removed-attachment', 's6-a', 1)")
+    # Give an ORDER BY without the final id a scan that visits equal positions in reverse id order.
+    db.execute("CREATE INDEX projects_tie_probe ON tasks(eff_deleted, log_of, project, done, eff_parent, id DESC)")
+
+
+def projects_claim(native, rust, source, root):
+    folder = root / "projects"
+    folder.mkdir()
+    target = folder / "lists.sqlite"
+    copy_database(source, target)
+    with closing(sqlite3.connect(str(target), isolation_level=None)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        baseline_main = digest(target)
+        with db:
+            db.execute("BEGIN")
+            projects_fixture(db)
+
+        def oracle():
+            before = snapshot(db, TASK_SNAPSHOT_TABLES)
+            wal = sidecar(target, "-wal")
+            assert wal is not None and wal["bytes"] > 0, "there are no committed WAL frames"
+            assert sidecar(target, "-shm") is not None, "the keeper connection has no -shm"
+            core = rust_task_collection(rust, target, root, before, "projects")
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "Rust backup read changed Swift fixture rows")
+            assert digest(target) == baseline_main, "the Swift fixture WAL was checkpointed"
+            assert sidecar(target, "-wal") == wal, "the Swift fixture WAL changed before the read"
+            return core, before
+
+        def compare(expected_ids):
+            core, before = oracle()
+            assert core.returncode == 0, core.stderr
+            expected = rows(core.stdout)
+            assert all(set(row) == TASK_KEYS for row in expected), expected
+            assert_same([row["id"] for row in expected], expected_ids, "Rust project eligibility/order")
+            found, _, _ = swift_read_checked(native, target, "projects")
+            assert_same(found, expected, "Swift and Rust disagree on projects")
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the Swift project read changed logical data")
+            return expected
+
+        populated = compare(PROJECT_IDS)
+        assert_same(populated[PROJECT_IDS.index("s6-a")], {
+            "id": "s6-a", "list_id": "s6-a-list", "parent_id": None, "parent_title": None,
+            "title": "Project Ω", "notes": "Synthetic notes", "start": "2026-02-05", "due": "2026-02-06",
+            "priority": 3, "tags": ["alpha", "zeta"],
+            "repeat": {"freq": "weekly", "interval": 2, "weekdays": [1, 5], "from_done": False},
+            "remind": "2026-02-05T09:00", "done": None, "wont": False, "deleted": False,
+            "is_log": False, "is_project": True, "subtasks_total": 2, "subtasks_done": 1, "attachments": 1,
+            "effective_due": "2026-02-06", "effective_start": "2026-02-05", "undoable": False,
+        }, "the rich project projection")
+
+        # The preceding read proved that this row comes after valid rows.
+        db.execute("UPDATE tasks SET title = X'41' WHERE id = ?", (PROJECT_IDS[-1],))
+        core, _ = oracle()
+        assert core.returncode != 0 and core.stdout == "", (core.returncode, core.stdout, core.stderr)
+        assert "Invalid column type" in core.stderr, core.stderr
+        expect_refusal(native, target, "invalid text column", "projects", tables=TASK_SNAPSHOT_TABLES)
+
+        db.execute("UPDATE tasks SET project = 0 WHERE project != 0")
+        compare([])
 
 
 def open_mode_control(native, source, folder):
@@ -1353,7 +1478,7 @@ def main():
 
         open_mode_control(native, file, root / "controls")
 
-        # The single-task and subtask projections and their Rust oracles.
+        # The single-task, subtask and projects projections and their Rust oracles.
         task_claim(native, rust, root)
 
         # An unsupported schema or derived version is refused before any row is
