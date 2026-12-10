@@ -1,12 +1,10 @@
 import Foundation
 import SQLite3
 
-/// A standalone reader for the read-only list projection, one task as
-/// `Store.task` shows it, and the two shared settings of the list picker. It
-/// prints one JSON object per line, in the order `Store.lists` returns them, or
-/// one line per `last used` the checker asks for, or one line per asked task id,
-/// so that it can be compared with the Rust core. It is not part of any product
-/// target.
+/// A standalone reader for the read-only list and task projections, subtasks
+/// and the list picker's two shared settings. It prints one JSON object per
+/// result in order for comparison with the Rust core. It is not part of any
+/// product target.
 @main
 struct ReadListsNative {
     static func main() {
@@ -19,11 +17,17 @@ struct ReadListsNative {
                     try openMode(store)
                     return
                 }
-                if arguments[2] == "task" {
+                if arguments[2] == "task" || arguments[2] == "subtasks" {
                     guard arguments.count >= 4 else { usage() }
+                    let tasks: [NativeStore.TaskItem]
+                    if arguments[2] == "subtasks" {
+                        guard arguments.count == 4 else { usage() }
+                        tasks = try store.subtasks(parentID: arguments[3])
+                    } else {
+                        tasks = try arguments[3...].map { try store.task(id: $0) }
+                    }
                     var lines: [String] = []
-                    for id in arguments[3...] {
-                        let task = try store.task(id: String(id))
+                    for task in tasks {
                         let data = try JSONSerialization.data(withJSONObject: taskJSON(task), options: [.sortedKeys])
                         lines.append(String(decoding: data, as: UTF8.self))
                     }
@@ -147,7 +151,7 @@ struct ReadListsNative {
     }
 
     private static func usage() -> Never {
-        FileHandle.standardError.write(Data("usage: read-lists-swift <lists.sqlite> [lists | task <id>... | selection [-|id ...] | open-mode]\n".utf8))
+        FileHandle.standardError.write(Data("usage: read-lists-swift <lists.sqlite> [lists | task <id>... | subtasks <parent-id> | selection [-|id ...] | open-mode]\n".utf8))
         exit(2)
     }
 }

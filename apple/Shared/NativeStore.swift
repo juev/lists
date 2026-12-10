@@ -209,42 +209,10 @@ struct NativeStore {
     /// `get_task` makes it; any malformed value fails the whole read.
     func task(id: String) throws -> TaskItem {
         try read { db in
-            try Self.statement(db, Self.taskQuery, [id]) { row -> TaskItem in
+            let sql = Self.taskProjection + " WHERE t.id = ?1 AND t.purged = 0"
+            return try Self.statement(db, sql, [id]) { row -> TaskItem in
                 switch sqlite3_step(row) {
-                case SQLITE_ROW:
-                    let repeatRule = try Self.optionalText(row, 9).flatMap(Self.repeatRule)
-                    let tags = try Self.optionalText(row, 18).map { $0.components(separatedBy: "\u{1f}") } ?? []
-                    let priority = Priority.parse(try Self.integer(row, 8))
-                    guard let subtasksTotal = UInt32(exactly: try Self.integer(row, 15)),
-                          let subtasksDone = UInt32(exactly: try Self.integer(row, 16)),
-                          let attachments = UInt32(exactly: try Self.integer(row, 17)) else {
-                        throw Failure("task count out of range")
-                    }
-                    return TaskItem(
-                        id: try Self.text(row, 0),
-                        listId: try Self.text(row, 1),
-                        parentId: try Self.optionalText(row, 2),
-                        parentTitle: try Self.optionalText(row, 3),
-                        title: try Self.text(row, 4),
-                        notes: try Self.text(row, 5),
-                        start: try Self.optionalText(row, 6),
-                        due: try Self.optionalText(row, 7),
-                        priority: priority,
-                        tags: tags,
-                        repeatRule: repeatRule,
-                        remind: try Self.optionalText(row, 10),
-                        done: try Self.optionalText(row, 11),
-                        wont: try Self.boolean(row, 19),
-                        deleted: try Self.boolean(row, 12),
-                        isLog: try Self.boolean(row, 13),
-                        isProject: try Self.boolean(row, 14),
-                        subtasksTotal: subtasksTotal,
-                        subtasksDone: subtasksDone,
-                        attachments: attachments,
-                        effectiveDue: try Self.optionalText(row, 20),
-                        effectiveStart: try Self.optionalText(row, 21),
-                        undoable: try Self.boolean(row, 22)
-                    )
+                case SQLITE_ROW: return try Self.taskRow(row)
                 case SQLITE_DONE:
                     throw Failure("task not found")
                 default:
@@ -252,6 +220,60 @@ struct NativeStore {
                 }
             }
         }
+    }
+
+    /// `Store.subtasks`: non-deleted, non-purged rows of this effective parent,
+    /// in position and id order. The parent itself need not be present.
+    func subtasks(parentID: String) throws -> [TaskItem] {
+        try read { db in
+            let sql = Self.taskProjection + " WHERE t.eff_parent = ?1 AND t.deleted = 0 AND t.purged = 0 ORDER BY t.pos, t.id"
+            return try Self.statement(db, sql, [parentID]) { row -> [TaskItem] in
+                var tasks: [TaskItem] = []
+                while true {
+                    switch sqlite3_step(row) {
+                    case SQLITE_ROW: tasks.append(try Self.taskRow(row))
+                    case SQLITE_DONE: return tasks
+                    default: throw Self.failure(db)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func taskRow(_ row: OpaquePointer) throws -> TaskItem {
+        let repeatRule = try Self.optionalText(row, 9).flatMap(Self.repeatRule)
+        let tags = try Self.optionalText(row, 18).map { $0.components(separatedBy: "\u{1f}") } ?? []
+        let priority = Priority.parse(try Self.integer(row, 8))
+        guard let subtasksTotal = UInt32(exactly: try Self.integer(row, 15)),
+              let subtasksDone = UInt32(exactly: try Self.integer(row, 16)),
+              let attachments = UInt32(exactly: try Self.integer(row, 17)) else {
+            throw Failure("task count out of range")
+        }
+        return TaskItem(
+            id: try Self.text(row, 0),
+            listId: try Self.text(row, 1),
+            parentId: try Self.optionalText(row, 2),
+            parentTitle: try Self.optionalText(row, 3),
+            title: try Self.text(row, 4),
+            notes: try Self.text(row, 5),
+            start: try Self.optionalText(row, 6),
+            due: try Self.optionalText(row, 7),
+            priority: priority,
+            tags: tags,
+            repeatRule: repeatRule,
+            remind: try Self.optionalText(row, 10),
+            done: try Self.optionalText(row, 11),
+            wont: try Self.boolean(row, 19),
+            deleted: try Self.boolean(row, 12),
+            isLog: try Self.boolean(row, 13),
+            isProject: try Self.boolean(row, 14),
+            subtasksTotal: subtasksTotal,
+            subtasksDone: subtasksDone,
+            attachments: attachments,
+            effectiveDue: try Self.optionalText(row, 20),
+            effectiveStart: try Self.optionalText(row, 21),
+            undoable: try Self.boolean(row, 22)
+        )
     }
 
     /// R121: Inbox is hidden; one setting for all devices. A value that is not
@@ -491,10 +513,9 @@ struct NativeStore {
         FROM lists l WHERE l.deleted = 0 ORDER BY l.id != 'inbox', l.pos, l.id
         """
 
-    /// The columns and the order of `Store.task` (`TASK_COLUMNS` in
-    /// `core/src/store.rs`), including the effective project dates (R125) and
-    /// the computed `undoable` flag (R128), for one id that is not purged.
-    private static let taskQuery = """
+    /// `TASK_COLUMNS` (core/src/store.rs), shared by `Store.task` and
+    /// `Store.subtasks`, including effective project dates and `undoable`.
+    private static let taskProjection = """
         SELECT
         t.id, t.eff_list, t.eff_parent,
         (SELECT p.title FROM tasks p WHERE p.id = t.eff_parent),
@@ -516,7 +537,7 @@ struct NativeStore {
             AND CASE WHEN json_valid(f.value) AND json_type(f.value) = 'object'
                 THEN o.due IS json_extract(f.value, '$.next_due') AND o.start IS json_extract(f.value, '$.next_start')
                 ELSE 0 END) END
-        FROM tasks t WHERE t.id = ?1 AND t.purged = 0
+        FROM tasks t
         """
 
     /// The same readable schema check the mutator makes: both versions as the

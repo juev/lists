@@ -1,6 +1,6 @@
 //! A test-only oracle for the native projections: it builds a disposable store
-//! with the pinned Rust rules and prints `Store.lists` or one `Store.task` as
-//! JSON, or the two shared settings of the list picker as
+//! with the pinned Rust rules and prints `Store.lists`, `Store.task` or
+//! `Store.subtasks` as JSON, or the two shared settings of the list picker as
 //! `Store.inbox_hidden` and `Store.default_list_id` read them.
 //!
 //! ```text
@@ -9,14 +9,15 @@
 //! cargo run --example lists-probe -- <data folder> selection [<last used>...]
 //! cargo run --example lists-probe -- <data folder> tasks-fixture
 //! cargo run --example lists-probe -- <data folder> task <id>...
+//! cargo run --example lists-probe -- <data folder> subtasks <parent-id>
 //! ```
 //!
 //! In `selection`, `-` stands for no list used last. `tasks-fixture` builds a
 //! disposable store holding the single-task cases and prints their ids as one
 //! JSON object. `task` prints one `TaskItem` object per id, in the order asked;
-//! it is the read path under test. It is not part of a product target. The
-//! checker in `docs/research/platform-native/check-lists-swift.py` points both
-//! at a temporary directory only.
+//! `subtasks` prints those of a parent in `Store.subtasks` order. This probe
+//! is not part of a product target. The checker in
+//! `docs/research/platform-native/check-lists-swift.py` uses a temporary directory only.
 
 use lists_core::{Freq, NewTask, Priority, Repeat, Scope, SortMode, Store, TaskItem};
 
@@ -24,20 +25,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (dir, command, rest) = match args.as_slice() {
         [dir, command, rest @ ..] => (dir.clone(), command.as_str(), rest.to_vec()),
-        _ => return Err("usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|selection".into()),
+        _ => return Err("usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|subtasks|selection".into()),
     };
     let store = Store::open(dir.clone())?;
     match command {
         "fixture" => fixture(store.as_ref())?,
         "tasks-fixture" => tasks_fixture(store.as_ref(), &dir)?,
-        "task" => {
-            if rest.is_empty() {
-                return Err("usage: lists-probe <data folder> task <id>...".into());
-            }
+        "task" | "subtasks" => {
+            let tasks = if command == "subtasks" {
+                let [parent_id] = rest.as_slice() else {
+                    return Err("usage: lists-probe <data folder> subtasks <parent-id>".into());
+                };
+                store.subtasks(parent_id.clone())?
+            } else {
+                if rest.is_empty() {
+                    return Err("usage: lists-probe <data folder> task <id>...".into());
+                }
+                rest.into_iter()
+                    .map(|id| store.task(id))
+                    .collect::<lists_core::Result<Vec<_>>>()?
+            };
             let mut lines = Vec::new();
-            for id in &rest {
-                let task = store.task(id.clone())?;
-                lines.push(serde_json::to_string(&task_json(&task)?)?);
+            for task in &tasks {
+                lines.push(serde_json::to_string(&task_json(task)?)?);
             }
             for line in lines {
                 println!("{line}");
@@ -82,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-        _ => return Err("usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|selection".into()),
+        _ => return Err("usage: lists-probe <data folder> fixture|tasks-fixture|lists|task|subtasks|selection".into()),
     }
     Ok(())
 }

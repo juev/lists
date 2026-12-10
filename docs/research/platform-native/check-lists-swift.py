@@ -28,6 +28,11 @@ none, malformed repeat text reads as no rule, and every malformed storage class
 is a refusal. serde's repeat shape is checked on copies with defaults, explicit
 nulls, integer bounds, unknown fields and duplicate or invalid values.
 
+The fourth claim compares every ordered, typed ``TaskItem`` of
+``NativeStore.subtasks(parentID:)`` with ``Store.subtasks``. A copy of the task
+fixture distinguishes effective from raw parents, ties, deleted/purged children,
+and children that are themselves projects, repeat logs or in an archived list.
+
 Both sides are compared as parsed JSON, not as text: a ``bool`` is not the
 integer ``1``, an integer is not the real ``1.0``, the key order of an object is
 immaterial and the row order of the projection is kept. The same strict rule
@@ -734,6 +739,96 @@ def task_claim(native, rust, root):
     expect_refusal(native, target, "invalid text column", "task", index["own_due"],
                    index["full"], tables=TASK_SNAPSHOT_TABLES)
 
+    subtasks_claim(native, rust, source, root, index)
+
+
+def subtasks_claim(native, rust, source, root, index):
+    """Ordered, full rows from the real subtask read on the same WAL store."""
+    folder = root / "subtasks"
+    folder.mkdir()
+    target = folder / "lists.sqlite"
+    copy_database(source, target)
+    parent = index["p"]
+    full, log = index["full"], index["repeat_log"]
+    tie_a, tie_z = "s5-tie-a", "s5-tie-z"
+    # A nonempty result for a parent with no row. The spaces, quotes and
+    # non-ASCII are literal; a trimmed lookup must not return the same child.
+    missing_parent = "  parent's Ω  "
+    ordered = [full, tie_a, tie_z, *(index[key] for key in (
+        "inherit", "early_start", "late_start", "own_due", "early_due",
+        "promoted", "nested", "done_child", "wont_child",
+    )), log]
+    cases = [
+        (parent, ordered),
+        (index["ordinary"], [index["ordinary_child"]]),
+        (index["dpp"], [index["dpc"]]),
+        (index["p2"], [index["c0"]]),
+        (missing_parent, [index["probe"]]),
+        (missing_parent.strip(), []),
+        (index["nested_child"], []),
+        ("ghost-parent", []),  # the S4 orphan points here only in its raw parent
+        ("", []),
+    ]
+    with closing(sqlite3.connect(str(target), isolation_level=None)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        baseline_main = digest(target)
+        # The edge rows below deliberately separate raw from effective state.
+        # Rust's normal open leaves them as-is while a sync is incomplete.
+        db.execute("INSERT INTO meta VALUES ('tidy_hold', '1')")
+        db.execute("UPDATE lists SET archived = 1 WHERE id = ?", (index["work"],))
+        db.execute("UPDATE tasks SET eff_parent = ?, eff_list = ? WHERE id IN (?, ?)",
+                   (parent, index["work"], full, log))
+        db.execute("UPDATE tasks SET eff_parent = ? WHERE id = ?", (missing_parent, index["probe"]))
+        db.executemany("INSERT INTO tasks(id, eff_parent, eff_list, title, pos) VALUES (?, ?, ?, ?, '01')",
+                       [(key, parent, index["work"], key) for key in (tie_z, tie_a)])
+        db.executemany("UPDATE tasks SET pos = ? WHERE id = ?",
+                       [(f"{pos:02d}", key) for pos, key in enumerate(ordered) if key not in (tie_a, tie_z)])
+        # The tasks table is WITHOUT ROWID. Insertion order alone would not
+        # distinguish a missing second sort key; make the pos-only scan differ.
+        db.execute("CREATE INDEX subtasks_tie_probe ON tasks(eff_parent, deleted, purged, pos, id DESC)")
+        query = ("SELECT id, title FROM tasks WHERE eff_parent = ? AND deleted = 0 AND purged = 0 "
+                 "ORDER BY pos")
+        assert [key for key, _ in db.execute(query + ", id", (parent,))] == ordered
+        assert [key for key, _ in db.execute(query, (parent,))] == [
+            full, tie_z, tie_a, *ordered[3:]
+        ], "the fixture did not distinguish ORDER BY pos from ORDER BY pos, id"
+        parents = "SELECT parent_id, eff_parent FROM tasks WHERE id = ?"
+        assert db.execute(parents, (full,)).fetchone() == (None, parent)
+        assert db.execute(parents, (index["orphan"],)).fetchone() == ("ghost-parent", None)
+        for key, deleted, purged in (("deleted_child", 1, 0), ("purged_child", 0, 1)):
+            assert db.execute("SELECT eff_parent, deleted, purged FROM tasks WHERE id = ?",
+                              (index[key],)).fetchone() == (parent, deleted, purged)
+        assert db.execute("SELECT id FROM tasks WHERE id = ?", (missing_parent,)).fetchone() is None
+        wal = sidecar(target, "-wal")
+        assert digest(target) == baseline_main and wal is not None and wal["bytes"] > 0
+        assert sidecar(target, "-shm") is not None, "the keeper connection has no -shm"
+
+        before = snapshot(db, TASK_SNAPSHOT_TABLES)
+        for parent_id, expected_ids in cases:
+            core = run([str(rust), str(folder), "subtasks", parent_id], RUST_TIMEOUT)
+            assert core.returncode == 0, (parent_id, core.stderr)
+            oracle = rows(core.stdout)
+            assert all(set(row) == TASK_KEYS for row in oracle), (parent_id, oracle)
+            assert_same([row["id"] for row in oracle], expected_ids, f"Rust subtasks of {parent_id!r}")
+            if parent_id == parent:
+                assert oracle[0]["tags"] and oracle[0]["attachments"] == 2 and oracle[0]["repeat"] is not None
+                assert oracle[-1]["is_log"] is True and oracle[-1]["undoable"] is True
+                assert {row["id"] for row in oracle if row["is_project"]} == {index["nested"]}
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the oracle changed the fixture rows")
+            assert digest(target) == baseline_main, "the WAL fixture was checkpointed"
+            found, _, _ = swift_read_checked(native, target, "subtasks", parent_id)
+            assert_same(found, oracle, f"Swift and Rust disagree on subtasks of {parent_id!r}")
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the subtask read changed logical data")
+
+        # Malform the last of several rows; neither command may print a prefix.
+        db.execute("UPDATE tasks SET title = X'41' WHERE id = ?", (log,))
+        core = run([str(rust), str(folder), "subtasks", parent], RUST_TIMEOUT)
+        assert core.returncode != 0 and core.stdout == "", (core.returncode, core.stdout, core.stderr)
+        assert "Invalid column type" in core.stderr, core.stderr
+        expect_refusal(native, target, "invalid text column", "subtasks", parent, tables=TASK_SNAPSHOT_TABLES)
+
 
 def open_mode_control(native, source, folder):
     """The read wrapper reports READONLY on a writable file.
@@ -1236,7 +1331,7 @@ def main():
 
         open_mode_control(native, file, root / "controls")
 
-        # The single-task projection and its Rust `Store.task` oracle.
+        # The single-task and subtask projections and their Rust oracles.
         task_claim(native, rust, root)
 
         # An unsupported schema or derived version is refused before any row is
@@ -1319,7 +1414,11 @@ def main():
         "text; serde repeat defaults, explicit nulls, u32/i32 bounds, unknown fields and "
         "invalid/duplicate values match the oracle; purged and missing ids are refused, "
         "malformed storage classes are refused with unchanged rows/main/WAL and no partial "
-        "output; the task read reports unchanged logical data and main/WAL bytes"
+        "output; the task read reports unchanged logical data and main/WAL bytes; "
+        "Swift subtasks equal Rust Store.subtasks on all 23 typed fields in pos/id order, "
+        "with raw/effective parents, deleted/purged exclusion, project/log/archived inclusion, "
+        "empty and literal parent lookups; unchanged logical data and main/WAL bytes, "
+        "and no partial output when a later subtask is malformed"
     )
 
 
