@@ -122,6 +122,21 @@ builds nor the default branch should switch to the replacement before parity.
   joining a vault from a previously unencrypted Go store, and fetch on
   demand remain open.
 
+## CalDAV: VTODO exchange
+
+- `TestCalDAVExchangeWithRust` takes over a CalDAV store initialized by
+  Rust and uses the Rust test server. Both clients read edits and new
+  VTODOs from each other, with inline attachments. A conditional PUT
+  gets HTTP 412; Go rereads the object, keeps the newer foreign note,
+  its own title, and the unknown property, then retries (C2–C5, C7,
+  C8, C13).
+- The server request log shows no writes in the next run of either
+  client. Removing a VTODO on the server sends the local task to the
+  Trash and keeps its title (C14, C16).
+- The Go pass uses the calendar mappings already stored by Rust.
+  Calendar creation and moves, foreign completions of recurring tasks,
+  incremental reports, and running CalDAV from the Go server remain open.
+
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 
 - The draft head, remote source ref and local source commit all matched. The

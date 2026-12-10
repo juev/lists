@@ -18,7 +18,7 @@ use lists_core::{Scope, Store, SyncConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: lists <data folder> list | add <text> | note <task id> [text] | webdav <url> <user> | folder <path> | attach <task id> <file> | files <task id> | sync | encrypt-storage | sync-off | import <file> | due-notifications <since> <until> <all-day> <summary> <leads>";
+    let usage = "usage: lists <data folder> list | add <text> | note <task id> [text] | webdav <url> <user> | caldav <url> <user> | folder <path> | attach <task id> <file> | files <task id> | sync | encrypt-storage | sync-off | import <file> | due-notifications <since> <until> <all-day> <summary> <leads>";
     let (dir, command) = match args.as_slice() {
         [dir, command, ..] => (dir.clone(), command.as_str()),
         _ => return Err(usage.into()),
@@ -59,6 +59,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Debug form, so that every character of the note is told from its neighbours.
         ("note", [id]) => println!("{:?}", store.task(id.clone())?.notes),
         ("webdav", [url, user]) => store.set_sync_config(SyncConfig::WebDav {
+            url: url.clone(),
+            user: user.clone(),
+        })?,
+        ("caldav", [url, user]) => store.set_sync_config(SyncConfig::CalDav {
             url: url.clone(),
             user: user.clone(),
         })?,
