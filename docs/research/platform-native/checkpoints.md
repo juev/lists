@@ -70,8 +70,16 @@ builds nor the default branch should switch to the replacement before parity.
   them backward. The merge preserves newer local registers and unknown
   entities, resolves a cycle in the view, and leaves subtask fields
   intact while the exchange is incomplete (S2, S5, S11, S42).
-- Server sync still requires vault binding, a complete pull pass and
-  recovery before it can be enabled.
+- `TestExchangePlainFolderContinuesRustOutbox` runs the plaintext field
+  pass in an initialized Rust vault. Go rejects a different directory
+  or a missing local checkpoint, retries an incomplete incoming file,
+  and publishes the queued Rust log byte for byte. After a failed
+  acknowledgement, Go retries without replacing the file. Compaction
+  keeps the log until its marker is published; a fresh Rust device
+  reads the Go gzip snapshot after the log is gone (S8–S11, S45, S46).
+- The server still disables sync. The folder pass does not yet create
+  or switch vaults, move legacy storage, transfer attachments, or
+  support encrypted data.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

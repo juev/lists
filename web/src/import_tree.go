@@ -427,8 +427,8 @@ func (w *importWriter) importSiblings(parent string) ([]importSibling, error) {
 	return out, rows.Err()
 }
 
-func (w *importWriter) strings(query, arg string) ([]string, error) {
-	rows, err := w.tx.QueryContext(w.ctx, query, arg)
+func (w *importWriter) strings(query string, args ...any) ([]string, error) {
+	rows, err := w.tx.QueryContext(w.ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

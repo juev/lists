@@ -14,7 +14,7 @@ import (
 
 const Format = 2
 const MaxSequence = 9_999_999_999 // Rust readers require ten digits in a file name.
-const maxBatchSize = 64 << 20
+const MaxBatchSize = 64 << 20
 
 type Header struct {
 	Version uint32            `json:"v"`
@@ -52,7 +52,7 @@ func Decode(data []byte) (Batch, error) {
 	}
 	// shortcut: bound inflated snapshots until batches can be staged without
 	// holding all changes in memory.
-	limited := &io.LimitedReader{R: input, N: maxBatchSize + 1}
+	limited := &io.LimitedReader{R: input, N: MaxBatchSize + 1}
 	r := bufio.NewReader(limited)
 	var batch Batch
 	fields, err := readLine(r, &batch.Header, "v", "device", "seq", "count")
@@ -124,7 +124,7 @@ func Encode(batch Batch) ([]byte, error) {
 		return nil, err
 	}
 	out.WriteByte('\n')
-	if out.Len() > maxBatchSize {
+	if out.Len() > MaxBatchSize {
 		return nil, errors.New("encoded batch exceeds size limit")
 	}
 	for _, change := range batch.Changes {
@@ -135,7 +135,7 @@ func Encode(batch Batch) ([]byte, error) {
 			return nil, err
 		}
 		out.WriteByte('\n')
-		if out.Len() > maxBatchSize {
+		if out.Len() > MaxBatchSize {
 			return nil, errors.New("encoded batch exceeds size limit")
 		}
 	}

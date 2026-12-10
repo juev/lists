@@ -84,7 +84,7 @@ func freezeLog(ctx context.Context, db *sql.DB) (string, error) {
 	if err != nil || last > syncwire.MaxSequence || latestQueued > last {
 		return "", errors.New("invalid local log sequence")
 	}
-	changes, err := dirtyChanges(ctx, tx)
+	changes, err := readSyncChanges(ctx, tx, `SELECT kind,id,field,value,stamp FROM fields WHERE dirty=1 ORDER BY stamp,kind,id,field`)
 	if err != nil {
 		return "", err
 	}
@@ -115,8 +115,8 @@ func freezeLog(ctx context.Context, db *sql.DB) (string, error) {
 	return device, tx.Commit()
 }
 
-func dirtyChanges(ctx context.Context, tx *sql.Tx) ([]syncwire.Change, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT kind,id,field,value,stamp FROM fields WHERE dirty=1 ORDER BY stamp,kind,id,field`)
+func readSyncChanges(ctx context.Context, tx *sql.Tx, query string) ([]syncwire.Change, error) {
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +132,35 @@ func dirtyChanges(ctx context.Context, tx *sql.Tx) ([]syncwire.Change, error) {
 		changes = append(changes, change)
 	}
 	return changes, rows.Err()
+}
+
+// SnapshotBatch reads the registers and coverage from the same transaction.
+func SnapshotBatch(ctx context.Context, tx *sql.Tx, device string, seq uint64) (syncwire.Batch, error) {
+	changes, err := readSyncChanges(ctx, tx, `SELECT kind,id,field,value,stamp FROM fields ORDER BY kind,id,field`)
+	if err != nil {
+		return syncwire.Batch{}, err
+	}
+	covers := map[string]uint64{device: seq}
+	rows, err := tx.QueryContext(ctx, `SELECT device,seq FROM peers`)
+	if err != nil {
+		return syncwire.Batch{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var peer string
+		var cursor uint64
+		if err := rows.Scan(&peer, &cursor); err != nil {
+			return syncwire.Batch{}, err
+		}
+		if !hlc.ValidDeviceID(peer) || peer == device || cursor > syncwire.MaxSequence {
+			return syncwire.Batch{}, errors.New("invalid snapshot peer cursor")
+		}
+		covers[peer] = cursor
+	}
+	return syncwire.Batch{
+		Header:  syncwire.Header{Version: syncwire.Format, Device: device, Seq: seq, Count: len(changes), Covers: covers},
+		Changes: changes,
+	}, rows.Err()
 }
 
 func acknowledgeLog(ctx context.Context, db *sql.DB, seq uint64, body []byte) (bool, error) {
