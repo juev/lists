@@ -34,7 +34,7 @@ func openPlainWebDAVBinding(ctx context.Context, db *sql.DB, address, user, pass
 	if err != nil {
 		return nil, "", err
 	}
-	vault, err := openPlainSyncBinding(ctx, db, remote, "webdav", webDAVBindingMatch(remote))
+	vault, err := openPlainSyncBinding(ctx, db, remote, "webdav", webDAVBindingMatch(remote), false, false)
 	return remote, vault, err
 }
 

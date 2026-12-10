@@ -234,9 +234,19 @@ builds nor the default branch should switch to the replacement before parity.
   restart with ntfy disabled still removes the registration. Cleanup
   also catches a cancelled write that takes effect after deletion
   or changes the address back to the previous ntfy server.
-- This covers a handoff, with one server owning the data directory at a
-  time. First-time folder/WebDAV setup and vault transitions remain open.
-  The release image still builds Rust.
+- `TestStandaloneFileSyncFirstJoinInterop` starts Go with no local sync
+  configuration. It creates a format 2 vault in a folder and in a missing
+  WebDAV collection, then exchanges edits with Rust. It also joins
+  Rust-created vaults over both transports, preserving their headers and
+  merging tasks made offline. The exchange continues after restarting Go.
+- A failed first write of the legacy marker leaves the initial vault ID
+  available for retry. A competing WebDAV creation returns 412 and Go binds
+  to the existing ID without changing either header. A separate run against
+  `golang.org/x/net/webdav` v0.62.0 used conditional MOVE for both headers
+  and confirmed Go–Rust exchange. If neither precondition works, or `lists/v1`
+  is a file, Go writes no header.
+- Each local data directory has one server owner. Vault transitions remain
+  open, and the release image still builds Rust.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

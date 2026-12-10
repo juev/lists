@@ -66,7 +66,7 @@ func (c webSyncConfig) validateAddress() error {
 }
 
 // prepare preserves the Rust checkpoints when sync is disabled or the target
-// matches. A new target can only be configured for an unbound CalDAV store.
+// matches. A new target can only be configured for a store without sync history.
 func (c webSyncConfig) prepare(ctx context.Context, db *sql.DB) error {
 	if c.Kind == "" || c.Kind == "off" {
 		return nil
@@ -84,10 +84,7 @@ func (c webSyncConfig) prepare(ctx context.Context, db *sql.DB) error {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if c.Kind != "caldav" {
-			return errors.New("folder and WebDAV sync require a store already synced by Rust")
-		}
-		return c.initializeCalDAV(ctx, tx)
+		return c.initializeSync(ctx, tx)
 	}
 
 	// Rust requires the fields of the stored variant, even when the user is empty.
@@ -136,30 +133,54 @@ func (c webSyncConfig) prepare(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func (c webSyncConfig) initializeCalDAV(ctx context.Context, tx *sql.Tx) error {
-	if err := c.validateAddress(); err != nil {
+func (c webSyncConfig) initializeSync(ctx context.Context, tx *sql.Tx) error {
+	if c.Kind == "folder" {
+		folder, err := os.OpenRoot(c.Path)
+		if err != nil {
+			return errors.New("cannot open the configured sync folder")
+		}
+		folder.Close()
+	} else if err := c.validateAddress(); err != nil {
 		return err
 	}
 	var hasCheckpoint bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM caldav_calendars)
 		OR EXISTS(SELECT 1 FROM caldav_items)
-		OR EXISTS(SELECT 1 FROM peers) OR EXISTS(SELECT 1 FROM outbox)
+		OR EXISTS(SELECT 1 FROM peers) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM blobs_uploaded)
+		OR EXISTS(SELECT 1 FROM kept)
 		OR EXISTS(SELECT 1 FROM meta WHERE key IN ('caldav_home','caldav_filters_sent','sealed_vault','replace_remote',
-				'clear_files','force_snapshot','sync_ok','sync_error')
+				'clear_files','force_snapshot','sync_ok','sync_error','go_file_join','replace_kept_at','log_bytes',
+				'snap_bytes','blobs_whole','tidy_hold','push_published','go_push_pending')
 			OR (key='own_seq' AND value<>'0') OR key GLOB 'go_*_vault'
 			OR key GLOB ? OR key GLOB ?)`, calDAVReadKeyPrefix+"*", calDAVMovePrefix+"*").Scan(&hasCheckpoint); err != nil {
 		return err
 	}
 	if hasCheckpoint {
-		return errors.New("cannot configure CalDAV while the database has existing sync checkpoints")
+		return errors.New("cannot configure sync while the database has existing sync checkpoints")
 	}
 	// Store only the Rust enum. Password and passphrase stay in the runtime config.
-	raw, err := json.Marshal(map[string]string{"kind": c.Kind, "url": c.URL, "user": c.User})
+	settings := map[string]string{"kind": c.Kind, "url": c.URL, "user": c.User}
+	if c.Kind == "folder" {
+		settings = map[string]string{"kind": c.Kind, "path": c.Path}
+	}
+	raw, err := json.Marshal(settings)
 	if err != nil {
-		return errors.New("invalid CalDAV configuration")
+		return errors.New("invalid sync configuration")
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES ('sync',?)`, string(raw)); err != nil {
 		return err
+	}
+	if c.Kind != "caldav" {
+		candidate, err := newUUID()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES ('go_file_join',?)`, uuidWithDashes(candidate)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE fields SET dirty=1 WHERE dirty=0`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

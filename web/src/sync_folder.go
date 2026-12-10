@@ -54,6 +54,26 @@ func (s folderSyncFiles) Get(name string, limit int64) ([]byte, error) {
 	return readFolderFile(s.Root, name, limit)
 }
 
+func (s folderSyncFiles) Entries(dir string) ([]string, error) {
+	entries, err := fs.ReadDir(s.FS(), dir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+func (s folderSyncFiles) Create(name string, body []byte) error {
+	return s.Put(name, body, false, func() error { return nil })
+}
+
 func (s folderSyncFiles) OpenRead(name string) (io.ReadCloser, error) {
 	return openPinnedRegular(s.Root, name)
 }
@@ -72,7 +92,7 @@ type storedSyncConfig struct {
 // openPlainFolderBinding continues an already initialized Rust folder setup.
 // The old process must have stopped before Go opens the data directory.
 func openPlainFolderBinding(ctx context.Context, db *sql.DB, folder *os.Root) (string, error) {
-	return openPlainSyncBinding(ctx, db, folderSyncFiles{folder}, "folder", folderBindingMatch(folder))
+	return openPlainSyncBinding(ctx, db, folderSyncFiles{folder}, "folder", folderBindingMatch(folder), false, false)
 }
 
 func folderBindingMatch(folder *os.Root) func(storedSyncConfig) (bool, error) {
@@ -107,24 +127,6 @@ func verifyPlainVault(remote syncFiles, expected string) error {
 	return nil
 }
 
-func readPlainVault(remote syncFiles) (string, error) {
-	data, err := remote.Get("lists/vault.json", 4096)
-	if err != nil {
-		return "", err
-	}
-	var vault struct {
-		Format uint32 `json:"format"`
-		ID     string `json:"vault"`
-	}
-	if err := json.Unmarshal(data, &vault); err != nil {
-		return "", fmt.Errorf("unreadable vault: %w", err)
-	}
-	if vault.Format != syncwire.Format || vault.ID == "" {
-		return "", errors.New("sync requires an initialized plaintext format 2 vault")
-	}
-	return vault.ID, nil
-}
-
 func refuseUnmovedLogs(remote syncFiles) error {
 	names, err := remote.List("lists/v1/log")
 	if err != nil {
@@ -145,11 +147,19 @@ func logNameFromMarker(name string) string {
 	return name
 }
 
-func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote syncFiles, kind string, matches func(storedSyncConfig) (bool, error)) (string, error) {
-	return bindSyncStorage(ctx, db, remote, kind, false, matches, func() (string, error) { return readPlainVault(remote) })
+func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote plainVaultFiles, kind string, matches func(storedSyncConfig) (bool, error), join, allowCreate bool) (string, error) {
+	return bindSyncStorage(ctx, db, remote, kind, false, matches, func(state syncBindingState) (string, error) {
+		if state.join == "" {
+			return readPlainVault(remote)
+		}
+		if !join {
+			return "", errors.New("the first field sync has not opened the vault yet")
+		}
+		return openInitialPlainVault(remote, state.join, allowCreate && !state.used && state.bound == "" && state.queued == 0)
+	})
 }
 
-func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind string, sealed bool, matches func(storedSyncConfig) (bool, error), openVault func() (string, error)) (string, error) {
+func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind string, sealed bool, matches func(storedSyncConfig) (bool, error), openVault func(syncBindingState) (string, error)) (string, error) {
 	bindingKey := "go_" + kind + "_vault"
 	if sealed {
 		bindingKey = "go_" + kind + "_sealed_vault"
@@ -168,7 +178,7 @@ func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind str
 	}
 	var settings storedSyncConfig
 	if err := json.Unmarshal([]byte(before.config), &settings); err != nil || settings.Kind != kind {
-		return "", fmt.Errorf("database has no existing Rust %s configuration", kind)
+		return "", fmt.Errorf("database has no %s sync configuration", kind)
 	}
 	same, err := matches(settings)
 	if err != nil {
@@ -177,7 +187,7 @@ func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind str
 	if !same || before.pendingTransition || (!sealed && before.rustSealed != "") {
 		return "", errors.New("storage does not match the database's current sync state")
 	}
-	vault, err := openVault()
+	vault, err := openVault(before)
 	if err != nil {
 		return "", err
 	}
@@ -199,7 +209,7 @@ func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind str
 		}
 		acked = before.firstQueued - 1
 	}
-	if err := checkSyncHistory(remote, before.device, acked, ownSeq); err != nil {
+	if err := checkSyncHistory(remote, before.device, acked, ownSeq, before.join != ""); err != nil {
 		return "", err
 	}
 	// A DAV read can stall. Only take the write lock for revalidation and
@@ -215,6 +225,7 @@ func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind str
 	}
 	if current.bound == vault {
 		before.bound = vault
+		before.join = ""
 	}
 	if current != before {
 		return "", errors.New("database sync state changed while checking the vault")
@@ -225,13 +236,18 @@ func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind str
 	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES (?,?)`, bindingKey, vault); err != nil {
 		return "", err
 	}
+	if before.join != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key='go_file_join'`); err != nil {
+			return "", err
+		}
+	}
 	return vault, tx.Commit()
 }
 
 type syncBindingState struct {
-	device, config, bound, sequence, rustSealed string
-	pendingTransition                           bool
-	firstQueued, lastQueued, queued             uint64
+	device, config, bound, sequence, rustSealed, join string
+	pendingTransition, used                           bool
+	firstQueued, lastQueued, queued                   uint64
 }
 
 func readSyncBinding(ctx context.Context, tx *sql.Tx, key string) (syncBindingState, error) {
@@ -246,15 +262,18 @@ func readSyncBinding(ctx context.Context, tx *sql.Tx, key string) (syncBindingSt
 		coalesce((SELECT value FROM meta WHERE key=?),''),
 		coalesce((SELECT value FROM meta WHERE key='own_seq'),'0'),
 		coalesce((SELECT value FROM meta WHERE key='sealed_vault'),''),
+		coalesce((SELECT value FROM meta WHERE key='go_file_join'),''),
 		EXISTS(SELECT 1 FROM meta WHERE key IN ('clear_files','replace_remote','force_snapshot')),
+		EXISTS(SELECT 1 FROM peers) OR EXISTS(SELECT 1 FROM meta WHERE key='sync_ok'
+			OR (key='own_seq' AND value<>'0')),
 		coalesce(min(seq),0),coalesce(max(seq),0),count(*) FROM outbox`, key,
-	).Scan(&state.config, &state.bound, &state.sequence, &state.rustSealed,
-		&state.pendingTransition, &state.firstQueued, &state.lastQueued, &state.queued)
+	).Scan(&state.config, &state.bound, &state.sequence, &state.rustSealed, &state.join,
+		&state.pendingTransition, &state.used, &state.firstQueued, &state.lastQueued, &state.queued)
 	return state, err
 }
 
-func checkSyncHistory(remote syncFiles, device string, acked, ownSeq uint64) error {
-	found := false
+func checkSyncHistory(remote syncFiles, device string, acked, ownSeq uint64, joining bool) error {
+	found := joining && acked == 0
 	for _, dir := range []string{"lists/log", "lists/snap"} {
 		names, err := remote.List(dir)
 		if err != nil {
@@ -262,6 +281,13 @@ func checkSyncHistory(remote syncFiles, device string, acked, ownSeq uint64) err
 		}
 		for _, name := range names {
 			peer, seq, ok := parseFolderBatchName(name)
+			if joining && ownSeq == 0 {
+				peer, _, ok = parseFolderBatchName(logNameFromMarker(name))
+				if ok && peer == device {
+					return errors.New("storage already contains this device's history")
+				}
+				continue
+			}
 			if !ok || peer != device {
 				continue
 			}

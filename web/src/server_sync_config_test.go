@@ -138,20 +138,8 @@ func TestWebSyncConfigOffPreservesStoredConfiguration(t *testing.T) {
 	}
 }
 
-func TestWebSyncConfigInitializesOnlyCalDAVAndStoresNoSecrets(t *testing.T) {
+func TestWebSyncConfigInitializesCalDAVAndStoresNoSecrets(t *testing.T) {
 	db := testWebSyncDB(t)
-	for _, env := range []map[string]string{
-		{"LISTS_SYNC": "folder", "LISTS_SYNC_PATH": t.TempDir()},
-		{"LISTS_SYNC": "webdav", "LISTS_SYNC_URL": "https://dav.example.test/store"},
-	} {
-		if err := testWebSyncConfig(t, env).prepare(t.Context(), db); err == nil {
-			t.Fatal("accepted a config without prerequisites")
-		}
-	}
-	if got := syncMergeText(t, db, `SELECT count(*) FROM meta WHERE key='sync'`); got != "0" {
-		t.Fatal("failed config left a stored binding")
-	}
-
 	env := map[string]string{
 		"LISTS_SYNC":            "caldav",
 		"LISTS_SYNC_URL":        "https://dav.example.test",
@@ -170,6 +158,36 @@ func TestWebSyncConfigInitializesOnlyCalDAVAndStoresNoSecrets(t *testing.T) {
 	}
 	if got := syncMergeText(t, db, `SELECT count(*) FROM meta WHERE value LIKE '%hidden-%'`); got != "0" {
 		t.Fatal("persisted a runtime credential")
+	}
+}
+
+func TestWebSyncConfigKeepsFileJoinIntentAcrossRestart(t *testing.T) {
+	for _, config := range []map[string]string{
+		{"LISTS_SYNC": "folder", "LISTS_SYNC_PATH": t.TempDir()},
+		{"LISTS_SYNC": "webdav", "LISTS_SYNC_URL": "https://dav.example.test/store"},
+	} {
+		t.Run(config["LISTS_SYNC"], func(t *testing.T) {
+			db := testWebSyncDB(t)
+			config["LISTS_SYNC_PASSWORD"] = "hidden-password"
+			config["LISTS_SYNC_PASSPHRASE"] = "hidden-passphrase"
+			cfg := testWebSyncConfig(t, config)
+			if err := cfg.prepare(t.Context(), db); err != nil {
+				t.Fatal(err)
+			}
+			intent := syncMergeText(t, db, `SELECT value FROM meta WHERE key='go_file_join'`)
+			if intent == "" {
+				t.Fatal("initial sync did not record an intent")
+			}
+			if err := cfg.prepare(t.Context(), db); err != nil {
+				t.Fatal(err)
+			}
+			if got := syncMergeText(t, db, `SELECT value FROM meta WHERE key='go_file_join'`); got != intent {
+				t.Fatal("restart changed the initial vault ID")
+			}
+			if got := syncMergeText(t, db, `SELECT count(*) FROM meta WHERE value LIKE '%hidden-%'`); got != "0" {
+				t.Fatal("persisted a runtime credential")
+			}
+		})
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/juev/lists/web/internal/store"
+	"github.com/juev/lists/web/internal/webdav"
 )
 
 const (
@@ -216,7 +217,7 @@ func (s *webSyncRuntime) exchangeFields(ctx context.Context, now time.Time) (reg
 		return (calDAVExchange{ctx: ctx, db: s.db, root: s.root, address: s.config.URL,
 			user: s.config.User, password: s.config.password, now: now, nudges: s.nudges}).run()
 	}
-	files, err := s.openFiles(ctx)
+	files, err := s.openFiles(ctx, true)
 	if err != nil {
 		return registerSyncReport{}, err
 	}
@@ -238,7 +239,7 @@ func (s *webSyncRuntime) refreshFileAddresses(ctx context.Context, pushed bool) 
 			return
 		}
 	}
-	files, err := s.openFiles(ctx)
+	files, err := s.openFiles(ctx, false)
 	if err != nil {
 		return
 	}
@@ -260,7 +261,7 @@ func (s *webSyncRuntime) runContents() {
 }
 
 func (s *webSyncRuntime) exchangeContents() {
-	files, err := s.openFiles(s.ctx)
+	files, err := s.openFiles(s.ctx, false)
 	if err != nil {
 		return // Attachments stay waiting and can be retried after the next field pass.
 	}
@@ -322,7 +323,7 @@ func (s *webSyncRuntime) downloadAttachment(ctx context.Context, digest string) 
 		WHERE kind='blob' AND id=? AND field='gone'),'')`, digest).Scan(&goneStamp); err != nil {
 		return err
 	}
-	files, err := s.openFiles(ctx)
+	files, err := s.openFiles(ctx, false)
 	if err != nil {
 		// A missing vault is not a missing file within a verified vault.
 		return errors.New("could not open attachment storage")
@@ -359,7 +360,7 @@ type webSyncFiles struct {
 	verify    func() error
 }
 
-func (s *webSyncRuntime) openFiles(ctx context.Context) (webSyncFiles, error) {
+func (s *webSyncRuntime) openFiles(ctx context.Context, join bool) (webSyncFiles, error) {
 	var sealed bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key='sealed_vault' AND value<>'')`).Scan(&sealed); err != nil {
 		return webSyncFiles{}, err
@@ -378,12 +379,12 @@ func (s *webSyncRuntime) openFiles(ctx context.Context) (webSyncFiles, error) {
 			}
 			return webSyncFiles{folder, files, files, files.checkVault}, nil
 		}
-		vault, err := openPlainFolderBinding(ctx, s.db, folder)
+		files := folderSyncFiles{folder}
+		vault, err := openPlainSyncBinding(ctx, s.db, files, cfg.Kind, folderBindingMatch(folder), join, cfg.passphrase == "")
 		if err != nil {
 			folder.Close()
 			return webSyncFiles{}, err
 		}
-		files := folderSyncFiles{folder}
 		return webSyncFiles{folder, files, files, func() error { return verifyPlainVault(files, vault) }}, nil
 	}
 	if sealed {
@@ -393,7 +394,11 @@ func (s *webSyncRuntime) openFiles(ctx context.Context) (webSyncFiles, error) {
 		}
 		return webSyncFiles{nil, files, files, files.checkVault}, nil
 	}
-	remote, vault, err := openPlainWebDAVBinding(ctx, s.db, cfg.URL, cfg.User, cfg.password)
+	remote, err := webdav.Open(ctx, cfg.URL, cfg.User, cfg.password)
+	if err != nil {
+		return webSyncFiles{}, err
+	}
+	vault, err := openPlainSyncBinding(ctx, s.db, remote, cfg.Kind, webDAVBindingMatch(remote), join, cfg.passphrase == "")
 	if err != nil {
 		return webSyncFiles{}, err
 	}

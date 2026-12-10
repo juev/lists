@@ -47,7 +47,7 @@ const sealedVaultPath = "lists/vault.json"
 
 func openSealedSync(ctx context.Context, db *sql.DB, remote streamSyncFiles, kind, passphrase string, matches func(storedSyncConfig) (bool, error)) (*sealedSyncFiles, error) {
 	view := &sealedSyncFiles{streamSyncFiles: remote}
-	_, err := bindSyncStorage(ctx, db, view, kind, true, matches, func() (string, error) {
+	_, err := bindSyncStorage(ctx, db, view, kind, true, matches, func(syncBindingState) (string, error) {
 		header, err := remote.Get(sealedVaultPath, 4096)
 		if err != nil {
 			return "", err

@@ -124,6 +124,15 @@ func (s *Store) OpenRead(name string) (io.ReadCloser, error) {
 }
 
 func (s *Store) List(dir string) ([]string, error) {
+	return s.list(dir, false)
+}
+
+// Entries includes collections, marked with a trailing slash.
+func (s *Store) Entries(dir string) ([]string, error) {
+	return s.list(dir, true)
+}
+
+func (s *Store) list(dir string, collections bool) ([]string, error) {
 	res, err := s.request("PROPFIND", dir+"/", strings.NewReader(propfind),
 		map[string]string{"Depth": "1", "Content-Type": "application/xml"})
 	if err != nil {
@@ -131,6 +140,9 @@ func (s *Store) List(dir string) ([]string, error) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound {
+		if collections {
+			return nil, fs.ErrNotExist
+		}
 		return nil, nil
 	}
 	if res.StatusCode != http.StatusMultiStatus {
@@ -155,13 +167,43 @@ func (s *Store) List(dir string) ([]string, error) {
 	}
 	base := s.target(dir + "/")
 	var names []string
+	var confirmed bool
 	for _, entry := range listing.Entries {
 		href, err := base.Parse(entry.Href)
 		if err != nil || href.Scheme != base.Scheme || href.Host != base.Host || href.User != nil {
+			if collections {
+				return nil, errors.New("WebDAV did not return a local collection listing")
+			}
+			continue
+		}
+		if collections && strings.TrimSuffix(href.Path, "/") == strings.TrimSuffix(base.Path, "/") {
+			for _, props := range entry.Props {
+				status := strings.Fields(props.Status)
+				if len(status) >= 2 && status[1] == "200" && props.Collection != nil {
+					confirmed = true
+				}
+			}
 			continue
 		}
 		name, child := strings.CutPrefix(href.Path, base.Path)
+		if collections {
+			name = strings.TrimSuffix(name, "/")
+		}
 		if !child || !filePath(name) || strings.Contains(name, "/") {
+			if collections {
+				return nil, errors.New("WebDAV did not return a direct collection member")
+			}
+			continue
+		}
+		if collections {
+			for _, props := range entry.Props {
+				status := strings.Fields(props.Status)
+				if len(status) >= 2 && status[1] == "200" && props.Collection != nil {
+					name += "/"
+					break
+				}
+			}
+			names = append(names, name)
 			continue
 		}
 		for _, props := range entry.Props {
@@ -171,6 +213,9 @@ func (s *Store) List(dir string) ([]string, error) {
 				break
 			}
 		}
+	}
+	if collections && !confirmed {
+		return nil, errors.New("WebDAV did not confirm the requested collection")
 	}
 	return names, nil
 }
@@ -213,6 +258,68 @@ func (s *Store) Put(name string, body []byte, replace bool, beforePublish func()
 	upload := objectUpload{name: name, source: bytes.NewReader(body), size: int64(len(body)), replace: replace, verify: verify}
 	_, err := s.publish(upload, beforePublish)
 	return err
+}
+
+// Create verifies a no-overwrite operation on disposable sibling files before
+// using it for a vault header. DAV servers can ignore either precondition.
+func (s *Store) Create(name string, body []byte) error {
+	if !filePath(name) {
+		return fs.ErrInvalid
+	}
+	parent := path.Dir(name)
+	probe := path.Join(parent, ".lists-"+rand.Text()+".part")
+	conditional := map[string]string{"If-None-Match": "*"}
+	empty := objectUpload{source: bytes.NewReader(nil)}
+	code, err := s.putWithParents(probe, empty, conditional)
+	if err != nil {
+		return err
+	}
+	if !successful(code) {
+		return statusError(http.MethodPut, code)
+	}
+	defer s.Remove(probe)
+	code, err = s.putWithParents(probe, empty, conditional)
+	if err != nil {
+		return err
+	}
+	upload := objectUpload{source: bytes.NewReader(body), size: int64(len(body))}
+	if code == http.StatusPreconditionFailed {
+		code, err = s.putWithParents(name, upload, conditional)
+	} else {
+		code, err = s.createWithCheckedMove(parent, probe, name, upload)
+	}
+	if err != nil || successful(code) {
+		return err
+	}
+	if code == http.StatusPreconditionFailed {
+		return fs.ErrExist
+	}
+	return statusError(http.MethodPut, code)
+}
+
+func (s *Store) createWithCheckedMove(parent, probe, name string, upload objectUpload) (int, error) {
+	part := path.Join(parent, ".lists-"+rand.Text()+".part")
+	defer s.Remove(part)
+	code, err := s.putWithParents(part, upload, nil)
+	if err != nil {
+		return 0, err
+	}
+	if !successful(code) {
+		return 0, statusError(http.MethodPut, code)
+	}
+	move := func(target string) (int, error) {
+		return s.status("MOVE", part, nil, map[string]string{
+			"Destination": s.target(target).String(), "Overwrite": "F",
+		})
+	}
+	code, err = move(probe)
+	if err != nil {
+		return 0, err
+	}
+	if code != http.StatusPreconditionFailed {
+		return 0, errors.New("WebDAV did not honor a no-overwrite precondition")
+	}
+	return move(name)
 }
 
 // PutStream publishes an immutable object. The caller supplies its size and

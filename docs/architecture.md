@@ -109,6 +109,8 @@ Notifications on the web go through Web Push (#335). The browser has no notifica
 
 The standalone Go migration build opens the same SQLite store. It serializes manual and scheduled field passes and runs folder and WebDAV attachment transfers in a separate worker. Requests for pending attachments stream and verify one file independently of that worker. The release image still builds the Rust server.
 
+On first setup, Go saves the sync configuration and an initialization intent in SQLite. The field pass then verifies or creates the format 2 vault. Keeping the intent in SQLite lets a restart finish a partial remote initialization before uploading changes.
+
 Lists clients use ntfy to ask peers to sync early. The Go server shares the Rust wire format for receive addresses and subscribes to the same topic. An incoming message wakes the sync scheduler; it carries no task data.
 
 ## Markdown in notes: parsing in the core
