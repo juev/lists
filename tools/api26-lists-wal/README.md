@@ -11,7 +11,8 @@ The standalone Activity starts with a checkpointed Rust `lists-probe fixture`
 write connection, commits one Inbox name update and reads `typeof(name)` and
 `hex(name)` through that writer. The same main hash and nonempty WAL must be
 present during exactly one call to the unchanged Kotlin projection. There is no
-candidate checkpoint, retry, writable fallback or diagnostic SQLite open.
+candidate checkpoint, retry, writable fallback or diagnostic open of the
+candidate. The SQLite version query opens only a separate in-memory database.
 Guest main/WAL snapshots stay in the launch directory; writer close after the
 measurements can do ordinary SQLite housekeeping on the live file. `-shm`
 length is diagnostic only. The Rust `lists` command runs on a separate host
@@ -30,55 +31,46 @@ SQLite open failure, corroborated by its cause stack and no close callback, is
 pass. `CAPTURE_FAILED` is a guest setup/snapshot/cleanup failure, not a semantic
 refusal. The raw receipt keeps the call and the snapshots already captured.
 
-## Hosted wiring handoff (not installed by this patch)
+## Hosted opt-in
 
-Use a fresh `ubuntu-24.04` GitHub-hosted runner, JDK 21, SDK platform 36 and
-build-tools 36.0.0; run only on a reviewed opt-in exact harness head/base and
-`system-images;android-26;default;x86_64`. The preparation and run sequence from
-that harness checkout is below (`SERIAL` is the owned emulator's serial).
+`.github/workflows/android-api26-lists-wal.yml` runs only on the `api26-lists-wal`
+label event for open, same-repository draft #509. After review, independently
+read back its actual full head and base commit SHAs and their trees. Set the
+non-secret repository variables `API26_LISTS_WAL_HARNESS_HEAD` and
+`API26_LISTS_WAL_HARNESS_BASE` to those **commit** SHAs, then apply the label.
+The workflow checks out the pinned head, not the synthetic merge. The harness
+head/base and trees are distinct from the immutable Kotlin/Rust pin above;
+do not substitute that pin or a local preparation base for the PR commits.
 
-```bash
-set -euo pipefail
-export OUT="$RUNNER_TEMP/api26-lists-wal" PROBE="$RUNNER_TEMP/api26-lists-wal/project"
-export API26_IMAGE='system-images;android-26;default;x86_64'
-gate=tools/api26-lists-wal/gate.py
-python3 -B "$gate" prepare "$OUT"
-(
-  cd "$OUT/rust-src/core"
-  rustup toolchain install
-  cargo build --locked --target-dir "$OUT/rust-target" --lib --example lists-probe
-  cargo run --locked --target-dir "$OUT/rust-target" --features cli --bin uniffi-bindgen -- \
-    generate --library "$OUT/rust-target/debug/liblists_core.so" --language kotlin --no-format \
-    --out-dir "$PROBE/app/src/main/java"
-)
-python3 -B "$gate" reference "$OUT"
-python3 -B "$gate" check-project "$OUT"
-(cd android && ./gradlew -p "$PROBE" :app:assembleDebug --no-daemon --console=plain --max-workers=2)
-python3 -B "$gate" check-project "$OUT"
-bash tools/api26-probe/scripts/check-apk.sh
-# Inside the pinned emulator runner step, using the same OUT/PROBE and checked digest:
-SERIAL=emulator-5554 APK="$PROBE/app/build/outputs/apk/debug/app-debug.apk" \
-  OUT="$OUT/runtime" bash tools/api26-probe/run.sh
-python3 -B "$gate" collect "$OUT" "$OUT/replay-input.json"
-# Upload bounded replay-input.json before enforcing replay exit status.
-```
+The job uses GitHub-hosted `ubuntu-24.04`, JDK 21, SDK platform 36 and build-tools
+36.0.0. It creates a fresh AVD for `system-images;android-26;default;x86_64`.
 
 No Android Rust JNI library is built or opened by the probe; the Kotlin record
 and enums come from the real UniFFI generator, with the app's JNA dependency in
-the temporary project. Preserve failed setup logs and raw run inputs as separate
-bounded diagnostics; only a complete transport gets a semantic receipt. The
-reused runner compares the checked/built/actually installed APK before launch,
-and the collector re-hashes the pulled APK. The receipt includes launch-scoped
-SDK, ABI, fingerprint/build ID, SQLite, and host image/run/attempt records.
+the temporary project. The reused runner compares checked, built and actually
+installed APK bytes before launch; the collector re-hashes the pulled APK. The
+receipt includes guest SDK, ABI, build ID, launch-bound fingerprint and SQLite
+version, as well as the hosted image and run/attempt. The job uploads bounded
+`diagnostics.json` even on scoped failure when available, and includes
+`replay-input.json` only for complete transport. Diagnostics are not semantic
+evidence. No APK is uploaded. The verdict comes from the downloaded artifact,
+with both member digests checked against the original seals.
 
-From the reviewed harness checkout, download the JSON from that precise run and
-attempt, verify its SHA-256 against `collect`'s seal and then run:
+From the reviewed harness checkout, download the exact run/attempt artifact into
+a fresh directory. Use the reviewed commit/tree IDs independently resolved
+from Git objects, and the member SHA-256 seals from that run's job summary,
+**not** values taken from the artifact itself. Then run:
 
 ```bash
-env -i PATH="$PATH" python3 -B tools/api26-lists-wal/gate.py replay /path/to/replay-input.json
+env -i PATH="$PATH" python3 -B tools/api26-lists-wal/gate.py replay "$ARTIFACT_DIR" \
+  --head "$REVIEWED_HEAD" --base "$REVIEWED_BASE" \
+  --tree "$REVIEWED_HEAD_TREE" --base-tree "$REVIEWED_BASE_TREE" \
+  --replay-sha256 "$REPLAY_SHA256" --diagnostics-sha256 "$DIAGNOSTICS_SHA256"
 ```
 
-Only exit 0 with `checks:["lists-wal-only"]` is green. Replay (Python stdlib,
+For a diagnostics-only artifact, pass an empty `REPLAY_SHA256`: replay checks
+the diagnostic receipt but returns `MISSING_REPLAY`, not a pass. Only exit 0
+with `checks:["lists-wal-only"]` is green. Replay (Python stdlib,
 modern SQLite with read-only WAL support) uses no Git, Android, Rust or prior
 verdict. It validates recorded identities and raw bytes; it does not attest
 GitHub origin, a runner-supplied image label, the build command, or APK-to-source

@@ -1,0 +1,173 @@
+name: API 26 lists WAL probe
+
+on:
+  pull_request:
+    types: [labeled]
+    paths:
+      - .github/workflows/android-api26-lists-wal.yml
+      - tools/api26-lists-wal/**
+
+permissions:
+  contents: read
+
+jobs:
+  lists-wal:
+    name: API 26 NativeStore lists WAL read
+    if: >-
+      github.repository == 'juev/lists' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'api26-lists-wal' &&
+      github.event.pull_request.number == 509 &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.sha == vars.API26_LISTS_WAL_HARNESS_HEAD &&
+      github.event.pull_request.base.sha == vars.API26_LISTS_WAL_HARNESS_BASE
+    concurrency:
+      group: api26-lists-wal-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HARNESS_HEAD: ${{ vars.API26_LISTS_WAL_HARNESS_HEAD }}
+      HARNESS_BASE: ${{ vars.API26_LISTS_WAL_HARNESS_BASE }}
+      API26_IMAGE: system-images;android-26;default;x86_64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the reviewed head, not the synthetic merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the labeled draft and the absolute harness checkout
+        id: prepare
+        run: |
+          OUT="$RUNNER_TEMP/api26-lists-wal"
+          GATE="$GITHUB_WORKSPACE/tools/api26-lists-wal/gate.py"
+          python3 -B "$GATE" prepare "$OUT" --head "$HARNESS_HEAD" --base "$HARNESS_BASE" \
+            --event "$GITHUB_EVENT_PATH" --repository "$GITHUB_REPOSITORY"
+          mkdir "$OUT/artifact" "$OUT/readback"
+          {
+            printf 'OUT=%s\n' "$OUT"
+            printf 'PROBE=%s\n' "$OUT/project"
+            printf 'GATE=%s\n' "$GATE"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - name: Install SDK platform and build tools
+        timeout-minutes: 5
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+
+      - name: Build the pinned host Rust oracle and generate Kotlin bindings
+        timeout-minutes: 12
+        run: |
+          cd "$OUT/rust-src/core"
+          rustup toolchain install
+          cargo build --locked --target-dir "$OUT/rust-target" --lib --example lists-probe
+          cargo run --locked --target-dir "$OUT/rust-target" --features cli --bin uniffi-bindgen -- \
+            generate --library "$OUT/rust-target/debug/liblists_core.so" --language kotlin --no-format \
+            --out-dir "$PROBE/app/src/main/java"
+          python3 -B "$GATE" reference "$OUT"
+
+      - name: Assemble and verify the standalone APK
+        timeout-minutes: 10
+        run: |
+          python3 -B "$GATE" check-project "$OUT"
+          (cd "$GITHUB_WORKSPACE/android" && ./gradlew -p "$PROBE" :app:assembleDebug --no-daemon --console=plain --max-workers=2)
+          python3 -B "$GATE" check-project "$OUT"
+          bash "$GITHUB_WORKSPACE/tools/api26-probe/scripts/check-apk.sh"
+
+      - name: Prepare KVM and reserve the guest serial on this disposable runner
+        timeout-minutes: 1
+        run: |
+          test -c /dev/kvm
+          if ! test -r /dev/kvm || ! test -w /dev/kvm; then
+            sudo -n chown "$(id -u)" /dev/kvm
+            sudo -n chmod u+rw /dev/kvm
+          fi
+          test -r /dev/kvm
+          test -w /dev/kvm
+          devices="$(timeout --kill-after=2s 10s adb devices)"
+          if grep -Eq '^emulator-5554[[:space:]]' <<< "$devices"; then
+            echo 'Refusing to use a pre-existing emulator-5554' >&2
+            exit 1
+          fi
+
+      - name: Run the Activity once on the owned API 26 guest
+        timeout-minutes: 20
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 26
+          target: default
+          arch: x86_64
+          avd-name: api26-lists-wal-${{ github.run_id }}-${{ github.run_attempt }}
+          emulator-port: 5554
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          script: >-
+            test "$ANDROID_SERIAL" = emulator-5554 &&
+            SERIAL="$ANDROID_SERIAL" APK="$PROBE/app/build/outputs/apk/debug/app-debug.apk"
+            OUT="$OUT/runtime" timeout --kill-after=45s 8m
+            bash "$GITHUB_WORKSPACE/tools/api26-probe/run.sh"
+
+      - name: Seal the complete transport without judging the lists result
+        id: collect
+        run: |
+          digest="$(python3 -B "$GATE" collect "$OUT" "$OUT/replay-input.json")"
+          mv -- "$OUT/replay-input.json" "$OUT/artifact/replay-input.json"
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'replay-sha256=%s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Seal available diagnostics, including on failure
+        id: diagnostics
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          digest="$(python3 -B "$GATE" diagnostics "$OUT" "$OUT/artifact/diagnostics.json")"
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'diagnostics-sha256=%s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the bounded evidence before judging it
+        id: upload
+        if: ${{ !cancelled() && steps.diagnostics.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api26-lists-wal-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: false
+          path: |
+            ${{ runner.temp }}/api26-lists-wal/artifact/diagnostics.json
+            ${{ runner.temp }}/api26-lists-wal/artifact/replay-input.json
+
+      - name: Read back that exact artifact
+        id: readback
+        if: ${{ !cancelled() && steps.upload.outcome == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.upload.outputs.artifact-id || '0' }}
+          path: ${{ runner.temp }}/api26-lists-wal/readback
+          digest-mismatch: error
+
+      - name: Enforce the scoped verdict by replaying the downloaded bytes
+        if: ${{ !cancelled() && steps.readback.outcome == 'success' }}
+        env:
+          REPLAY_SHA256: ${{ steps.collect.outputs.sha256 }}
+          DIAGNOSTICS_SHA256: ${{ steps.diagnostics.outputs.sha256 }}
+        run: |
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse --verify 'HEAD^{commit}')" = "$HARNESS_HEAD"
+          tree="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify --end-of-options "${HARNESS_HEAD}^{tree}")"
+          base_tree="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify --end-of-options "${HARNESS_BASE}^{tree}")"
+          env -i PATH="$PATH" python3 -B "$GATE" replay "$OUT/readback" \
+            --head "$HARNESS_HEAD" --base "$HARNESS_BASE" --tree "$tree" --base-tree "$base_tree" \
+            --replay-sha256 "$REPLAY_SHA256" --diagnostics-sha256 "$DIAGNOSTICS_SHA256" | tee -a "$GITHUB_STEP_SUMMARY"
