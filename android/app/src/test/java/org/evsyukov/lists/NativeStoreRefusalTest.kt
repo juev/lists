@@ -362,6 +362,7 @@ class NativeStoreRefusalTest {
         assertUnsupportedSchemaIsRefusedWithoutTouchingTheFile("1", "4")
     }
 
+    // Only the explicit upgrade entrypoint can accept 2/4; rename stays a 2/5 operation.
     @Test
     fun schemaTwoDerivedFourIsRefusedWithoutTouchingTheFile() {
         assertUnsupportedSchemaIsRefusedWithoutTouchingTheFile("2", "4")

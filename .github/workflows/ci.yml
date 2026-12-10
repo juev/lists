@@ -128,6 +128,41 @@ jobs:
         run: |
           cargo build --locked --manifest-path core/Cargo.toml --example lists
           LISTS_RUST_READER="$PWD/core/target/debug/examples/lists" make android
+      - name: Verify the native 2/4 to 2/5 derived rebuild
+        working-directory: android
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --format='checkout=%H tree=%T'
+          cls=org.evsyukov.lists.NativeStoreDerivedUpgradeTest
+          report="app/build/test-results/testDebugUnitTest/TEST-$cls.xml"
+          rm -f "$report"
+          LISTS_RUST_READER="$GITHUB_WORKSPACE/core/target/debug/examples/lists" \
+            ./gradlew --console=plain --no-build-cache :app:testDebugUnitTest --rerun --tests "$cls"
+          python3 - "$report" "$cls" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          report, cls = sys.argv[1:]
+          expected = {
+              "rebuildsRealV4LikeRustAndReopensWithoutWriting",
+              "schemaErrorDuringRebuildRollsBackOldVersionAndRows",
+              "refusesUnsupportedOrDamagedFilesBeforeOpeningWritable",
+          }
+          suite = ET.parse(report).getroot()
+          cases = suite.findall("testcase")
+          counters = {"tests": str(len(expected)), "failures": "0", "errors": "0", "skipped": "0"}
+          if (suite.tag != "testsuite" or suite.get("name") != cls
+                  or any(suite.get(key) != value for key, value in counters.items())
+                  or len(cases) != len(expected)
+                  or {(case.get("classname"), case.get("name")) for case in cases} != {(cls, name) for name in expected}
+                  or list(suite.iter("testcase")) != cases
+                  or any(node.tag in {"testsuite", "testsuites", "failure", "error", "skipped"}
+                         for node in suite.iter() if node is not suite)):
+              sys.exit("unexpected migration test report")
+          for name in sorted(expected):
+              print(f"PASS {cls}.{name}")
+          print(f"{len(cases)} tests, 0 skipped, 0 failures, 0 errors")
+          PY
       # The release goes through R8, and a rule missing from proguard-rules.pro is a crash at run
       # time, not a build error. The APK is built as published, but for the x86_64 emulator and
       # signed with the debug key; the tag workflow builds the signed arm64 one.
