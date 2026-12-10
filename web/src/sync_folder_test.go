@@ -104,7 +104,7 @@ func TestExchangePlainFolderContinuesRustOutbox(t *testing.T) {
 	if err := os.WriteFile(remoteFile, remoteBody[:len(remoteBody)-1], 0600); err != nil {
 		t.Fatal(err)
 	}
-	if report, err := exchangePlainFolderRegisters(t.Context(), db, folder, now); err == nil || report != (folderSyncReport{}) {
+	if report, err := exchangePlainFolderRegisters(t.Context(), db, folder, now); err == nil || report != (registerSyncReport{}) {
 		t.Fatalf("accepted unfinished incoming log: %+v, %v", report, err)
 	}
 	if got := syncMergeText(t, db, `SELECT count(*) FROM meta WHERE key='blobs_whole'`); got != "0" {
@@ -150,7 +150,7 @@ func TestExchangePlainFolderContinuesRustOutbox(t *testing.T) {
 	if err := os.WriteFile(metaPath, originalVault, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if report, err := exchangePlainFolderRegisters(t.Context(), db, folder, now); err != nil || report != (folderSyncReport{Pushed: 1}) {
+	if report, err := exchangePlainFolderRegisters(t.Context(), db, folder, now); err != nil || report != (registerSyncReport{Pushed: 1}) {
 		t.Fatalf("retry in the same folder: %+v, %v", report, err)
 	}
 	after, err := folder.Stat(logPath)
@@ -179,7 +179,7 @@ func TestExchangePlainFolderContinuesRustOutbox(t *testing.T) {
 	if err := folder.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
-	if report, err := exchangePlainFolderRegisters(t.Context(), db, folder, now); err != nil || report != (folderSyncReport{}) {
+	if report, err := exchangePlainFolderRegisters(t.Context(), db, folder, now); err != nil || report != (registerSyncReport{}) {
 		t.Fatalf("compaction retry: %+v, %v", report, err)
 	}
 	if _, err := folder.Stat(logPath); !errors.Is(err, fs.ErrNotExist) {
@@ -218,7 +218,8 @@ func TestFolderLogPublicationRefusesDifferentBytes(t *testing.T) {
 	if err := folder.WriteFile(target, []byte("first"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishFolderLog(folder, "original", device, 1, []byte("other")); !errors.Is(err, fs.ErrExist) {
+	checkVault := func() error { return verifyPlainFolderVault(folder, "original") }
+	if err := (folderSyncFiles{folder}).Put(target, []byte("other"), false, checkVault); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("expected a refusal to replace an immutable log: %v", err)
 	}
 	if got := string(folderTestRead(t, filepath.Join(dir, target))); got != "first" {

@@ -5,24 +5,29 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"slices"
 	"time"
+
+	"github.com/juev/lists/web/internal/store"
 )
 
-type folderSyncReport struct{ Pulled, Pushed int }
+type registerSyncReport struct{ Pulled, Pushed int }
 
 // exchangePlainFolderRegisters runs the field pass on an already configured
 // Rust store. The caller serializes passes for the same database.
-func exchangePlainFolderRegisters(ctx context.Context, db *sql.DB, folder *os.Root, now time.Time) (folderSyncReport, error) {
-	var report folderSyncReport
+func exchangePlainFolderRegisters(ctx context.Context, db *sql.DB, folder *os.Root, now time.Time) (registerSyncReport, error) {
 	vault, err := openPlainFolderBinding(ctx, db, folder)
 	if err != nil {
-		return report, err
+		return registerSyncReport{}, err
 	}
-	if err := refuseUnmovedFolderLogs(folder); err != nil {
+	return exchangePlainRegisters(ctx, db, folderSyncFiles{folder}, vault, now)
+}
+
+func exchangePlainRegisters(ctx context.Context, db *sql.DB, remote syncFiles, vault string, now time.Time) (registerSyncReport, error) {
+	var report registerSyncReport
+	if err := refuseUnmovedLogs(remote); err != nil {
 		return report, err
 	}
 	var local string
@@ -32,7 +37,7 @@ func exchangePlainFolderRegisters(ctx context.Context, db *sql.DB, folder *os.Ro
 	if _, err := db.ExecContext(ctx, `DELETE FROM meta WHERE key='blobs_whole'`); err != nil {
 		return report, err
 	}
-	index, err := indexPlainFolder(folder, local)
+	index, err := indexSyncFiles(remote, local)
 	if err != nil {
 		return report, err
 	}
@@ -40,7 +45,7 @@ func exchangePlainFolderRegisters(ctx context.Context, db *sql.DB, folder *os.Ro
 	for len(remaining) != 0 {
 		missing := map[string]uint64{}
 		for _, peer := range remaining {
-			count, gap, err := pullPlainFolderPeer(ctx, db, folder, vault, peer, index[peer])
+			count, gap, err := pullPlainPeer(ctx, db, remote, vault, peer, index[peer])
 			report.Pulled += count
 			if err != nil {
 				return report, err
@@ -53,32 +58,35 @@ func exchangePlainFolderRegisters(ctx context.Context, db *sql.DB, folder *os.Ro
 		progress := false
 		for _, peer := range remaining {
 			// A snapshot from a later peer can cover the gap.
-			cursor, err := folderPeerCursor(ctx, db, peer)
+			cursor, err := syncPeerCursor(ctx, db, peer)
 			if err != nil {
 				return report, err
 			}
 			progress = progress || cursor >= missing[peer]
 		}
 		if !progress && len(remaining) != 0 {
-			return report, errors.New("folder sync has a log gap with no covering snapshot")
+			return report, errors.New("sync log gap has no covering snapshot")
 		}
 	}
-	if err := verifyPlainFolderVault(folder, vault); err != nil {
+	checkVault := func() error { return verifyPlainVault(remote, vault) }
+	if err := checkVault(); err != nil {
 		return report, err
 	}
-	if err := finishPlainFolderPull(ctx, db, now); err != nil {
+	if err := finishPlainPull(ctx, db, now); err != nil {
 		return report, err
 	}
-	report.Pushed, err = pushBoundFolderOutbox(ctx, db, folder, vault)
+	report.Pushed, err = store.PushOutbox(ctx, db, func(_ context.Context, device string, seq uint64, body []byte) error {
+		return remote.Put("lists/log/"+folderBatchName(device, seq), body, false, checkVault)
+	})
 	if err != nil {
 		return report, err
 	}
-	return report, compactPlainFolder(ctx, db, folder, vault, local, now)
+	return report, compactPlainRegisters(ctx, db, remote, checkVault, local, now)
 }
 
 // gap is the missing sequence, or zero when the peer is up to date.
-func pullPlainFolderPeer(ctx context.Context, db *sql.DB, folder *os.Root, vault, peer string, files folderPeerFiles) (count int, gap uint64, err error) {
-	cursor, err := folderPeerCursor(ctx, db, peer)
+func pullPlainPeer(ctx context.Context, db *sql.DB, remote syncFiles, vault, peer string, files peerSyncFiles) (count int, gap uint64, err error) {
+	cursor, err := syncPeerCursor(ctx, db, peer)
 	if err != nil {
 		return count, 0, err
 	}
@@ -92,11 +100,11 @@ func pullPlainFolderPeer(ctx context.Context, db *sql.DB, folder *os.Root, vault
 			seq, dir = files.snapshot, "lists/snap"
 		}
 		name := dir + "/" + folderBatchName(peer, seq)
-		body, err := readFolderFile(folder, name, folderBatchLimit)
+		body, err := remote.Get(name, folderBatchLimit)
 		if err != nil {
 			return count, 0, fmt.Errorf("read %s: %w", name, err)
 		}
-		if err := verifyPlainFolderVault(folder, vault); err != nil {
+		if err := verifyPlainVault(remote, vault); err != nil {
 			return count, 0, err
 		}
 		n, err := mergeSyncFile(ctx, db, peer, seq, snapshot, body)
@@ -109,24 +117,20 @@ func pullPlainFolderPeer(ctx context.Context, db *sql.DB, folder *os.Root, vault
 	return count, 0, nil
 }
 
-type folderPeerFiles struct {
+type peerSyncFiles struct {
 	logs                map[uint64]bool
 	latestLog, snapshot uint64
 }
 
-func indexPlainFolder(folder *os.Root, local string) (map[string]folderPeerFiles, error) {
-	index := map[string]folderPeerFiles{}
+func indexSyncFiles(remote syncFiles, local string) (map[string]peerSyncFiles, error) {
+	index := map[string]peerSyncFiles{}
 	// shortcut: read both directories until the transport can cache markers (S17).
 	for _, dir := range []string{"lists/log", "lists/snap"} {
-		entries, err := fs.ReadDir(folder.FS(), dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		names, err := remote.List(dir)
 		if err != nil {
 			return nil, err
 		}
-		for _, entry := range entries {
-			name := entry.Name()
+		for _, name := range names {
 			logName := logNameFromMarker(name)
 			peer, seq, ok := parseFolderBatchName(logName)
 			if !ok || peer == local || seq == 0 {
@@ -148,13 +152,13 @@ func indexPlainFolder(folder *os.Root, local string) (map[string]folderPeerFiles
 	return index, nil
 }
 
-func folderPeerCursor(ctx context.Context, db *sql.DB, peer string) (uint64, error) {
+func syncPeerCursor(ctx context.Context, db *sql.DB, peer string) (uint64, error) {
 	var cursor uint64
 	err := db.QueryRowContext(ctx, `SELECT coalesce((SELECT seq FROM peers WHERE device=?),0)`, peer).Scan(&cursor)
 	return cursor, err
 }
 
-func finishPlainFolderPull(ctx context.Context, db *sql.DB, now time.Time) error {
+func finishPlainPull(ctx context.Context, db *sql.DB, now time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

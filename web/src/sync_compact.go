@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"io/fs"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +15,7 @@ import (
 	"github.com/juev/lists/web/internal/syncwire"
 )
 
-func compactPlainFolder(ctx context.Context, db *sql.DB, folder *os.Root, vault, device string, now time.Time) error {
+func compactPlainRegisters(ctx context.Context, db *sql.DB, remote syncFiles, checkVault func() error, device string, now time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -38,7 +37,7 @@ func compactPlainFolder(ctx context.Context, db *sql.DB, folder *os.Root, vault,
 	if seq == 0 || pending {
 		return nil
 	}
-	logs, err := folderCompactionFiles(folder, "lists/log", ".jsonl", device, seq)
+	logs, err := compactionFiles(remote, "lists/log", ".jsonl", device, seq)
 	if err != nil || (logBytes <= snapBytes && len(logs) <= 256) {
 		return err
 	}
@@ -58,42 +57,42 @@ func compactPlainFolder(ctx context.Context, db *sql.DB, folder *os.Root, vault,
 		return err
 	}
 	name := folderBatchName(device, seq)
-	if err := publishFolderFile(folder, vault, "lists/snap/"+name, body.Bytes(), true); err != nil {
+	if err := remote.Put("lists/snap/"+name, body.Bytes(), true, checkVault); err != nil {
 		return err
 	}
 	marker := strings.TrimSuffix(name, ".jsonl") + ".snap"
-	if err := publishFolderFile(folder, vault, "lists/log/"+marker, nil, false); err != nil {
+	if err := remote.Put("lists/log/"+marker, nil, false, checkVault); err != nil {
 		return err
 	}
 	// Both objects must survive a restart before any logs are removed.
-	if err := syncFolderDirectory(folder, "lists"); err != nil {
+	if err := remote.SyncDir("lists"); err != nil {
 		return err
 	}
-	stored, err := readFolderFile(folder, "lists/snap/"+name, int64(body.Len()))
+	stored, err := remote.Get("lists/snap/"+name, int64(body.Len()))
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(stored, body.Bytes()) {
-		return errors.New("folder snapshot changed before compaction")
+		return errors.New("snapshot changed before compaction")
 	}
-	oldMarks, err := folderCompactionFiles(folder, "lists/log", ".snap", device, seq-1)
+	oldMarks, err := compactionFiles(remote, "lists/log", ".snap", device, seq-1)
 	if err != nil {
 		return err
 	}
-	oldSnaps, err := folderCompactionFiles(folder, "lists/snap", ".jsonl", device, seq-1)
+	oldSnaps, err := compactionFiles(remote, "lists/snap", ".jsonl", device, seq-1)
 	if err != nil {
 		return err
 	}
 	for _, name := range append(append(logs, oldMarks...), oldSnaps...) {
-		if err := verifyPlainFolderVault(folder, vault); err != nil {
+		if err := checkVault(); err != nil {
 			return err
 		}
-		if err := folder.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := remote.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
 	for _, dir := range []string{"lists/log", "lists/snap"} {
-		if err := syncFolderDirectory(folder, dir); err != nil {
+		if err := remote.SyncDir(dir); err != nil {
 			return err
 		}
 	}
@@ -104,23 +103,20 @@ func compactPlainFolder(ctx context.Context, db *sql.DB, folder *os.Root, vault,
 	return tx.Commit()
 }
 
-func folderCompactionFiles(folder *os.Root, dir, suffix, device string, through uint64) ([]string, error) {
-	entries, err := fs.ReadDir(folder.FS(), dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+func compactionFiles(remote syncFiles, dir, suffix, device string, through uint64) ([]string, error) {
+	names, err := remote.List(dir)
 	if err != nil {
 		return nil, err
 	}
 	var paths []string
-	for _, entry := range entries {
-		stem, ok := strings.CutSuffix(entry.Name(), suffix)
-		if !ok || !entry.Type().IsRegular() {
+	for _, name := range names {
+		stem, ok := strings.CutSuffix(name, suffix)
+		if !ok {
 			continue
 		}
 		peer, seq, ok := parseFolderBatchName(stem + ".jsonl")
 		if ok && peer == device && seq <= through {
-			paths = append(paths, dir+"/"+entry.Name())
+			paths = append(paths, dir+"/"+name)
 		}
 	}
 	return paths, nil

@@ -42,9 +42,10 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          cargo build --locked --manifest-path core/Cargo.toml --example lists
+          cargo build --locked --manifest-path core/Cargo.toml --example lists --example webdav
           cargo build --locked --manifest-path web/Cargo.toml
           LISTS_RUST_READER="$PWD/core/target/debug/examples/lists" \
+            LISTS_RUST_WEBDAV="$PWD/core/target/debug/examples/webdav" \
             LISTS_RUST_WEB="$PWD/web/target/debug/lists-web" go test -count=1 ./...
           go vet ./...
           go build -trimpath -o "$RUNNER_TEMP/lists-web-go" ./web/src

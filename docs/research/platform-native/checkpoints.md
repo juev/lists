@@ -86,6 +86,22 @@ builds nor the default branch should switch to the replacement before parity.
   or switch vaults, move legacy storage, fetch on demand, or support
   encrypted data.
 
+## WebDAV: plaintext registers
+
+- `TestExchangePlainWebDAVRegistersWithRust` uses the Rust WebDAV example
+  and two Rust CLI stores. Go reads a Rust edit and publishes its own.
+  An HTTP 503 leaves the frozen log queued. When a later `MOVE` succeeds
+  but its reply is lost, the retry acknowledges the existing bytes
+  without another write or sequence number. After compaction, a fresh
+  Rust client reads the Go snapshot (S8–S11).
+- `TestPutRecoversOnlyWhenCollectionIsMissing` checks S43 for a 409 and
+  a dropped connection. It also checks that a connection failure into
+  an existing collection is not retried. The transport tests reject a
+  redirect and use a conditional PUT when the server does not allow MOVE.
+- This covers a register pass on an existing plaintext WebDAV vault.
+  The server does not yet run it. WebDAV attachment transfer, encryption,
+  and migration from the old vault layout remain open.
+
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 
 - The draft head, remote source ref and local source commit all matched. The

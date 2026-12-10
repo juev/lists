@@ -16,44 +16,91 @@ import (
 	"strings"
 
 	"github.com/juev/lists/web/internal/hlc"
-	"github.com/juev/lists/web/internal/store"
 	"github.com/juev/lists/web/internal/syncwire"
 )
 
 const folderBatchLimit = syncwire.MaxBatchSize + 1<<20 // compressed data can be larger than its input
 
+// syncFiles is the object storage used by the plaintext register pass.
+// Put publishes the complete object; replace is false for immutable logs.
+type syncFiles interface {
+	List(dir string) ([]string, error)
+	Get(name string, limit int64) ([]byte, error)
+	Put(name string, body []byte, replace bool, beforePublish func() error) error
+	Remove(name string) error
+	SyncDir(dir string) error
+}
+
+type folderSyncFiles struct{ *os.Root }
+
+func (s folderSyncFiles) List(dir string) ([]string, error) {
+	entries, err := fs.ReadDir(s.FS(), dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.Type().IsRegular() {
+			names = append(names, entry.Name())
+		}
+	}
+	return names, nil
+}
+
+func (s folderSyncFiles) Get(name string, limit int64) ([]byte, error) {
+	return readFolderFile(s.Root, name, limit)
+}
+
+func (s folderSyncFiles) SyncDir(dir string) error {
+	return syncFolderDirectory(s.Root, dir)
+}
+
+type storedSyncConfig struct {
+	Kind string `json:"kind"`
+	Path string `json:"path"`
+	URL  string `json:"url"`
+	User string `json:"user"`
+}
+
 // openPlainFolderBinding continues an already initialized Rust folder setup.
 // The old process must have stopped before Go opens the data directory.
 func openPlainFolderBinding(ctx context.Context, db *sql.DB, folder *os.Root) (string, error) {
-	vault, err := readPlainFolderVault(folder)
-	if err != nil {
-		return "", err
-	}
-	if err := bindPlainFolder(ctx, db, folder, vault); err != nil {
-		return "", err
-	}
-	return vault, nil
-}
-
-func pushBoundFolderOutbox(ctx context.Context, db *sql.DB, folder *os.Root, vault string) (int, error) {
-	return store.PushOutbox(ctx, db, func(_ context.Context, device string, seq uint64, body []byte) error {
-		return publishFolderLog(folder, vault, device, seq, body)
+	return openPlainSyncBinding(ctx, db, folderSyncFiles{folder}, "folder", func(config storedSyncConfig) (bool, error) {
+		if config.Path == "" {
+			return false, nil
+		}
+		configured, err := os.Stat(config.Path)
+		if err != nil {
+			return false, err
+		}
+		opened, err := folder.Stat(".")
+		if err != nil {
+			return false, err
+		}
+		return os.SameFile(configured, opened), nil
 	})
 }
 
 func verifyPlainFolderVault(folder *os.Root, expected string) error {
-	got, err := readPlainFolderVault(folder)
+	return verifyPlainVault(folderSyncFiles{folder}, expected)
+}
+
+func verifyPlainVault(remote syncFiles, expected string) error {
+	got, err := readPlainVault(remote)
 	if err != nil {
 		return err
 	}
 	if got != expected {
-		return errors.New("folder vault changed during sync")
+		return errors.New("vault changed during sync")
 	}
 	return nil
 }
 
-func readPlainFolderVault(folder *os.Root) (string, error) {
-	data, err := readFolderFile(folder, "lists/vault.json", 4096)
+func readPlainVault(remote syncFiles) (string, error) {
+	data, err := remote.Get("lists/vault.json", 4096)
 	if err != nil {
 		return "", err
 	}
@@ -62,25 +109,22 @@ func readPlainFolderVault(folder *os.Root) (string, error) {
 		ID     string `json:"vault"`
 	}
 	if err := json.Unmarshal(data, &vault); err != nil {
-		return "", fmt.Errorf("unreadable folder vault: %w", err)
+		return "", fmt.Errorf("unreadable vault: %w", err)
 	}
 	if vault.Format != syncwire.Format || vault.ID == "" {
-		return "", errors.New("folder outbox requires an initialized plaintext format 2 vault")
+		return "", errors.New("sync requires an initialized plaintext format 2 vault")
 	}
 	return vault.ID, nil
 }
 
-func refuseUnmovedFolderLogs(folder *os.Root) error {
-	entries, err := fs.ReadDir(folder.FS(), "lists/v1/log")
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+func refuseUnmovedLogs(remote syncFiles) error {
+	names, err := remote.List("lists/v1/log")
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if _, _, ok := parseFolderBatchName(logNameFromMarker(entry.Name())); ok {
-			return errors.New("folder contains sync files from before the storage move")
+	for _, name := range names {
+		if _, _, ok := parseFolderBatchName(logNameFromMarker(name)); ok {
+			return errors.New("vault contains sync files from before the storage move")
 		}
 	}
 	return nil
@@ -93,82 +137,79 @@ func logNameFromMarker(name string) string {
 	return name
 }
 
-func bindPlainFolder(ctx context.Context, db *sql.DB, folder *os.Root, vault string) error {
+func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote syncFiles, kind string, matches func(storedSyncConfig) (bool, error)) (string, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
 	clock, err := writeClock(ctx, tx)
 	if err != nil {
-		return err
+		return "", err
 	}
+	bindingKey := "go_" + kind + "_vault"
 	var config, bound, sequence string
 	var pendingTransition bool
 	var firstQueued, lastQueued, queued uint64
 	if err := tx.QueryRowContext(ctx, `SELECT
 		coalesce((SELECT value FROM meta WHERE key='sync'),''),
-		coalesce((SELECT value FROM meta WHERE key='go_folder_vault'),''),
+		coalesce((SELECT value FROM meta WHERE key=?),''),
 		coalesce((SELECT value FROM meta WHERE key='own_seq'),'0'),
 		EXISTS(SELECT 1 FROM meta WHERE key IN ('sealed_vault','clear_files','replace_remote','force_snapshot')),
-		coalesce(min(seq),0),coalesce(max(seq),0),count(*) FROM outbox`,
+		coalesce(min(seq),0),coalesce(max(seq),0),count(*) FROM outbox`, bindingKey,
 	).Scan(&config, &bound, &sequence, &pendingTransition, &firstQueued, &lastQueued, &queued); err != nil {
-		return err
+		return "", err
 	}
-	var settings struct {
-		Kind string `json:"kind"`
-		Path string `json:"path"`
+	var settings storedSyncConfig
+	if err := json.Unmarshal([]byte(config), &settings); err != nil || settings.Kind != kind {
+		return "", fmt.Errorf("database has no existing Rust %s configuration", kind)
 	}
-	if err := json.Unmarshal([]byte(config), &settings); err != nil || settings.Kind != "folder" || settings.Path == "" {
-		return errors.New("database has no existing Rust folder configuration")
-	}
-	configured, err := os.Stat(settings.Path)
+	same, err := matches(settings)
 	if err != nil {
-		return err
+		return "", err
 	}
-	opened, err := folder.Stat(".")
+	if !same || pendingTransition {
+		return "", errors.New("storage does not match the database's current plaintext sync state")
+	}
+	vault, err := readPlainVault(remote)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !os.SameFile(configured, opened) || pendingTransition || (bound != "" && bound != vault) {
-		return errors.New("folder does not match the database's current plaintext sync state")
+	if bound != "" && bound != vault {
+		return "", errors.New("storage does not match the database's current plaintext sync state")
 	}
 	if bound != "" {
-		return tx.Commit()
+		return vault, tx.Commit()
 	}
 
 	ownSeq, err := strconv.ParseUint(sequence, 10, 64)
 	if err != nil || ownSeq > syncwire.MaxSequence {
-		return errors.New("invalid local log sequence")
+		return "", errors.New("invalid local log sequence")
 	}
 	acked := ownSeq
 	if queued != 0 {
 		if firstQueued == 0 || lastQueued != ownSeq || lastQueued-firstQueued+1 != queued {
-			return errors.New("folder outbox is not a contiguous suffix")
+			return "", errors.New("sync outbox is not a contiguous suffix")
 		}
 		acked = firstQueued - 1
 	}
-	if err := checkFolderHistory(folder, clock.Device(), acked, ownSeq); err != nil {
-		return err
+	if err := checkSyncHistory(remote, clock.Device(), acked, ownSeq); err != nil {
+		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES ('go_folder_vault',?)`, vault); err != nil {
-		return err
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES (?,?)`, bindingKey, vault); err != nil {
+		return "", err
 	}
-	return tx.Commit()
+	return vault, tx.Commit()
 }
 
-func checkFolderHistory(folder *os.Root, device string, acked, ownSeq uint64) error {
+func checkSyncHistory(remote syncFiles, device string, acked, ownSeq uint64) error {
 	found := false
 	for _, dir := range []string{"lists/log", "lists/snap"} {
-		entries, err := fs.ReadDir(folder.FS(), dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		names, err := remote.List(dir)
 		if err != nil {
 			return err
 		}
-		for _, entry := range entries {
-			name := entry.Name()
+		for _, name := range names {
 			peer, seq, ok := parseFolderBatchName(name)
 			if !ok || peer != device {
 				continue
@@ -179,7 +220,7 @@ func checkFolderHistory(folder *os.Root, device string, acked, ownSeq uint64) er
 			if seq != acked {
 				continue
 			}
-			data, err := readFolderFile(folder, dir+"/"+name, folderBatchLimit)
+			data, err := remote.Get(dir+"/"+name, folderBatchLimit)
 			if err != nil {
 				return err
 			}
@@ -226,11 +267,7 @@ func readFolderFile(folder *os.Root, name string, limit int64) ([]byte, error) {
 	return data, err
 }
 
-func publishFolderLog(folder *os.Root, vault, device string, seq uint64, body []byte) error {
-	return publishFolderFile(folder, vault, "lists/log/"+folderBatchName(device, seq), body, false)
-}
-
-func publishFolderFile(folder *os.Root, vault, target string, body []byte, replace bool) error {
+func (folder folderSyncFiles) Put(target string, body []byte, replace bool, beforePublish func() error) error {
 	parent := path.Dir(target)
 	if err := folder.MkdirAll(parent, 0700); err != nil {
 		return err
@@ -248,7 +285,7 @@ func publishFolderFile(folder *os.Root, vault, target string, body []byte, repla
 	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	if err := verifyPlainFolderVault(folder, vault); err != nil {
+	if err := beforePublish(); err != nil {
 		return err
 	}
 	// Snapshots can be rewritten at the same sequence; logs are immutable.
@@ -260,7 +297,7 @@ func publishFolderFile(folder *os.Root, vault, target string, body []byte, repla
 		if !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		existing, err := readFolderFile(folder, target, int64(len(body)))
+		existing, err := folder.Get(target, int64(len(body)))
 		if err != nil {
 			return err
 		}
@@ -268,7 +305,7 @@ func publishFolderFile(folder *os.Root, vault, target string, body []byte, repla
 			return fmt.Errorf("different log already exists: %w", fs.ErrExist)
 		}
 	}
-	return syncFolderDirectory(folder, parent)
+	return folder.SyncDir(parent)
 }
 
 func syncFolderDirectory(folder *os.Root, path string) error {
