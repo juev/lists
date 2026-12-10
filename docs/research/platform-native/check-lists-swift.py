@@ -32,6 +32,7 @@ The fourth claim compares every ordered, typed ``TaskItem`` of
 ``NativeStore.subtasks(parentID:)`` with ``Store.subtasks``. A copy of the task
 fixture distinguishes effective from raw parents, ties, deleted/purged children,
 and children that are themselves projects, repeat logs or in an archived list.
+Swift reads the uncheckpointed WAL; Rust opens a separate SQLite backup.
 
 Both sides are compared as parsed JSON, not as text: a ``bool`` is not the
 integer ``1``, an integer is not the real ``1.0``, the key order of an object is
@@ -742,8 +743,22 @@ def task_claim(native, rust, root):
     subtasks_claim(native, rust, source, root, index)
 
 
+def rust_subtasks(rust, target, root, parent_id, before):
+    # Store::open can checkpoint. Give it its own copy of all committed pages,
+    # including those that have not reached the Swift fixture's main file.
+    with tempfile.TemporaryDirectory(prefix="subtasks-rust-", dir=root) as tmp:
+        copy = Path(tmp) / "lists.sqlite"
+        copy_database(target, copy)
+        with closing(sqlite3.connect(str(copy))) as db:
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the Rust subtask snapshot differs")
+        core = run([str(rust), tmp, "subtasks", parent_id], RUST_TIMEOUT)
+        with closing(sqlite3.connect(str(copy))) as db:
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the oracle changed its fixture rows")
+        return core
+
+
 def subtasks_claim(native, rust, source, root, index):
-    """Ordered, full rows from the real subtask read on the same WAL store."""
+    """Ordered, full rows from the real subtask reads on matching store contents."""
     folder = root / "subtasks"
     folder.mkdir()
     target = folder / "lists.sqlite"
@@ -807,7 +822,7 @@ def subtasks_claim(native, rust, source, root, index):
 
         before = snapshot(db, TASK_SNAPSHOT_TABLES)
         for parent_id, expected_ids in cases:
-            core = run([str(rust), str(folder), "subtasks", parent_id], RUST_TIMEOUT)
+            core = rust_subtasks(rust, target, root, parent_id, before)
             assert core.returncode == 0, (parent_id, core.stderr)
             oracle = rows(core.stdout)
             assert all(set(row) == TASK_KEYS for row in oracle), (parent_id, oracle)
@@ -816,17 +831,24 @@ def subtasks_claim(native, rust, source, root, index):
                 assert oracle[0]["tags"] and oracle[0]["attachments"] == 2 and oracle[0]["repeat"] is not None
                 assert oracle[-1]["is_log"] is True and oracle[-1]["undoable"] is True
                 assert {row["id"] for row in oracle if row["is_project"]} == {index["nested"]}
-            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the oracle changed the fixture rows")
+            assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the Swift fixture rows changed before the read")
             assert digest(target) == baseline_main, "the WAL fixture was checkpointed"
+            assert sidecar(target, "-wal") == wal, "the fixture WAL changed before the read"
             found, _, _ = swift_read_checked(native, target, "subtasks", parent_id)
             assert_same(found, oracle, f"Swift and Rust disagree on subtasks of {parent_id!r}")
             assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), before, "the subtask read changed logical data")
 
         # Malform the last of several rows; neither command may print a prefix.
         db.execute("UPDATE tasks SET title = X'41' WHERE id = ?", (log,))
-        core = run([str(rust), str(folder), "subtasks", parent], RUST_TIMEOUT)
+        malformed = snapshot(db, TASK_SNAPSHOT_TABLES)
+        malformed_wal = sidecar(target, "-wal")
+        assert malformed_wal is not None and malformed_wal["bytes"] > wal["bytes"]
+        core = rust_subtasks(rust, target, root, parent, malformed)
         assert core.returncode != 0 and core.stdout == "", (core.returncode, core.stdout, core.stderr)
         assert "Invalid column type" in core.stderr, core.stderr
+        assert_same(snapshot(db, TASK_SNAPSHOT_TABLES), malformed, "the malformed Swift fixture rows changed")
+        assert digest(target) == baseline_main, "the WAL fixture was checkpointed"
+        assert sidecar(target, "-wal") == malformed_wal, "the malformed fixture WAL changed before the read"
         expect_refusal(native, target, "invalid text column", "subtasks", parent, tables=TASK_SNAPSHOT_TABLES)
 
 
