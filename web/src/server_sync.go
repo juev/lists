@@ -33,6 +33,7 @@ type webSyncRuntime struct {
 	contents chan struct{}
 	pruning  sync.RWMutex
 	fetches  sync.Map // digest -> *attachmentFetch
+	nudges   *syncNudges
 }
 
 func newWebSyncRuntime(ctx context.Context, db *sql.DB, root *os.Root, config webSyncConfig, maxFile uint64) *webSyncRuntime {
@@ -63,13 +64,17 @@ func (s *webSyncRuntime) run(quiet, interval time.Duration) {
 		defer folder.Stop()
 		folderTicks = folder.C
 	}
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	if s.config.Kind != "caldav" {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			s.runContents()
-		}()
-		defer func() { <-done }()
+		workers.Go(s.runContents)
+	}
+	var nudges <-chan struct{}
+	if s.nudges != nil {
+		nudges = s.nudges.incoming
+		workers.Go(s.nudges.listen)
+		workers.Go(s.nudges.send)
+		workers.Go(s.nudges.register)
 	}
 	previousFiles, observing := s.folderFiles()
 	for {
@@ -81,6 +86,8 @@ func (s *webSyncRuntime) run(quiet, interval time.Duration) {
 		case <-timer.C:
 			_, _ = s.syncNow(s.ctx, time.Now(), nil)
 		case <-periodic.C:
+			_, _ = s.syncNow(s.ctx, time.Now(), nil)
+		case <-nudges:
 			_, _ = s.syncNow(s.ctx, time.Now(), nil)
 		case <-folderTicks:
 			if files, ok := s.folderFiles(); ok {
@@ -207,7 +214,7 @@ func syncStatusError(err error) error {
 func (s *webSyncRuntime) exchangeFields(ctx context.Context, now time.Time) (registerSyncReport, error) {
 	if s.config.Kind == "caldav" {
 		return (calDAVExchange{ctx: ctx, db: s.db, root: s.root, address: s.config.URL,
-			user: s.config.User, password: s.config.password, now: now}).run()
+			user: s.config.User, password: s.config.password, now: now, nudges: s.nudges}).run()
 	}
 	files, err := s.openFiles(ctx)
 	if err != nil {
@@ -216,7 +223,29 @@ func (s *webSyncRuntime) exchangeFields(ctx context.Context, now time.Time) (reg
 	if files.folder != nil {
 		defer files.folder.Close()
 	}
-	return exchangeRegisters(ctx, s.db, files.registers, now, files.verify)
+	report, err := exchangeRegisters(ctx, s.db, files.registers, now, files.verify)
+	if err == nil && s.nudges != nil {
+		s.nudges.enqueue(report.Pushed > 0, s.refreshFileAddresses)
+	}
+	return report, err
+}
+
+func (s *webSyncRuntime) refreshFileAddresses(ctx context.Context, pushed bool) {
+	p := s.nudges
+	if !pushed && !p.unsettled {
+		endpoint, _ := p.subscription()
+		if published, pending, err := p.fileRegistration(ctx); err != nil || !pending && endpoint == published {
+			return
+		}
+	}
+	files, err := s.openFiles(ctx)
+	if err != nil {
+		return
+	}
+	if files.folder != nil {
+		defer files.folder.Close()
+	}
+	_ = p.syncFileAddresses(ctx, files, pushed)
 }
 
 func (s *webSyncRuntime) runContents() {
@@ -238,7 +267,10 @@ func (s *webSyncRuntime) exchangeContents() {
 	if files.folder != nil {
 		defer files.folder.Close()
 	}
-	_, _ = exchangeSyncBlobs(s.ctx, s.db, s.root, files.blobs, s.maxFile, files.verify, &s.pruning)
+	report, _ := exchangeSyncBlobs(s.ctx, s.db, s.root, files.blobs, s.maxFile, files.verify, &s.pruning)
+	if report.Uploaded > 0 && s.nudges != nil {
+		s.nudges.enqueue(true, s.refreshFileAddresses)
+	}
 }
 
 func (s *webSyncRuntime) canFetchAttachments() bool {

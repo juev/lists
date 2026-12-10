@@ -223,9 +223,20 @@ builds nor the default branch should switch to the replacement before parity.
   removed. Parallel requests for the same file use one WebDAV GET.
   Missing and corrupt files return 502 and stay pending. After the task
   is purged, Go returns 404 without requesting its content (S35).
+- `TestStandaloneNudgesInterop` uses Go and Rust web processes with an
+  authenticated ntfy fixture over WebDAV and CalDAV. The devices converge
+  on the same topic and receive each other's edit before either periodic
+  pass. The fixture checks the bearer token, sender ID and self-message
+  suppression. Separate WebDAV and CalDAV runs used ntfy 2.38.4 with
+  anonymous access disabled and confirmed delivery in both directions.
+- A stalled WebDAV push-address listing leaves field sync available.
+  If a WebDAV server stores a registration but loses its reply, a Go
+  restart with ntfy disabled still removes the registration. Cleanup
+  also catches a cancelled write that takes effect after deletion
+  or changes the address back to the previous ntfy server.
 - This covers a handoff, with one server owning the data directory at a
-  time. First-time folder/WebDAV setup, vault transitions and ntfy sync
-  nudges remain open. The release image still builds Rust.
+  time. First-time folder/WebDAV setup and vault transitions remain open.
+  The release image still builds Rust.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

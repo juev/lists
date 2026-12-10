@@ -25,6 +25,7 @@ type calDAVExchange struct {
 	address, user, password string
 	now                     time.Time
 	moveScope               string
+	nudges                  *syncNudges
 }
 
 // The caller serializes CalDAV runs for the same database.
@@ -37,6 +38,12 @@ func (s calDAVExchange) run() (registerSyncReport, error) {
 	calendars, report, err := s.syncCalendars(home, found)
 	if err != nil {
 		return report, err
+	}
+	if s.nudges != nil {
+		inbox := calendars["inbox"]
+		defer func() {
+			s.enqueueCalDAVNudges(inbox, found, report.Pushed > 0)
+		}()
 	}
 	targets, err := s.tasks()
 	if err != nil {

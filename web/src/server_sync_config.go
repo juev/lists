@@ -9,12 +9,14 @@ import (
 	"os"
 	"strings"
 
+	"github.com/juev/lists/web/internal/ntfy"
 	"github.com/juev/lists/web/internal/webdav"
 )
 
 type webSyncConfig struct {
 	storedSyncConfig
 	password, passphrase string
+	ntfy                 *ntfy.Client
 }
 
 func parseWebSyncConfig(getenv func(string) string) (webSyncConfig, error) {
@@ -42,6 +44,11 @@ func parseWebSyncConfig(getenv func(string) string) (webSyncConfig, error) {
 	default:
 		return webSyncConfig{}, errors.New("LISTS_SYNC must be webdav, caldav, folder or off")
 	}
+	client, err := ntfy.New(getenv("LISTS_PUSH_SERVER"), getenv("LISTS_PUSH_TOKEN"))
+	if err != nil {
+		return webSyncConfig{}, err
+	}
+	config.ntfy = client
 	return config, nil
 }
 

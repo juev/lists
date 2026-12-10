@@ -52,7 +52,7 @@ Out of scope: shared calendars with different permissions, invitations, VEVENT, 
 
 ### Push
 
-- C22. The addresses that receive pushes (S18–S21 in sync.md) are in a custom property of the "Inbox" calendar: a table "device → address". A device adds or removes its own row and leaves the others alone. If the server does not keep the property, there are no pushes, and sync runs on the schedule.
+- C22. The addresses that receive pushes (S18–S21 in sync.md) are in the `lists:push` property of the "Inbox" calendar: a table "device → address". A device adds or removes its own row and leaves the others alone. If the server does not keep the property, there are no pushes, and sync runs on the schedule. The Go web server updates this property in the background, independently of the field pass.
 
 ### Cost of a run
 

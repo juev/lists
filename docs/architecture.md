@@ -109,6 +109,8 @@ Notifications on the web go through Web Push (#335). The browser has no notifica
 
 The standalone Go migration build opens the same SQLite store. It serializes manual and scheduled field passes and runs folder and WebDAV attachment transfers in a separate worker. Requests for pending attachments stream and verify one file independently of that worker. The release image still builds the Rust server.
 
+Lists clients use ntfy to ask peers to sync early. The Go server shares the Rust wire format for receive addresses and subscribes to the same topic. An incoming message wakes the sync scheduler; it carries no task data.
+
 ## Markdown in notes: parsing in the core
 
 A note is stored as text, as typed; formatting is a matter of display. The core parses it (`core/src/markdown.rs`, `pulldown-cmark`) and returns ranges: what to style, what to hide, what to replace with a dot, a rule or a checkbox, and which block a range belongs to. Offsets are counted in UTF-16 units, which is how `NSString`, Kotlin and JavaScript all index a string. Three parsers, one per platform, would diverge on the first edge case, and the macOS app has unit tests only for the shared code in `apple/Shared` (`apple/Tests`), Android has few; the rules live in one place and are covered by `core/tests/markdown.rs`. On the web the ranges come in the task response next to the text, and the page builds text nodes from them, not markup.

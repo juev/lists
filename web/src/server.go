@@ -104,6 +104,12 @@ func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAu
 	defer stopWorkers()
 	exchange := newWebSyncRuntime(workerCtx, db, root, syncConfig, limits.MaxFile)
 	if exchange != nil {
+		if syncConfig.ntfy != nil {
+			exchange.nudges, err = openSyncNudges(workerCtx, openCtx, db, syncConfig.ntfy)
+			if err != nil {
+				return err
+			}
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

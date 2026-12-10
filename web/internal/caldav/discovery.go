@@ -16,6 +16,7 @@ import (
 type Calendar struct {
 	Href, Name, Color, State string
 	Tag, Token               string // Tag is getctag, with sync-token as its fallback.
+	Push                     string // Base64-encoded C22 device address table.
 }
 
 type hrefProperty struct {
@@ -33,6 +34,7 @@ type response struct {
 			Name      string       `xml:"DAV: displayname"`
 			Color     string       `xml:"http://apple.com/ns/ical/ calendar-color"`
 			State     string       `xml:"https://evsyukov.org/ns/lists state"`
+			Push      *string      `xml:"https://evsyukov.org/ns/lists push"`
 			ETag      string       `xml:"DAV: getetag"`
 			Tag       string       `xml:"http://calendarserver.org/ns/ getctag"`
 			Token     string       `xml:"DAV: sync-token"`
@@ -49,7 +51,7 @@ type response struct {
 
 const discoverProps = `<d:current-user-principal/><c:calendar-home-set/>`
 const calendarStampProps = `<cs:getctag xmlns:cs="http://calendarserver.org/ns/"/><d:sync-token/>`
-const calendarProps = `<d:resourcetype/><d:displayname/><a:calendar-color/><c:supported-calendar-component-set/>` + calendarStampProps + `<l:state xmlns:l="https://evsyukov.org/ns/lists"/>`
+const calendarProps = `<d:resourcetype/><d:displayname/><a:calendar-color/><c:supported-calendar-component-set/>` + calendarStampProps + `<l:state xmlns:l="https://evsyukov.org/ns/lists"/>` + calendarPushProp
 
 type davClient struct {
 	base           *url.URL
@@ -93,6 +95,7 @@ func (c *davClient) propfind(ctx context.Context, target *url.URL, depth, props 
 	body := `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:prop>` + props + `</d:prop></d:propfind>`
 	r, err := c.request(ctx, "PROPFIND", target, body, http.Header{
 		"Depth": {depth}, "Content-Type": {"application/xml; charset=utf-8"},
+		"Cache-Control": {"no-cache"},
 	})
 	if err != nil {
 		return nil, err
@@ -230,6 +233,9 @@ func (c *davClient) calendars(ctx context.Context, collection *url.URL) ([]Calen
 			if p.State != "" {
 				cal.State = strings.TrimSpace(p.State)
 			}
+			if p.Push != nil {
+				cal.Push = strings.TrimSpace(*p.Push)
+			}
 			if p.Tag != "" {
 				cal.Tag = strings.TrimSpace(p.Tag)
 			}
@@ -256,12 +262,17 @@ func (c *davClient) calendars(ctx context.Context, collection *url.URL) ([]Calen
 }
 
 func propOK(status string) bool {
+	code := propStatusCode(status)
+	return code >= 200 && code < 300
+}
+
+func propStatusCode(status string) int {
 	parts := strings.Fields(status)
 	if len(parts) < 2 {
-		return false
+		return 0
 	}
-	code, err := strconv.Atoi(parts[1])
-	return err == nil && code >= 200 && code < 300
+	code, _ := strconv.Atoi(parts[1])
+	return code
 }
 
 func safeReference(u *url.URL) bool {
