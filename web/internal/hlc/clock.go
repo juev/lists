@@ -9,6 +9,10 @@ import (
 
 const DeviceIDLen = 12
 
+func ValidDeviceID(device string) bool {
+	return Valid("000000000000-0000-" + device)
+}
+
 type Clock struct {
 	ms      uint64
 	counter uint32

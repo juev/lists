@@ -273,7 +273,7 @@ func writeClock(ctx context.Context, tx *sql.Tx) (hlc.Clock, error) {
 	if schema != "2" || derived != "5" {
 		return hlc.Clock{}, errors.New("unsupported data schema")
 	}
-	if !hlc.Valid("000000000000-0000-"+device) || (last != "" && !hlc.Valid(last)) {
+	if !hlc.ValidDeviceID(device) || (last != "" && !hlc.Valid(last)) {
 		return hlc.Clock{}, errors.New("invalid stored clock")
 	}
 	return hlc.New(device, last), nil

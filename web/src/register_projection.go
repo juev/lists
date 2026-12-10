@@ -1,21 +1,37 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/juev/lists/web/internal/store"
 )
 
-// The editor projects individual validated changes. Imports can overwrite an
-// entire entity (including trash state), so project its final registers together.
-type importRegisters struct {
+const maxRegisterKeyBytes = 200 // S51
+
+// Imports and sync can overwrite an entire entity. They project its final
+// registers together before recalculating the effective task tree.
+type registerProjector struct {
+	ctx context.Context
+	tx  *sql.Tx
+}
+
+func (w registerProjector) exec(query string, args ...any) error {
+	_, err := w.tx.ExecContext(w.ctx, query, args...)
+	return err
+}
+
+type projectedFields struct {
 	value map[string]json.RawMessage
 	stamp map[string]string
 }
 
-func (w *importWriter) registers(kind, id string) (importRegisters, error) {
-	r := importRegisters{value: map[string]json.RawMessage{}, stamp: map[string]string{}}
+func (w registerProjector) registers(kind, id string) (projectedFields, error) {
+	r := projectedFields{value: map[string]json.RawMessage{}, stamp: map[string]string{}}
 	rows, err := w.tx.QueryContext(w.ctx, `SELECT field,value,stamp FROM fields WHERE kind=? AND id=?`, kind, id)
 	if err != nil {
 		return r, err
@@ -31,7 +47,7 @@ func (w *importWriter) registers(kind, id string) (importRegisters, error) {
 	return r, rows.Err()
 }
 
-func (r importRegisters) text(field string) string {
+func (r projectedFields) text(field string) string {
 	var text string
 	if json.Unmarshal(r.value[field], &text) != nil {
 		return ""
@@ -39,18 +55,18 @@ func (r importRegisters) text(field string) string {
 	return text
 }
 
-func (r importRegisters) nullable(field string) any {
+func (r projectedFields) nullable(field string) any {
 	if text := r.text(field); text != "" {
 		return text
 	}
 	return nil
 }
 
-func (r importRegisters) flag(field string) bool {
+func (r projectedFields) flag(field string) bool {
 	return strings.TrimSpace(string(r.value[field])) == "true"
 }
 
-func (r importRegisters) number(field string) int64 {
+func (r projectedFields) number(field string) int64 {
 	var n int64
 	if json.Unmarshal(r.value[field], &n) != nil {
 		return 0
@@ -58,7 +74,7 @@ func (r importRegisters) number(field string) int64 {
 	return n
 }
 
-func (r importRegisters) object(field string) any {
+func (r projectedFields) object(field string) any {
 	raw := r.value[field]
 	if json.Valid(raw) && strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
 		return string(raw)
@@ -66,7 +82,7 @@ func (r importRegisters) object(field string) any {
 	return nil
 }
 
-func (w *importWriter) projectList(id string) error {
+func (w registerProjector) projectList(id string) error {
 	r, err := w.registers("list", id)
 	if err != nil {
 		return err
@@ -80,10 +96,10 @@ func (w *importWriter) projectList(id string) error {
 		sort=excluded.sort,show_done=excluded.show_done,default_priority=excluded.default_priority,default_due=excluded.default_due,
 		pos=excluded.pos,archived=excluded.archived,deleted=excluded.deleted`,
 		id, r.text("name"), r.text("color"), r.text("icon"), sort, r.flag("show_done"), r.number("default_priority"),
-		r.flag("default_due"), r.text("pos"), r.flag("archived"), r.flag("deleted"))
+		r.flag("default_due"), r.text("pos"), id != "inbox" && r.flag("archived"), id != "inbox" && r.flag("deleted"))
 }
 
-func (w *importWriter) projectFilter(id string) error {
+func (w registerProjector) projectFilter(id string) error {
 	r, err := w.registers("filter", id)
 	if err != nil {
 		return err
@@ -93,7 +109,7 @@ func (w *importWriter) projectFilter(id string) error {
 		id, r.text("name"), r.object("spec"), r.text("pos"), r.flag("deleted"))
 }
 
-func (w *importWriter) projectTask(id string) error {
+func (w registerProjector) projectTask(id string) error {
 	r, err := w.registers("task", id)
 	if err != nil {
 		return err
@@ -124,4 +140,19 @@ func (w *importWriter) projectTask(id string) error {
 		}
 	}
 	return nil
+}
+
+func (w registerProjector) projectAttachment(id string) error {
+	r, err := w.registers("attachment", id)
+	if err != nil {
+		return err
+	}
+	digest := r.text("sha256")
+	if !store.ValidBlobDigest(digest) {
+		digest = ""
+	}
+	return w.exec(`INSERT INTO attachments(id,task_id,name,mime,size,sha256,deleted) VALUES(?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,name=excluded.name,mime=excluded.mime,
+		size=excluded.size,sha256=excluded.sha256,deleted=excluded.deleted`,
+		id, r.text("task"), r.text("name"), r.text("mime"), max(0, r.number("size")), digest, r.flag("deleted"))
 }

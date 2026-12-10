@@ -12,9 +12,6 @@ import (
 	"github.com/juev/lists/web/internal/syncwire"
 )
 
-// Rust readers require exactly ten digits in the log file name.
-const maxLogSequence = 9_999_999_999
-
 // PushOutbox freezes dirty registers in SQLite before publishing them (S9).
 // The caller binds publish to the current vault. A publication must be
 // idempotent on identical bytes and refuse a different file under that number.
@@ -43,7 +40,7 @@ func PushOutbox(
 		if err != nil {
 			return pushed, fmt.Errorf("outbox log %d: %w", seq, err)
 		}
-		if seq == 0 || seq > maxLogSequence || batch.Header.Device != device ||
+		if seq == 0 || seq > syncwire.MaxSequence || batch.Header.Device != device ||
 			batch.Header.Seq != seq || batch.Header.Count != count || len(batch.Header.Covers) != 0 {
 			return pushed, fmt.Errorf("outbox log %d does not match its stored identity", seq)
 		}
@@ -80,11 +77,11 @@ func freezeLog(ctx context.Context, db *sql.DB) (string, error) {
 	if schema != "2" || derived != "5" {
 		return "", errUnsupportedSchema
 	}
-	if !hlc.Valid("000000000000-0000-" + device) {
+	if !hlc.ValidDeviceID(device) {
 		return "", errors.New("invalid local device ID")
 	}
 	last, err := strconv.ParseUint(sequence, 10, 64)
-	if err != nil || last > maxLogSequence || latestQueued > last {
+	if err != nil || last > syncwire.MaxSequence || latestQueued > last {
 		return "", errors.New("invalid local log sequence")
 	}
 	changes, err := dirtyChanges(ctx, tx)
@@ -94,7 +91,7 @@ func freezeLog(ctx context.Context, db *sql.DB) (string, error) {
 	if len(changes) == 0 {
 		return device, tx.Commit()
 	}
-	if last == maxLogSequence {
+	if last == syncwire.MaxSequence {
 		return "", errors.New("local log sequence exhausted")
 	}
 	next := last + 1

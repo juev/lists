@@ -9,7 +9,7 @@ import (
 	"slices"
 )
 
-type importTaskNode struct {
+type projectedTaskNode struct {
 	parent, stamp, list            string
 	gone                           bool
 	effectiveParent, effectiveList string
@@ -19,7 +19,7 @@ type importTaskNode struct {
 // Resolve the S5 tree as a batch: a parent can arrive after its child and the
 // newest parent register loses a cycle. Only affected projections are updated.
 // Expand tasks to include its existing descendants for R10 normalization.
-func (w *importWriter) tree(tasks map[string]bool, lists map[string]string) error {
+func (w registerProjector) tree(tasks map[string]bool, lists map[string]string) error {
 	rows, err := w.tx.QueryContext(w.ctx, `SELECT t.id,coalesce(t.parent_id,''),t.parent_stamp,t.list_id,
 		t.deleted OR t.purged,coalesce(t.eff_parent,''),t.eff_list,t.eff_deleted,l.id IS NOT NULL
 		FROM tasks t LEFT JOIN lists l ON l.id=t.list_id AND l.deleted=0 ORDER BY t.id`)
@@ -27,7 +27,7 @@ func (w *importWriter) tree(tasks map[string]bool, lists map[string]string) erro
 		return err
 	}
 	defer rows.Close()
-	nodes := map[string]importTaskNode{}
+	nodes := map[string]projectedTaskNode{}
 	children := map[string][]string{}
 	var ordered, affected []string
 	changedLists := map[string]bool{}
@@ -36,7 +36,7 @@ func (w *importWriter) tree(tasks map[string]bool, lists map[string]string) erro
 	}
 	for rows.Next() {
 		var id string
-		var n importTaskNode
+		var n projectedTaskNode
 		var listLive bool
 		if err := rows.Scan(&id, &n.parent, &n.stamp, &n.list, &n.gone, &n.effectiveParent, &n.effectiveList, &n.effectiveGone, &listLive); err != nil {
 			return err

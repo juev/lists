@@ -60,8 +60,18 @@ builds nor the default branch should switch to the replacement before parity.
   still in the Rust outbox after a failed folder write. Go publishes the
   identical bytes on retry, assigns its own edit log 3, and keeps both
   entries when SQLite refuses to record a publication. The Rust receiver
-  reads both edits. The tests cover the wire and outbox; server sync still
-  requires vault binding, inbound merge and recovery.
+  reads both edits.
+- `TestMergeRustFolderFiles` applies a Rust snapshot and log to a Go
+  database. A truncated log and a rejected cursor write leave the old
+  register, projection and cursor in place. A retry applies the update
+  once, and Rust reads it back from the same database (S8, S9).
+- `TestMergeSyncSnapshotCoversGapsAndProjectsRegisters` checks that
+  snapshot coverage advances peer cursors across gaps without moving
+  them backward. The merge preserves newer local registers and unknown
+  entities, resolves a cycle in the view, and leaves subtask fields
+  intact while the exchange is incomplete (S2, S5, S11, S42).
+- Server sync still requires vault binding, a complete pull pass and
+  recovery before it can be enabled.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

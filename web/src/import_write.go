@@ -45,7 +45,7 @@ func writeListsImport(ctx context.Context, db *sql.DB, parsed store.ImportJSON, 
 	if err != nil {
 		return listsImportReport{}, err
 	}
-	w := importWriter{ctx: ctx, tx: tx, clock: clock, now: now}
+	w := importWriter{registerProjector: registerProjector{ctx: ctx, tx: tx}, clock: clock, now: now}
 	report, err := w.write(parsed)
 	if err != nil {
 		return listsImportReport{}, err
@@ -57,8 +57,7 @@ func writeListsImport(ctx context.Context, db *sql.DB, parsed store.ImportJSON, 
 }
 
 type importWriter struct {
-	ctx   context.Context
-	tx    *sql.Tx
+	registerProjector
 	clock hlc.Clock
 	now   time.Time
 }
@@ -86,11 +85,6 @@ func importID(kind, key string) string {
 
 func (w *importWriter) scan(query string, dest ...any) error {
 	return w.tx.QueryRowContext(w.ctx, query).Scan(dest...)
-}
-
-func (w *importWriter) exec(query string, args ...any) error {
-	_, err := w.tx.ExecContext(w.ctx, query, args...)
-	return err
 }
 
 func (w *importWriter) write(parsed store.ImportJSON) (listsImportReport, error) {
@@ -214,7 +208,7 @@ func (w *importWriter) write(parsed store.ImportJSON) (listsImportReport, error)
 	return report, nil
 }
 
-const importTagLimit = 196 // S51's 200-byte register key, less "tag:".
+const importTagLimit = maxRegisterKeyBytes - len("tag:")
 
 func importPlural(n int) string {
 	if n == 1 {

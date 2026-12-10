@@ -148,8 +148,12 @@ func attachmentPreview(mime string) string {
 	return ""
 }
 
+func ValidBlobDigest(digest string) bool {
+	return len(digest) == 64 && strings.Trim(digest, "0123456789abcdef") == ""
+}
+
 func blobPath(digest string) (string, error) {
-	if len(digest) != 64 || strings.Trim(digest, "0123456789abcdef") != "" {
+	if !ValidBlobDigest(digest) {
 		return "", errors.New("invalid attachment digest")
 	}
 	return "blobs/" + digest, nil

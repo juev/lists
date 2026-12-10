@@ -13,6 +13,7 @@ import (
 )
 
 const Format = 2
+const MaxSequence = 9_999_999_999 // Rust readers require ten digits in a file name.
 const maxBatchSize = 64 << 20
 
 type Header struct {
