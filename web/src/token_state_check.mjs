@@ -22,6 +22,7 @@ const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1
 if (scripts.length !== 2) throw new Error(`expected 2 inline scripts, found ${scripts.length}`);
 const appSource = scripts[1];
 
+let openedFilePicker;
 function makeEl(tag = "div") {
   const el = {
     tagName: tag,
@@ -36,6 +37,7 @@ function makeEl(tag = "div") {
     append(...kids) { for (const k of kids.flat(Infinity)) if (k != null && k !== false) { el.children.push(k); if (k && typeof k === "object") k.parentNode = el; } },
     appendChild(k) { el.children.push(k); if (k && typeof k === "object") k.parentNode = el; },
     replaceChildren(...kids) { el.children = []; for (const k of kids.flat(Infinity)) if (k != null && k !== false) { el.children.push(k); if (k && typeof k === "object") k.parentNode = el; } },
+    contains(node) { return !!walk(el, child => child === node); },
     remove() {
       el.removed = true;
       const parent = el.parentNode;
@@ -50,7 +52,11 @@ function makeEl(tag = "div") {
     removeEventListener() {},
     focus() {},
     select() {},
-    click() {},
+    click() {
+      if (el.attrs.type !== "file") return;
+      assert.ok(document.getElementById("root").contains(el), "the file picker opened on a detached input");
+      openedFilePicker = el;
+    },
     querySelector() { return makeEl("stub"); },
     classList: { toggle() {}, add() {}, remove() {} },
   };
@@ -3568,4 +3574,129 @@ function assertPlaintextDropped(label, epochBefore) {
   app.overrideRender(() => {});
 }
 
-console.log("token state/response-order check: ok (53 scenarios)");
+const sidebarButton = text => walk(document.getElementById("root"),
+  el => el.tagName === "button" && el.children.includes(text) ? el : null);
+function openImport(button) {
+  openedFilePicker = null;
+  button.listeners.click[0]({ currentTarget: button });
+  return openedFilePicker;
+}
+function selectImportFile(input, file = { name: "fixture.json" }) {
+  input.files = [file];
+  return input.listeners.change[0]({ target: input });
+}
+
+// 54. An import belongs to the session that started it, not to a render.
+{
+  Object.assign(state, { login: false, signingOut: false, sessionReady: true,
+    scope: "inbox", search: "", overview: baseOverview(), tasks: [], filterEdit: null });
+  const alerts = [];
+  context.alert = text => alerts.push(text);
+  app.overrideRender(originalRender);
+  const chooseFile = () => selectImportFile(openImport(sidebarButton("Import…")));
+  const importPath = "/api/import?name=fixture.json";
+  const note = "A JSON export holds no attachment content: 2 attachments were not imported.";
+  const report = { source: "Lists", lists: 1, tasks: 3, attachments: 0, notes: [note] };
+  app.render();
+
+  const current = chooseFile();
+  app.render(); // a same-session rerender replaces the button, not the request owner
+  takePending(importPath).resolve(reply(200, report));
+  await current;
+  assert.deepEqual(alerts.splice(0), [`Imported from Lists: 1 lists, 3 tasks, 0 attachments.\n\n${note}`]);
+  const refreshed = { ...baseOverview(), lists: [{ id: "fixture", name: "Fixture", open: 0 }] };
+  takePending("/api/overview").resolve(reply(200, refreshed));
+  takePending("/api/tasks?scope=inbox").resolve(reply(200, []));
+  await flush();
+  assert.equal(state.overview, refreshed, "the current import did not refresh the view");
+
+  const old = chooseFile();
+  const stale = takePending(importPath);
+  const session = state.sessionEpoch;
+  const signingOut = app.signOut();
+  assert.equal(app.effectLive(session, null), false, "sign-out did not retire the old owner synchronously");
+  assert.equal(openImport(sidebarButton("Import…")), null, "a pending sign-out opened a picker");
+  const dispatched = pending.some(p => p.path === importPath);
+  await flush();
+  takePending("/api/logout").resolve(reply(200));
+  await signingOut;
+  app.beginSession(); // model a fresh, ready view without an authentication request
+  app.render();
+  stale.resolve(reply(200, report));
+  await old;
+  assert.deepEqual({ alerts, refreshes: pending.filter(p => p.path !== importPath).length, dispatched },
+    { alerts: [], refreshes: 0, dispatched: false }, "import effects escaped their session");
+}
+
+// 55. Only an attached picker opened in the active epoch can dispatch.
+{
+  const root = document.getElementById("root");
+  const button = sidebarButton("Import…");
+  const retired = openImport(button);
+  app.beginSession(); // retire the picker but keep its sidebar attached
+  assert.ok(app.sessionLive(), "the entry guard must allow the current session");
+  const current = openImport(button);
+  assert.ok(root.contains(retired) && current && retired !== current, "a new opening reused the pending picker");
+  const requests = pending.length;
+  const stale = selectImportFile(retired);
+  assert.equal(pending.length, requests, "a retired file callback owner reached HTTP");
+  await stale;
+
+  state.sessionReady = false; // same owner and DOM, but no active authenticated view
+  const inactive = selectImportFile(current);
+  assert.equal(pending.length, requests, "an inactive file callback reached HTTP");
+  await inactive;
+  state.sessionReady = true;
+
+  const replaced = openImport(button);
+  app.render();
+  assert.equal(openImport(button), null, "a replaced button opened a picker");
+  const detached = selectImportFile(replaced);
+  assert.equal(pending.length, requests, "a replaced file callback reached HTTP");
+  await detached;
+}
+
+// 56. A failed logout while editing leaves the same sidebar usable.
+{
+  const task = { id: "editing", title: "Original title", notes: "", tags: [], list: "inbox" };
+  const detail = { task, markdown: [], tables: [], attachments: [], subtasks: [] };
+  Object.assign(state, { login: false, signingOut: false, sessionReady: true,
+    scope: "inbox", search: "", overview: baseOverview(), typing: false,
+    tasks: [task], open: new Set([task.id]), details: { [task.id]: detail } });
+  const root = document.getElementById("root");
+  const findTitle = () => walk(root, el => el.attrs.placeholder === "Title" ? el : null);
+  const alerts = [];
+  context.alert = text => alerts.push(text);
+  app.render();
+
+  const button = sidebarButton("Import…");
+  const edit = findTitle();
+  edit.listeners.focus[0]();
+  edit.value = "Unsaved edit";
+  const beforeLogout = state.sessionEpoch;
+  const signingOut = sidebarButton("Sign out").listeners.click[0]();
+  await flush();
+  takePending("/api/logout").resolve(reply(500, { error: "Mock logout failed" }));
+  await signingOut;
+  assert.ok(app.sessionLive() && state.sessionEpoch > beforeLogout, "logout did not recover in a new epoch");
+  assert.equal(sidebarButton("Import…"), button, "logout replaced the sidebar during editing");
+
+  const input = openImport(button);
+  assert.ok(input, "the retained button did not open a file picker after logout failed");
+  const importing = selectImportFile(input, { name: "recovered.json" });
+  const request = pending.find(p => p.path === "/api/import?name=recovered.json");
+  assert.ok(request, "the retained sidebar discarded a fresh selection after logout failed");
+  takePending(request.path).resolve(reply(200, { source: "Lists", lists: 1, tasks: 1, attachments: 0, notes: [] }));
+  await importing;
+  assert.deepEqual(alerts, ["Imported from Lists: 1 lists, 1 tasks, 0 attachments."]);
+  takePending("/api/overview").resolve(reply(200, baseOverview()));
+  takePending("/api/tasks?scope=inbox").resolve(reply(200, [task]));
+  await flush();
+  takePending("/api/task?id=editing").resolve(reply(200, detail));
+  await flush();
+  assert.equal(findTitle(), edit, "recovery or import refresh replaced the focused editor");
+  assert.equal(edit.value, "Unsaved edit", "recovery or import refresh lost the edit");
+  assert.equal(state.typing, true, "recovery or import refresh stopped editing");
+}
+
+console.log("token state/response-order check: ok (56 scenarios)");

@@ -1028,6 +1028,27 @@ function filterForm(f) {
       } }, t("Delete filter")) : null));
 }
 
+function pickImport(e) {
+  const button = e.currentTarget;
+  if (!sessionLive() || !root.contains(button)) return;
+  // A failed sign-out can leave the sidebar in place while editing. The
+  // owner is the session that opened this picker, not the one that rendered it.
+  const importSession = state.sessionEpoch;
+  const importer = $("input", { type: "file", style: "display:none", oncancel: () => importer.remove(), onchange: async () => {
+    if (!root.contains(importer)) return;
+    const f = importer.files[0];
+    importer.remove();
+    if (!f || !sessionLive() || !effectLive(importSession, null)) return;
+    const r = await api("/api/import?name=" + encodeURIComponent(f.name), { method: "POST", headers: { "X-Lists": "1" }, body: f });
+    if (!effectLive(importSession, null)) return;
+    const summary = format(t("Imported from %@: %@ lists, %@ tasks, %@ attachments."), [r.source, r.lists, r.tasks, r.attachments]);
+    alert([summary, ...r.notes].join("\n\n"));
+    load();
+  } });
+  button.parentNode.append(importer);
+  importer.click();
+}
+
 function render() {
   if (state.typing) return; // never rebuild the page under the user's cursor
   // The sign-in page is not built by render(), and the authenticated page is
@@ -1045,14 +1066,7 @@ function render() {
   const current = state.scope.startsWith("list:") ? o.lists.find(l => "list:" + l.id === state.scope) : state.scope === "inbox" ? o.lists.find(l => l.id === "inbox") : null;
   const syncText = !o.sync.configured ? "" : o.sync.lastError ? t("Sync failed") : o.sync.pending ? `${o.sync.pending} ${t("waiting")}` : o.sync.attachmentsWaiting ? `${t("Attachments waiting to sync")}: ${o.sync.attachmentsWaiting}` : t("Synced");
   const search = $("input", { type: "search", placeholder: t("Search"), value: state.search, oninput: e => { changeView(state.scope, e.target.value); state.sel = null; clearTimeout(search.timer); search.timer = setTimeout(async () => { await load(); const again = document.querySelector("header input"); again.focus(); again.setSelectionRange(again.value.length, again.value.length); }, 250); } });
-  const importer = $("input", { type: "file", style: "display:none", onchange: async e => {
-    const f = e.target.files[0];
-    if (!f) return;
-    const r = await api("/api/import?name=" + encodeURIComponent(f.name), { method: "POST", headers: { "X-Lists": "1" }, body: f });
-    const summary = format(t("Imported from %@: %@ lists, %@ tasks, %@ attachments."), [r.source, r.lists, r.tasks, r.attachments]);
-    alert([summary, ...r.notes].join("\n\n"));
-    load();
-  } });
+
   const add = $("input", { type: "text", placeholder: t("New task"), enterkeyhint: "done", onkeydown: async e => { if (e.key === "Enter" && e.target.value.trim()) { const text = e.target.value; e.target.value = ""; await act("quickAdd", { text, scope: state.scope }); document.querySelector("#add input").focus(); } } });
   root.replaceChildren($("div", { id: "app", class: state.drawer ? "drawer" : "" },
     $("nav", { id: "side" },
@@ -1103,7 +1117,7 @@ function render() {
           keepChoices(o.keepDone).map(([v, n]) => $("option", { value: v, selected: o.keepDone === v }, n)))),
       $("button", { class: "nav", style: "color:var(--muted)", onclick: openNotify }, t("Notifications…")),
       $("button", { class: "nav", style: "color:var(--muted)", onclick: openTokens }, t("API tokens…")),
-      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => importer.click() }, t("Import…")), importer,
+      $("button", { class: "nav", style: "color:var(--muted)", onclick: pickImport }, t("Import…")),
       $("button", { class: "nav", style: "color:var(--muted)", onclick: () => { openPanel({ exportEdit: true }); render(); } }, t("Export…")),
       // R148: a browser that signs out stops getting notifications first.
       $("button", { class: "nav", style: "color:var(--muted)", onclick: signOut }, t("Sign out")),
