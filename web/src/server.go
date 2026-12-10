@@ -72,7 +72,7 @@ func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAu
 	if err != nil {
 		return err
 	}
-	db, err := openExistingStore(openCtx, dir)
+	db, err := openServerStore(openCtx, dir)
 	if err != nil {
 		return err
 	}
