@@ -4,10 +4,16 @@ The parent creates a disposable WAL database with the pinned Rust reader/writer
 CLI, then holds the write lock in a helper process (this same file run with
 ``--holder``). Two separate OS processes, each running the shared
 ``NativeStore.rename`` mutator compiled unchanged, emit a ``started`` event
-before the parent sends the release. The parent stamps that send itself, after
-both events arrived, and a zero-timeout ``BEGIN IMMEDIATE`` probe confirms the
-lock is still held at that point. Both writers must then return success only
-after the holder began releasing, and both changes are verified.
+before the parent sends the release. Each writer is handed only the throwaway
+directory and picks the historical ``lists.sqlite`` there through the shared
+``StoreLocation`` rule; its ``started`` frame names that file, and the parent
+asserts both chose the same path. A ``--check-paths`` run asserts the rule's
+three branches (DEBUG override, App Group, Application Support fallback) by
+controlled input and that the later lookups are not asked when an earlier one
+answers. The parent stamps the release send itself, after both events arrived,
+and a zero-timeout ``BEGIN IMMEDIATE`` probe confirms the lock is still held at
+that point. Both writers must then return success only after the holder began
+releasing, and both changes are verified.
 
 Deliberate limits of the claim: ``started`` is emitted before the mutator opens
 SQLite, so this probe does not show that either process had reached the SQLite
@@ -20,8 +26,9 @@ Afterwards independent Rust and SQLite readers verify both rows, the per-field
 registers, WAL mode and integrity. A separate bounded control runs one more
 writer while the lock is held and measures the mutator's own 5000 ms busy
 timeout; that writer must fail without changing the store. A successful rename
-afterwards proves the store is not poisoned. No App Group, Keychain or
-production-code behaviour is claimed.
+afterwards proves the store is not poisoned. No real App Group, Keychain or
+production-code behaviour is claimed: the App Group branch is exercised with a
+controlled path, not an entitled container.
 
 Usage:
     check-swift-contention.py <rust lists CLI> <swift writer helper>
@@ -29,6 +36,7 @@ Usage:
 
 import json
 import os
+import re
 import select
 import sqlite3
 import subprocess
@@ -42,7 +50,7 @@ FRAME_TIMEOUT = 10.0
 WRITER_TIMEOUT = 20.0
 CLI_TIMEOUT = 20.0
 BUSY_TIMEOUT = 15.0
-MAX_FRAME = 128
+MAX_FRAME = 512
 
 
 def read_frame(process: subprocess.Popen, deadline: float, limit: int = MAX_FRAME) -> str:
@@ -74,7 +82,7 @@ def read_frame(process: subprocess.Popen, deadline: float, limit: int = MAX_FRAM
         if not byte:
             raise RuntimeError(f"output from {name} ended inside a frame: {bytes(frame)!r}")
         if byte == b"\n":
-            return frame.decode("ascii")
+            return frame.decode("utf-8")
         frame += byte
         if len(frame) > limit:
             raise RuntimeError(f"frame from {name} exceeded {limit} bytes: {bytes(frame)!r}")
@@ -178,9 +186,9 @@ def titles(file: Path):
         return {row[0]: row[1] for row in db.execute("SELECT id,title FROM tasks")}
 
 
-def start_writer(writer: Path, file: Path, task: str, title: str, tracked: list):
+def start_writer(writer: Path, directory: Path, task: str, title: str, tracked: list):
     process = subprocess.Popen(
-        [str(writer), str(file), task, title],
+        [str(writer), str(directory), task, title],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -188,7 +196,32 @@ def start_writer(writer: Path, file: Path, task: str, title: str, tracked: list)
     frame = read_frame(process, time.monotonic() + FRAME_TIMEOUT)
     prefix = "started "
     assert frame.startswith(prefix), f"writer said {frame!r}, expected {prefix!r}"
-    return process, int(frame[len(prefix):])
+    started, _, database = frame[len(prefix):].partition(" ")
+    assert database, f"writer did not name its database: {frame!r}"
+    return process, int(started), Path(database)
+
+
+def check_paths(writer: Path, root: Path) -> str:
+    """Assert the shared rule's three branches by controlled input."""
+    completed = subprocess.run(
+        [str(writer), "--check-paths", str(root)],
+        capture_output=True,
+        text=True,
+        timeout=WRITER_TIMEOUT,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    line = completed.stdout.strip()
+    match = re.fullmatch(r"paths debug=(.*) group=(.*) support=(.*)", line)
+    assert match, line
+    debug, group, support = (Path(part) for part in match.groups())
+    assert debug.resolve() == root.resolve(), f"debug branch chose {debug}, not {root}"
+    assert group.resolve() == (root / "group" / "Lists").resolve(), (
+        f"group branch chose {group}, not {root / 'group' / 'Lists'}"
+    )
+    assert support.resolve() == (root / "support" / "Lists").resolve(), (
+        f"support branch chose {support}, not {root / 'support' / 'Lists'}"
+    )
+    return line
 
 
 def finish_writer(process: subprocess.Popen, deadline: float):
@@ -218,6 +251,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="lists-contention-") as tmp:
         root = Path(tmp)
         file = root / "lists.sqlite"
+        print("evidence:", check_paths(writer, root))
 
         def lists(*args: str) -> str:
             completed = subprocess.run(
@@ -259,9 +293,15 @@ def main() -> None:
                 assert held.startswith("held "), f"holder said {held!r}"
                 held_at = int(held[len("held "):])
 
-                a, a_started = start_writer(writer, file, first, "Writer A contended", writers)
-                b, b_started = start_writer(writer, file, second, "Writer B contended", writers)
+                a, a_started, a_database = start_writer(writer, root, first, "Writer A contended", writers)
+                b, b_started, b_database = start_writer(writer, root, second, "Writer B contended", writers)
                 assert a.pid != b.pid, "the two Swift writers share one process"
+                assert a_database.resolve() == file.resolve(), (
+                    f"writer A selected {a_database}, not the historical {file}"
+                )
+                assert b_database.resolve() == file.resolve(), (
+                    f"writer B selected {b_database}, not the historical {file}"
+                )
 
                 # The lock is still held: neither writer can have written, and
                 # nothing has committed since the holder took the lock.
@@ -367,7 +407,7 @@ def main() -> None:
             assert note in lists("note", first), "Rust could not read back its own note"
             assert "inbox\t\tKeep this task" in lists("list").splitlines()
             recovery = subprocess.run(
-                [str(writer), str(file), first, "Writer A after Rust note"],
+                [str(writer), str(root), first, "Writer A after Rust note"],
                 capture_output=True,
                 text=True,
                 timeout=WRITER_TIMEOUT,
@@ -390,7 +430,7 @@ def main() -> None:
                 assert held.startswith("held "), f"holder said {held!r}"
                 failed_at = time.monotonic()
                 failed = subprocess.run(
-                    [str(writer), str(file), keep, "Must not persist"],
+                    [str(writer), str(root), keep, "Must not persist"],
                     capture_output=True,
                     text=True,
                     timeout=BUSY_TIMEOUT,
@@ -414,7 +454,7 @@ def main() -> None:
                 terminate(holder)
 
             after_release = subprocess.run(
-                [str(writer), str(file), keep, "Recovered after busy"],
+                [str(writer), str(root), keep, "Recovered after busy"],
                 capture_output=True,
                 text=True,
                 timeout=WRITER_TIMEOUT,

@@ -41,16 +41,19 @@ enum Storage {
         groupIdentifier.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
     }
 
+    /// The DEBUG throwaway directory, the App Group container or the
+    /// Application Support fallback, in that order. The rule lives in
+    /// `StoreLocation`, which the Swift probes compile as well.
     static func directory() -> URL {
-        let fm = FileManager.default
         #if DEBUG
-        if let debugDirectory { return debugDirectory }
+        let debug: () -> URL? = { debugDirectory }
+        #else
+        let debug: () -> URL? = { nil }
         #endif
-        if let container = groupContainer {
-            return container.appendingPathComponent("Lists", isDirectory: true)
-        }
-        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return support.appendingPathComponent("Lists", isDirectory: true)
+        return StoreLocation.directory(
+            debug: debug,
+            group: { groupContainer },
+            support: { StoreLocation.applicationSupport })
     }
 
     static func openStore() throws -> Store {

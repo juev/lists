@@ -187,6 +187,7 @@ jobs:
             core/target/debug/examples/lists "$RUNNER_TEMP/store-swift"
           swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/contention-swift" \
             apple/Shared/LogicalClock.swift apple/Shared/NativeStore.swift \
+            apple/Shared/StoreLocation.swift \
             docs/research/platform-native/contention-writer-swift.swift
           TMPDIR="$RUNNER_TEMP" python3 docs/research/platform-native/check-swift-contention.py \
             core/target/debug/examples/lists "$RUNNER_TEMP/contention-swift"
