@@ -85,7 +85,7 @@ cc=(xcrun --sdk macosx clang -target "$triple" -isysroot "$sdk")
 "${cc[@]}" -std=c11 -O2 -Wall -Wextra -Werror -DU_STATIC_IMPLEMENTATION -DUCONFIG_NO_FILE_IO=1 \
     -DU_HAVE_LIB_SUFFIX=1 -DU_LIB_SUFFIX_C_NAME=_r165probe \
     -I"$source_dir/common" -I"$source_dir/i18n" -c "$probe/shim.c" -o "$out/shim.o"
-archives=("$build/lib/libicui18nr165probe.a" "$build/lib/libicucr165probe.a")
+archives=("$build/lib/libicui18nr165probe.a" "$build/lib/libicuucr165probe.a")
 swift=(xcrun --sdk macosx swiftc -swift-version 5 -target "$triple" -sdk "$sdk"
     -import-objc-header "$probe/shim.h" "$probe/candidate.swift" "$out/shim.o" -lc++)
 printf 'Swift target=%s language-mode=5; C ABI suffix=_79_r165probe, data symbol=icudt_r165probe79_dat\n' "$triple"
@@ -166,7 +166,7 @@ stub_lookup() {
         cmp -s "$bin.stdout" <(printf '%s\n' "coll/ucadata.icu: $expected_line") ||
         setup_error "$1: wrong common-data result (status $status, expected $expected_status)"
 }
-stub_lookup stub-with-files "$files_build/lib/libicucr165probe.a" 0 LOADED
+stub_lookup stub-with-files "$files_build/lib/libicuucr165probe.a" 0 LOADED
 stub_lookup stub-no-files "${archives[1]}" 3 U_FILE_ACCESS_ERROR
 printf 'NO FILE FALLBACK CONTROL OK: file-enabled stub loaded; no-file stub refused\n'
 

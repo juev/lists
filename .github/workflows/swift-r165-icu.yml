@@ -31,7 +31,7 @@ jobs:
     env:
       REVIEWED_HEAD: ${{ vars.SWIFT_R165_ICU_HEAD }}
       REVIEWED_PR_BASE: ${{ vars.SWIFT_R165_ICU_BASE }}
-      REVIEWED_PROBE_TREE: 5d6279c66a7cd9414d3bedc7f5d687de6678d953
+      REVIEWED_PROBE_TREE: e89c34c1f85ad523bdc46882025ad8ca2912a518
     steps:
       - name: Check out the reviewed draft head with its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
