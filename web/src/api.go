@@ -589,13 +589,13 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool, li
 	if tokenErr != nil {
 		log.Printf("lists-web: %v", tokenErr)
 	}
-	return webRoutesWithTokens(version, db, dir, webAuthConfig{password: password, secure: secure}, limits, tokens, tokenErr)
+	return webRoutesWithTokens(version, db, dir, webAuthConfig{password: password, secure: secure}, limits, tokens, tokenErr, nil)
 }
 
 // webRoutesWithTokens is webRoutes with the token list already opened, so the
 // standalone server can refuse a malformed api-tokens.json before it starts
 // serving and a test can hold the same list while a request is in flight.
-func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthConfig, limits store.Limits, tokens *tokenStore, tokenErr error) http.Handler {
+func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthConfig, limits store.Limits, tokens *tokenStore, tokenErr error, push *pushRegistry) http.Handler {
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
@@ -802,6 +802,41 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 			return
 		}
 		switch {
+		case push != nil && r.Method == http.MethodGet && r.URL.Path == "/api/notifications/key":
+			apiJSON(w, 200, map[string]string{"key": push.publicKey()})
+		case push != nil && r.Method == http.MethodPost &&
+			(r.URL.Path == "/api/notifications/subscribe" || r.URL.Path == "/api/notifications/unsubscribe"):
+			args, ok := tokenArgs(w, r) // The Rust notification and token routes share the small JSON limit.
+			if !ok {
+				return
+			}
+			mu.Lock()
+			if status, message := checkLive(nil, cookie, tokenWrite); status != 0 {
+				mu.Unlock()
+				apiError(w, status, message)
+				return
+			}
+			var reply any
+			var err error
+			if r.URL.Path == "/api/notifications/subscribe" {
+				var settings pushSettings
+				settings, err = push.subscribe(args)
+				reply = map[string]pushSettings{"settings": settings}
+			} else {
+				endpoint, _ := tokenString(args["endpoint"])
+				var known bool
+				known, err = push.unsubscribe(endpoint)
+				reply = map[string]bool{"ok": true, "known": known}
+			}
+			mu.Unlock()
+			switch {
+			case errors.Is(err, errInvalidSubscription):
+				apiError(w, 400, err.Error())
+			case err != nil:
+				apiError(w, 500, "could not save push subscriptions")
+			default:
+				apiJSON(w, 200, reply)
+			}
 		case (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/api/file":
 			if db == nil {
 				apiError(w, 503, "task store unavailable")

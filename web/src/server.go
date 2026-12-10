@@ -88,7 +88,16 @@ func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAu
 	if err := store.SetAttachmentLimits(openCtx, db, limits); err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: webRoutesWithTokens("development", db, dir, auth, limits, tokens, nil), ReadHeaderTimeout: 5 * time.Second,
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	push, err := openPushRegistry(root)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: webRoutesWithTokens("development", db, dir, auth, limits, tokens, nil, push), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: serverReadTimeout, WriteTimeout: serverWriteTimeout, IdleTimeout: serverIdleTimeout}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()

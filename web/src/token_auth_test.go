@@ -480,7 +480,7 @@ func TestUploadTokenRemovedMidBodyCommitsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil)
+	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil, nil)
 	body := []byte(uploadPDF)
 	gate := &gateReader{data: body, started: make(chan struct{}), release: make(chan struct{})}
 	uploaded := make(chan *httptest.ResponseRecorder, 1)
@@ -571,7 +571,7 @@ func TestUploadTokenNarrowedMidBodyCommitsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil)
+	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil, nil)
 	body := []byte(uploadPDF)
 	gate := &gateReader{data: body, started: make(chan struct{}), release: make(chan struct{})}
 	uploaded := make(chan *httptest.ResponseRecorder, 1)

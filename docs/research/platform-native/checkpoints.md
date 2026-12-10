@@ -30,6 +30,16 @@ builds nor the default branch should switch to the replacement before parity.
   The new schema matched Rust's column and index declarations before Rust
   opened it. Tests also cover canceled initialization, retry and refusal to
   replace an existing database.
+- [Linux amd64 run 48566291259](https://github.com/juev/lists/actions/runs/48566291259/job/149221845287)
+  built the Go OCI candidate from draft `b47e4e6`, tree `92b47f5`. The static
+  Go image ran as `10001:10001` with a read-only root and no capabilities.
+  Health, login, attachment upload, graceful shutdown and readback after
+  restart on the same volume passed.
+- `TestStandaloneWebPushRegistryHandoff` keeps the VAPID public key and
+  existing browser settings across Rust → Go → Rust on one disposable
+  volume. It checks endpoint replacement and confirms that invalid settings
+  leave the stored registry unchanged. This check covers subscription
+  storage; it does not send notifications.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 
