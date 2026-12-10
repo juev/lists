@@ -86,11 +86,147 @@ func (r *replyValue) Write([]byte) (int, error) {
 }
 
 func requestTime(r *http.Request) time.Time {
-	now := time.Now()
+	return requestTimeAt(r, time.Now())
+}
+
+// requestTimeAt is requestTime read at a given moment, so a test can cross a
+// day boundary without waiting for one.
+func requestTimeAt(r *http.Request, now time.Time) time.Time {
 	if zone, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Lists-Zone"))); err == nil && zone >= -840 && zone <= 840 {
 		return now.In(time.FixedZone("browser", zone*60))
 	}
 	return now
+}
+
+// exportClocks are the export's two dates, as the reference reads them: the
+// body follows the browser's zone (R135), while the date in the file name is
+// the server's own.
+func exportClocks(r *http.Request, now time.Time) (time.Time, string) {
+	return requestTimeAt(r, now), "Lists-" + now.Format("2006-01-02")
+}
+
+// exportQueryValue reads a query value the way the reference export route does:
+// the first pair whose raw (undecoded) name matches, with plus and percent
+// escapes decoded in the value. Keys are not decoded, a pair without '=' is
+// ignored, and an invalid escape stays a literal percent sign instead of
+// failing the request.
+func exportQueryValue(rawQuery, name string) string {
+	for _, pair := range strings.Split(rawQuery, "&") {
+		key, value, ok := strings.Cut(pair, "=")
+		if ok && key == name {
+			return exportUnescape(value)
+		}
+	}
+	return ""
+}
+
+// exportUnescape is the reference's percent_decode: %XX decodes when both
+// characters name a byte the way u8::from_str_radix reads them (a leading +
+// is allowed), '+' is a space, and an escape that names no byte stays literal.
+func exportUnescape(value string) string {
+	out := make([]byte, 0, len(value))
+	for i := 0; i < len(value); {
+		if value[i] == '%' && i+2 < len(value) {
+			if b, ok := exportHexByte(value[i+1 : i+3]); ok {
+				out = append(out, b)
+				i += 3
+				continue
+			}
+		}
+		if value[i] == '+' {
+			out = append(out, ' ')
+		} else {
+			out = append(out, value[i])
+		}
+		i++
+	}
+	return lossyUTF8(out)
+}
+
+// exportHexByte is u8::from_str_radix(text, 16) on the two characters after a
+// percent sign, with the one sign that parser takes for an unsigned byte.
+func exportHexByte(text string) (byte, bool) {
+	if len(text) == 2 && text[0] == '+' {
+		text = text[1:]
+	}
+	var value int
+	for i := 0; i < len(text); i++ {
+		digit, ok := exportHex(text[i])
+		if !ok {
+			return 0, false
+		}
+		value = value*16 + int(digit)
+	}
+	return byte(value), true
+}
+
+// lossyUTF8 replaces each maximal invalid UTF-8 subpart with U+FFFD, as the
+// reference's String::from_utf8_lossy does; strings.ToValidUTF8 would fold a
+// run of separately invalid bytes into one replacement.
+func lossyUTF8(text []byte) string {
+	var out strings.Builder
+	out.Grow(len(text))
+	for len(text) != 0 {
+		r, size := utf8.DecodeRune(text)
+		if r != utf8.RuneError || size > 1 {
+			out.WriteRune(r)
+			text = text[size:]
+			continue
+		}
+		out.WriteRune(utf8.RuneError)
+		text = text[invalidUTF8Len(text):]
+	}
+	return out.String()
+}
+
+// invalidUTF8Len is the length of the maximal invalid subpart at the start of
+// text: the bytes one U+FFFD replaces.
+func invalidUTF8Len(text []byte) int {
+	c := text[0]
+	low, high, need := byte(0x80), byte(0xBF), 0
+	switch {
+	case c >= 0xC2 && c <= 0xDF:
+		need = 1
+	case c == 0xE0:
+		need, low = 2, 0xA0
+	case c >= 0xE1 && c <= 0xEC:
+		need = 2
+	case c == 0xED:
+		need, high = 2, 0x9F
+	case c >= 0xEE && c <= 0xEF:
+		need = 2
+	case c == 0xF0:
+		need, low = 3, 0x90
+	case c >= 0xF1 && c <= 0xF3:
+		need = 3
+	case c == 0xF4:
+		need, high = 3, 0x8F
+	default:
+		return 1
+	}
+	for i := 1; i <= need; i++ {
+		if i >= len(text) {
+			return len(text)
+		}
+		if text[i] < low || text[i] > high {
+			return i
+		}
+		low, high = 0x80, 0xBF
+	}
+	return need + 1
+}
+
+func exportHex(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // isTokenChar reports whether b is an HTTP token character (RFC 7230 tchar).
@@ -687,6 +823,49 @@ func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secur
 				spans, tables := webMarkdown(task.Notes)
 				apiJSON(w, 200, map[string]any{"task": task, "subtasks": subs, "attachments": files, "markdown": spans, "tables": tables})
 			}
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/export":
+			if db == nil {
+				apiError(w, 503, "task store unavailable")
+				return
+			}
+			// The reference matches its route on the raw path, so an escaped
+			// spelling of it is the 404 below rather than this download.
+			markdown := exportQueryValue(r.URL.RawQuery, "format") == "markdown"
+			list := exportQueryValue(r.URL.RawQuery, "list")
+			bodyTime, name := exportClocks(r, time.Now())
+			var exported store.Export
+			var err error
+			if markdown {
+				exported, err = store.BuildExportMarkdown(r.Context(), db, list, bodyTime)
+			} else {
+				exported, err = store.BuildExportJSON(r.Context(), db, dir, list, bodyTime)
+			}
+			// JSON reports a missing list and reads no task for it; the
+			// reference Markdown export still writes only its heading.
+			if errors.Is(err, store.ErrListNotFound) {
+				apiError(w, 404, "not found: list "+list)
+				return
+			}
+			if err != nil {
+				apiError(w, 500, "could not export")
+				return
+			}
+			contentType, filename := "application/json", name+".json"
+			var body []byte
+			if markdown {
+				body = []byte(exported.Markdown())
+				contentType, filename = "text/markdown; charset=utf-8", name+".md"
+			} else if body, err = json.Marshal(exported); err != nil {
+				apiError(w, 500, "could not export")
+				return
+			}
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.WriteHeader(200)
+			_, _ = w.Write(body)
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/tasks" || r.URL.Path == "/api/overview"):
 			if db == nil {
 				apiError(w, 503, "task store unavailable")

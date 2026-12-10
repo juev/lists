@@ -43,6 +43,7 @@ func FilterTasks(ctx context.Context, db *sql.DB, now time.Time, id string) ([]O
 }
 
 var filterPriorities = []string{"none", "low", "medium", "high"}
+var filterStatuses = []string{"open", "done", "wont", "all"}
 
 // NormalizeFilter validates API input before applying the stored filter defaults.
 func NormalizeFilter(raw json.RawMessage) ([]byte, error) {
@@ -66,7 +67,7 @@ func NormalizeFilter(raw json.RawMessage) ([]byte, error) {
 		}
 	}
 	for key, allowed := range map[string][]string{
-		"min_priority": filterPriorities, "status": {"open", "done", "wont", "all"}, "text": nil,
+		"min_priority": filterPriorities, "status": filterStatuses, "text": nil,
 	} {
 		if value, ok := fields[key]; ok {
 			var text *string
@@ -98,29 +99,85 @@ func NormalizeFilter(raw json.RawMessage) ([]byte, error) {
 	return json.Marshal(parseFilter(string(clean)))
 }
 
+// parseFilter reads a stored spec the way the reference's serde does: every
+// field is optional and defaulted, but a field that is there must hold a value
+// of its type there, and null is not a value. Anything else is the default
+// spec, as serde's unwrap_or_default gives for a spec it cannot read.
 func parseFilter(raw string) filterSpec {
+	fallback := defaultFilterSpec()
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &fields) != nil || fields == nil {
+		return fallback
+	}
+	spec := fallback
+	if value, ok := fields["due"]; ok {
+		if string(value) == "null" {
+			return fallback
+		}
+		var due *struct {
+			Kind *string `json:"kind"`
+			Days *uint32 `json:"days"`
+		}
+		if json.Unmarshal(value, &due) != nil || due == nil || due.Kind == nil {
+			return fallback
+		}
+		switch *due.Kind {
+		case "any", "nodate", "overdue", "today":
+			spec.Due.Kind = *due.Kind
+		case "next":
+			if due.Days == nil {
+				return fallback
+			}
+			spec.Due.Kind, spec.Due.Days = "next", due.Days
+		default:
+			return fallback
+		}
+	}
+	for key, target := range map[string]*[]string{"list_ids": &spec.Lists, "tags": &spec.Tags} {
+		value, ok := fields[key]
+		if !ok {
+			continue
+		}
+		// serde's Vec<String> refuses null as the whole value and as any
+		// element; encoding/json silently turns both into "" entries.
+		var entries *[]*string
+		if string(value) == "null" || json.Unmarshal(value, &entries) != nil || entries == nil {
+			return fallback
+		}
+		list := make([]string, 0, len(*entries))
+		for _, entry := range *entries {
+			if entry == nil {
+				return fallback
+			}
+			list = append(list, *entry)
+		}
+		*target = list
+	}
+	for key, target := range map[string]*string{"min_priority": &spec.Priority, "status": &spec.Status, "text": &spec.Text} {
+		value, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var text *string
+		if string(value) == "null" || json.Unmarshal(value, &text) != nil || text == nil {
+			return fallback
+		}
+		*target = *text
+	}
+	if !slices.Contains(filterPriorities, spec.Priority) {
+		return fallback
+	}
+	if !slices.Contains(filterStatuses, spec.Status) {
+		return fallback
+	}
+	return spec
+}
+
+func defaultFilterSpec() filterSpec {
 	spec := filterSpec{}
-	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
-		spec = filterSpec{}
-	}
-	if !slices.Contains([]string{"", "any", "nodate", "overdue", "today", "next"}, spec.Due.Kind) ||
-		(spec.Due.Kind == "next" && spec.Due.Days == nil) ||
-		(spec.Priority != "" && !slices.Contains(filterPriorities, spec.Priority)) ||
-		!slices.Contains([]string{"", "open", "done", "wont", "all"}, spec.Status) {
-		spec = filterSpec{}
-	}
-	if spec.Due.Kind == "" {
-		spec.Due.Kind = "any"
-	}
-	if spec.Due.Kind != "next" {
-		spec.Due.Days = nil
-	}
-	if spec.Status == "" {
-		spec.Status = "open"
-	}
-	if spec.Priority == "" {
-		spec.Priority = "none"
-	}
+	spec.Due.Kind = "any"
+	spec.Priority = "none"
+	spec.Status = "open"
 	return spec
 }
 

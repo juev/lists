@@ -129,15 +129,55 @@ func queryTasks(ctx context.Context, db taskQuerier, tail string, args ...any) (
 			task.Tags = strings.Split(tags.String, "\x1f")
 		}
 		if rule.Valid {
-			var r RepeatRule
-			if err := json.Unmarshal([]byte(rule.String), &r); err == nil && r.Interval != nil {
-				switch r.Freq {
-				case "daily", "weekly", "monthly", "yearly":
-					task.Repeat = &r
-				}
-			}
+			task.Repeat = parseStoredRepeat(rule.String)
 		}
 		tasks = append(tasks, task)
 	}
 	return tasks, rows.Err()
+}
+
+// parseStoredRepeat reads a stored rule the way the reference's serde does:
+// freq and interval are required, every other field has a default, and null is
+// not a value where serde holds one. A rule that is not one leaves the task
+// without a repeat.
+func parseStoredRepeat(raw string) *RepeatRule {
+	var rule RepeatRule
+	if err := json.Unmarshal([]byte(raw), &rule); err != nil || rule.Interval == nil {
+		return nil
+	}
+	switch rule.Freq {
+	case "daily", "weekly", "monthly", "yearly":
+	default:
+		return nil
+	}
+	// encoding/json takes null for a zero bool or an empty slice; serde does
+	// not, and the whole rule is lost.
+	var fields struct {
+		Weekdays json.RawMessage `json:"weekdays"`
+		FromDone json.RawMessage `json:"from_done"`
+	}
+	if json.Unmarshal([]byte(raw), &fields) != nil {
+		return nil
+	}
+	if isJSONNull(fields.Weekdays) || isJSONNull(fields.FromDone) {
+		return nil
+	}
+	// A null element is no u32 for serde either, while encoding/json turns it
+	// into a zero weekday.
+	if fields.Weekdays != nil {
+		var days []*uint32
+		if json.Unmarshal(fields.Weekdays, &days) != nil {
+			return nil
+		}
+		for _, day := range days {
+			if day == nil {
+				return nil
+			}
+		}
+	}
+	return &rule
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return raw != nil && string(raw) == "null"
 }

@@ -182,7 +182,7 @@ func AttachmentMIME(name string) string {
 	if dot < 0 {
 		return unknownAttachmentMIME
 	}
-	ext := strings.ToLower(name[dot+1:])
+	ext := lowerASCII(name[dot+1:])
 	switch ext {
 	case "png", "gif", "webp", "heic":
 		return "image/" + ext
@@ -206,6 +206,19 @@ func AttachmentMIME(name string) string {
 		return "video/quicktime"
 	}
 	return unknownAttachmentMIME
+}
+
+// lowerASCII folds only A-Z, as Rust's to_ascii_lowercase does. A Unicode fold
+// (strings.ToLower) would turn "GİF" into "gif" and claim a MIME type the
+// reference leaves to content sniffing.
+func lowerASCII(text string) string {
+	folded := []byte(text)
+	for i, c := range folded {
+		if 'A' <= c && c <= 'Z' {
+			folded[i] = c + ('a' - 'A')
+		}
+	}
+	return string(folded)
 }
 
 func sniffAttachment(root *os.Root, path, name, mime string) (string, string) {
