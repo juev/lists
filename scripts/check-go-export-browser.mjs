@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -62,6 +62,7 @@ function browserPipe(proc, check, signal) {
   const [, , , input, output] = proc.child.stdio;
   let id = 0, response, partial = '', failure, ended;
   const downloads = [];
+  const importEvents = new Map();
   let loaded;
   const alive = () => {
     check();
@@ -83,6 +84,9 @@ function browserPipe(proc, check, signal) {
         const msg = JSON.parse(frame);
         if (msg.id === id) response = msg;
         if (msg.method === 'Page.lifecycleEvent' && msg.params.name === 'DOMContentLoaded') loaded = msg.params.loaderId;
+        if (msg.method === 'Page.fileChooserOpened' || msg.method === 'Page.javascriptDialogOpening') {
+          importEvents.set(msg.method, msg);
+        }
         if (msg.method === 'Browser.downloadWillBegin' || msg.method === 'Browser.downloadProgress') {
           assert(downloads.length < 256, 'too many download events');
           downloads.push(msg);
@@ -91,7 +95,7 @@ function browserPipe(proc, check, signal) {
     } catch (err) { failure = err.message; }
   });
   return {
-    downloads, alive, loaded: loaderId => loaded === loaderId,
+    downloads, importEvents, alive, loaded: loaderId => loaded === loaderId,
     close: () => write('Browser.close'),
     drained() {
       assert(!failure, `Chrome CDP: ${failure}`);
@@ -315,6 +319,39 @@ try {
       console.log(`Browser download verified: ${label}`);
     }
   }
+
+  // I11: select a real file through Chrome, with metadata but no attachment content.
+  const importPath = join(root, 'import.json');
+  const importedList = 'Imported list', importedTask = 'Проверка';
+  writeFileSync(importPath, JSON.stringify({ format: 'lists', version: 1,
+    lists: [{ id: 'original-list', name: importedList }],
+    tasks: [{ id: 'original-task', list: 'original-list', title: importedTask, attachments: [{ name: 'skipped.txt' }] }],
+  }));
+  await tab('Page.setInterceptFileChooserDialog', { enabled: true });
+  await click('#side button', 'Import…', { native: true });
+  const importEnd = deadline();
+  const importEvent = async method => {
+    const event = await until(method, () => { pipe.alive(); return pipe.importEvents.get(method); }, signal, importEnd);
+    assert.equal(event.sessionId, sessionId, `${method}: wrong tab`);
+    return event.params;
+  };
+  const chooser = await importEvent('Page.fileChooserOpened');
+  assert.equal(chooser.frameId, frameId);
+  assert.equal(chooser.mode, 'selectSingle');
+  assert(Number.isSafeInteger(chooser.backendNodeId) && chooser.backendNodeId > 0, 'Import did not open a file input');
+  await tab('DOM.setFileInputFiles', { backendNodeId: chooser.backendNodeId, files: [importPath] }, importEnd);
+  const report = await importEvent('Page.javascriptDialogOpening');
+  assert.equal(new URL(report.url).origin, origin);
+  assert.equal(report.type, 'alert');
+  assert.equal(report.message, 'Imported from Lists: 1 lists, 1 tasks, 0 attachments.\n\n' +
+    'A JSON export holds no attachment content: 1 attachment was not imported.');
+  await tab('Page.handleJavaScriptDialog', { accept: true }, importEnd);
+  await click('#side button.nav > span', importedList, { native: true });
+  await waitDOM('imported list and task', `document.querySelector('#main h1')?.textContent === ${JSON.stringify(importedList)} &&
+    [...document.querySelectorAll('#tasks .task .row .title > .t')]
+      .some(el => el.getClientRects().length && el.innerText === ${JSON.stringify(importedTask)})`);
+  console.log('Browser import verified: Lists JSON report and task in imported list');
+
   pipe.alive();
   await stop(browser, pipe.close);
   browserStopped = true;
