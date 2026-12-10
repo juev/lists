@@ -51,6 +51,18 @@ builds nor the default branch should switch to the replacement before parity.
   sends the same reminder once across adjacent windows. No hosted push
   provider or browser received that message.
 
+## Folder sync: wire format and interrupted uploads
+
+- `TestRustFolderSnapshotAndGoLog` reads a compressed Rust snapshot in Go.
+  The Rust receiver refuses an unfinished Go log, then applies its title
+  and explicit `null` notes once when the full file arrives (S8, S46).
+- `TestGoOutboxResumesAnUnfinishedRustUpload` opens a database with log 2
+  still in the Rust outbox after a failed folder write. Go publishes the
+  identical bytes on retry, assigns its own edit log 3, and keeps both
+  entries when SQLite refuses to record a publication. The Rust receiver
+  reads both edits. The tests cover the wire and outbox; server sync still
+  requires vault binding, inbound merge and recovery.
+
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 
 - The draft head, remote source ref and local source commit all matched. The
