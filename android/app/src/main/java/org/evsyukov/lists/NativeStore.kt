@@ -109,6 +109,16 @@ internal class NativeStore(
         }
     }
 
+    /** Opens the current projection read-only. Unlike mutation admission, this needs no write target or clock. */
+    internal fun <T> readCurrentProjection(block: (SQLiteDatabase) -> T): T {
+        val format = storeFormat()
+        return validateReadOnly(format) { db ->
+            val (schema, derived) = readVersions(db)
+            checkSupported(schema, derived, format)
+            block(db)
+        }
+    }
+
     private fun storeFormat(): Format {
         check(file.isFile) { "database not found: ${file.path}" }
         return readFormat()
