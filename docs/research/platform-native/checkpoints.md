@@ -171,9 +171,29 @@ builds nor the default branch should switch to the replacement before parity.
   collection, and the next depth-zero probe returned `404`. The old
   Rust client still deletes an empty collection without `If-Match`;
   the read/write race remains when that client sends the deletion.
+- `TestCalDAVReportChangeStampsWithRust`, `TestCalDAVReportDeltaWithRust`
+  and `TestCalDAVReportMultigetWithRust` verify that a settled pass uses
+  one request, a changed calendar uses `sync-collection`, and changed
+  objects are grouped in `calendar-multiget` batches of 20. Refused or
+  incomplete deltas fall back to a full listing. An omitted object in
+  a batch is fetched by `GET` (C19–C21).
+- `TestDiscoverRadicale` also reads the change stamp and token from
+  Radicale 3.8.2, receives additions and a deletion through
+  `sync-collection`, and reads the new VTODOs with `calendar-multiget`.
+- `TestCalDAVCheckpointCommitsWithRemoteDeletion` rejects the checkpoint
+  write in SQLite. The failed pass leaves the task, object cache and
+  token as they were. A retry uses the previous token and applies the
+  deletion. Go also invalidates the checkpoint before any object
+  write, so a task created and then removed between reads still goes
+  to the Trash (C14, C19–C20).
+- Go rechecks the full collection if a fetched ETag differs from the
+  reported one, or if the local object cache no longer matches the
+  saved checkpoint. `TestCalDAVCheckpointRejectsCacheDeduplicatedByRust`
+  checks the latter case: Rust can keep one href for a UID even when
+  more than one server copy exists.
 - Relocating a calendar involved in a pending task move, changing that
-  move's destination after its copy exists, incremental reports, and
-  server integration remain open.
+  move's destination after its copy exists, and server integration
+  remain open.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

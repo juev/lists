@@ -13,6 +13,11 @@ import (
 
 type ObjectRef struct{ Href, ETag string }
 
+type ObjectListing struct {
+	Objects    []ObjectRef
+	Tag, Token string
+}
+
 const maxObjectSize = 32 << 20
 
 var (
@@ -20,34 +25,42 @@ var (
 	errResponseTooLarge = errors.New("CalDAV response exceeds size limit")
 )
 
-// ListObjects reads the immediate object URLs and ETags without classifying their contents.
-func ListObjects(ctx context.Context, address, user, password, href string) ([]ObjectRef, error) {
+// ListObjects reads the immediate object URLs and ETags and the collection's stamps.
+func ListObjects(ctx context.Context, address, user, password, href string) (ObjectListing, error) {
 	c, err := openDAV(address, user, password)
 	if err != nil {
-		return nil, err
+		return ObjectListing{}, err
 	}
 	collection, err := directory(c.base, href)
 	if err != nil {
-		return nil, err
+		return ObjectListing{}, err
 	}
-	rows, err := c.propfind(ctx, collection, "1", `<d:resourcetype/><d:getetag/>`)
+	rows, err := c.propfind(ctx, collection, "1", `<d:resourcetype/><d:getetag/>`+calendarStampProps)
 	if err != nil {
-		return nil, err
+		return ObjectListing{}, err
 	}
-	var out []ObjectRef
+	var listing ObjectListing
 	var confirmed bool
 	for _, row := range rows {
 		if row.Status != "" && !propOK(row.Status) {
-			return nil, errors.New("CalDAV returned an incomplete object listing")
+			return ObjectListing{}, errors.New("CalDAV returned an incomplete object listing")
 		}
 		target, err := reference(collection, row.Href)
 		if err != nil {
-			return nil, err
+			return ObjectListing{}, err
 		}
 		if strings.TrimSuffix(target.Path, "/") == strings.TrimSuffix(collection.Path, "/") {
 			for _, prop := range row.Props {
-				if propOK(prop.Status) && (prop.Prop.Type.Collection != nil || prop.Prop.Type.Calendar != nil) {
-					confirmed = true
+				if !propOK(prop.Status) {
+					continue
+				}
+				p := prop.Prop
+				confirmed = confirmed || p.Type.Collection != nil || p.Type.Calendar != nil
+				if tag := strings.TrimSpace(p.Tag); tag != "" {
+					listing.Tag = tag
+				}
+				if token := strings.TrimSpace(p.Token); token != "" {
+					listing.Token = token
 				}
 			}
 			continue
@@ -68,16 +81,19 @@ func ListObjects(ctx context.Context, address, user, password, href string) ([]O
 			}
 		}
 		if !readable {
-			return nil, errors.New("CalDAV returned an incomplete object listing")
+			return ObjectListing{}, errors.New("CalDAV returned an incomplete object listing")
 		}
 		if !folder {
-			out = append(out, ObjectRef{Href: target.EscapedPath(), ETag: etag})
+			listing.Objects = append(listing.Objects, ObjectRef{Href: target.EscapedPath(), ETag: etag})
 		}
 	}
 	if !confirmed {
-		return nil, errors.New("CalDAV did not confirm the listed calendar")
+		return ObjectListing{}, errors.New("CalDAV did not confirm the listed calendar")
 	}
-	return out, nil
+	if listing.Tag == "" {
+		listing.Tag = listing.Token
+	}
+	return listing, nil
 }
 
 // GetObject returns one bounded iCalendar body and the ETag of that response.

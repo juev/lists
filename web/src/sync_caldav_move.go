@@ -110,7 +110,7 @@ func (s calDAVExchange) finishMove(task calDAVTask, calendar string, move calDAV
 		if err := s.confirmMovedObject(task, move.Target, sourceBody); err != nil {
 			return wrote, err
 		}
-		deleted, err := caldav.DeleteObject(s.ctx, s.address, s.user, s.password, move.Source, source.etag)
+		deleted, err := s.deleteCalDAVObject(source)
 		if err != nil {
 			return wrote, err
 		}

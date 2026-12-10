@@ -83,58 +83,59 @@ func TestDiscoverRadicale(t *testing.T) {
 	if home, calendars, err := Discover(t.Context(), base, user, password); err != nil || home != "/"+user+"/" || len(calendars) != 0 {
 		t.Fatalf("empty Radicale home: %q %+v: %v", home, calendars, err)
 	}
-	for _, fixture := range []struct{ name, comp string }{{"Tasks", "VTODO"}, {"Events", "VEVENT"}} {
-		body := fmt.Sprintf(`<c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop><d:displayname>%s</d:displayname><c:supported-calendar-component-set><c:comp name="%s"/></c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>`, fixture.name, fixture.comp)
-		r, err := http.NewRequestWithContext(t.Context(), "MKCALENDAR", base+user+"/"+fixture.name+"/", strings.NewReader(body))
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	request := func(method, href, body, contentType string, status int) {
+		t.Helper()
+		r, err := http.NewRequestWithContext(t.Context(), method, strings.TrimSuffix(base, "/")+href, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
 		r.SetBasicAuth(user, password)
-		r.Header.Set("Content-Type", "application/xml")
-		client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		if contentType != "" {
+			r.Header.Set("Content-Type", contentType)
+		}
 		resp, err := client.Do(r)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resp.StatusCode != http.StatusCreated {
+		defer resp.Body.Close()
+		if resp.StatusCode != status {
 			diagnostic, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			resp.Body.Close()
-			t.Fatalf("seeding %s: HTTP %d: %q", fixture.name, resp.StatusCode, diagnostic)
+			t.Fatalf("%s %s: HTTP %d, want %d: %q", method, href, resp.StatusCode, status, diagnostic)
 		}
-		resp.Body.Close()
+	}
+	for _, fixture := range []struct{ name, comp string }{{"Tasks", "VTODO"}, {"Events", "VEVENT"}} {
+		body := fmt.Sprintf(`<c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop><d:displayname>%s</d:displayname><c:supported-calendar-component-set><c:comp name="%s"/></c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>`, fixture.name, fixture.comp)
+		request("MKCALENDAR", "/"+user+"/"+fixture.name+"/", body, "application/xml", http.StatusCreated)
 	}
 	home, calendars, err := Discover(t.Context(), base, user, password)
-	if err != nil || home != "/"+user+"/" || !reflect.DeepEqual(calendars, []Calendar{{Href: home + "Tasks/", Name: "Tasks"}}) {
+	if err != nil || home != "/"+user+"/" || len(calendars) != 1 {
 		t.Fatalf("Radicale returned %q %+v: %v", home, calendars, err)
+	}
+	initial := calendars[0]
+	if initial.Href != home+"Tasks/" || initial.Name != "Tasks" || initial.Color != "" || initial.State != "" ||
+		initial.Tag == "" || initial.Token == "" {
+		t.Fatalf("Tasks discovery returned %+v", initial)
 	}
 	if _, _, err := Discover(t.Context(), base, user, "wrong-"+password); err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), password) {
 		t.Fatal("missing redacted authentication refusal")
 	}
+	put := func(href, kind, uid, details string) {
+		t.Helper()
+		body := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Lists test//EN\r\nBEGIN:" + kind +
+			"\r\nUID:" + uid + "\r\nDTSTAMP:20271201T120000Z\r\nSUMMARY:Calendar fixture\r\n" + details +
+			"END:" + kind + "\r\nEND:VCALENDAR\r\n"
+		request(http.MethodPut, href, body, "text/calendar", http.StatusCreated)
+	}
+	const item = "read%20back.ics"
 	for _, fixture := range []struct{ calendar, kind, details string }{
 		{"Tasks", "VTODO", "DUE;VALUE=DATE:20271209\r\n"},
 		{"Events", "VEVENT", "DTSTART:20271209T120000Z\r\n"},
 	} {
-		const item = "read%20back.ics"
 		href := home + fixture.calendar + "/"
-		body := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Lists test//EN\r\nBEGIN:" + fixture.kind +
-			"\r\nUID:discovery-fixture\r\nDTSTAMP:20271201T120000Z\r\nSUMMARY:Calendar fixture\r\n" + fixture.details +
-			"END:" + fixture.kind + "\r\nEND:VCALENDAR\r\n"
-		req, err := http.NewRequestWithContext(t.Context(), "PUT", strings.TrimSuffix(base, "/")+href+item, strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.SetBasicAuth(user, password)
-		req.Header.Set("Content-Type", "text/calendar")
-		fixtureHTTP := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		res, err := fixtureHTTP.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res.Body.Close()
-		if res.StatusCode != 201 {
-			t.Fatalf("seeding %s: HTTP %d", fixture.kind, res.StatusCode)
-		}
-		objects, err := ListObjects(t.Context(), base, user, password, href)
+		put(href+item, fixture.kind, "discovery-fixture", fixture.details)
+		listed, err := ListObjects(t.Context(), base, user, password, href)
+		objects := listed.Objects
 		if err != nil || len(objects) != 1 || objects[0].Href != href+item || objects[0].ETag == "" {
 			t.Fatalf("listing %s: %+v (%v)", fixture.kind, objects, err)
 		}
@@ -150,6 +151,42 @@ func TestDiscoverRadicale(t *testing.T) {
 		if !os.IsNotExist(err) {
 			t.Fatalf("missing object in %s: %v", fixture.calendar, err)
 		}
+	}
+
+	const secondItem = "another%20task.ics"
+	put(initial.Href+secondItem, "VTODO", "report-fixture", "DUE;VALUE=DATE:20271210\r\n")
+	next, changed, removed, ok, err := SyncCollection(t.Context(), base, user, password, initial.Href, initial.Token)
+	if err != nil || !ok || next == "" || next == initial.Token || len(changed) != 2 || len(removed) != 0 {
+		t.Fatalf("sync-collection from initial token: next=%q changed=%+v removed=%v ok=%t (%v)", next, changed, removed, ok, err)
+	}
+	compare := func(a, b ObjectRef) int { return strings.Compare(a.Href, b.Href) }
+	listed, err := ListObjects(t.Context(), base, user, password, initial.Href)
+	slices.SortFunc(changed, compare)
+	slices.SortFunc(listed.Objects, compare)
+	if err != nil || !slices.Equal(changed, listed.Objects) || listed.Tag == "" || listed.Token != next {
+		t.Fatalf("sync-collection objects: %+v; listed %+v (%v)", changed, listed, err)
+	}
+	calendars, found, err := CalendarsAt(t.Context(), base, user, password, home)
+	if err != nil || !found || len(calendars) != 1 || calendars[0].Tag == initial.Tag || calendars[0].Token != next {
+		t.Fatalf("Tasks stamps after writes: %+v, found %t (%v)", calendars, found, err)
+	}
+	objects, err := Multiget(t.Context(), base, user, password, initial.Href, changed)
+	if err != nil || len(objects) != 2 {
+		t.Fatalf("calendar-multiget returned %d objects (%v)", len(objects), err)
+	}
+	uids := map[string]string{initial.Href + item: "discovery-fixture", initial.Href + secondItem: "report-fixture"}
+	for _, ref := range changed {
+		object := objects[ref.Href]
+		uid := uids[ref.Href]
+		body := strings.ReplaceAll(object.Body, "\r\n", "\n")
+		if uid == "" || ref.ETag == "" || object.ETag != ref.ETag || !strings.Contains(body, "\nUID:"+uid+"\n") {
+			t.Fatalf("calendar-multiget %s: ETag %q, body %q", ref.Href, object.ETag, object.Body)
+		}
+	}
+	request(http.MethodDelete, initial.Href+item, "", "", http.StatusOK)
+	afterDeletion, changed, removed, ok, err := SyncCollection(t.Context(), base, user, password, initial.Href, next)
+	if err != nil || !ok || afterDeletion == "" || afterDeletion == next || len(changed) != 0 || !slices.Equal(removed, []string{initial.Href + item}) {
+		t.Fatalf("sync-collection after deletion: next=%q changed=%+v removed=%v ok=%t (%v)", afterDeletion, changed, removed, ok, err)
 	}
 }
 
@@ -189,7 +226,7 @@ func TestListObjectsDoesNotTreatRefusedEntriesAsMissing(t *testing.T) {
 	}))
 	defer server.Close()
 	got, err := ListObjects(t.Context(), server.URL, "", "", "/cal/")
-	if err == nil || len(got) != 0 {
+	if err == nil || len(got.Objects) != 0 {
 		t.Fatalf("incomplete listing was reported as success: %+v (%v)", got, err)
 	}
 }
@@ -200,7 +237,7 @@ func TestListObjectsRequiresConfirmationOfTheCalendar(t *testing.T) {
 		fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:"/>`)
 	}))
 	defer server.Close()
-	if got, err := ListObjects(t.Context(), server.URL, "", "", "/cal/"); err == nil || len(got) != 0 {
+	if got, err := ListObjects(t.Context(), server.URL, "", "", "/cal/"); err == nil || len(got.Objects) != 0 {
 		t.Fatalf("an empty multistatus was treated as an empty collection: %+v (%v)", got, err)
 	}
 }

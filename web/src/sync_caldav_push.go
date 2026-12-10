@@ -41,7 +41,7 @@ func (s calDAVExchange) pushTask(task calDAVTask, calendar string) (bool, error)
 		return false, nil
 	}
 	if task.gone {
-		deleted, err := caldav.DeleteObject(s.ctx, s.address, s.user, s.password, object.href, object.etag)
+		deleted, err := s.deleteCalDAVObject(object)
 		if err == nil {
 			_, err = s.db.ExecContext(s.ctx, `DELETE FROM caldav_items WHERE href=? AND etag=?`, object.href, object.etag)
 		}
@@ -51,6 +51,13 @@ func (s calDAVExchange) pushTask(task calDAVTask, calendar string) (bool, error)
 		return s.startMove(task, calendar, object)
 	}
 	return s.writeTask(task, object, nil)
+}
+
+func (s calDAVExchange) deleteCalDAVObject(object calDAVObject) (bool, error) {
+	if err := s.invalidateCalendarRead(object.calendar); err != nil {
+		return false, err
+	}
+	return caldav.DeleteObject(s.ctx, s.address, s.user, s.password, object.href, object.etag)
 }
 
 // seed preserves properties and contents of the old VTODO when the target
@@ -82,6 +89,11 @@ func (s calDAVExchange) writeTask(task calDAVTask, object calDAVObject, seed *ca
 		body, err := caldav.SerializeCalendar(next)
 		if err != nil {
 			return false, err
+		}
+		if attempt == 0 {
+			if err := s.invalidateCalendarRead(object.calendar); err != nil {
+				return false, err
+			}
 		}
 		version, err := caldav.PutObject(s.ctx, s.address, s.user, s.password, object.href, object.etag, body)
 		if err == nil {

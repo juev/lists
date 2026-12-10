@@ -16,6 +16,7 @@ fn main() {
     let port = args.next().unwrap_or_else(|| "8765".into());
     std::fs::create_dir_all(&root).expect("create the folder");
     let server = tiny_http::Server::http(format!("0.0.0.0:{port}")).expect("bind the port");
+    let port = server.server_addr().to_ip().expect("TCP listener").port();
     println!(
         "WebDAV on port {port}, files in {}, user: user, password: secret",
         root.display()

@@ -13,7 +13,10 @@ import (
 	"time"
 )
 
-type Calendar struct{ Href, Name, Color, State string }
+type Calendar struct {
+	Href, Name, Color, State string
+	Tag, Token               string // Tag is getctag, with sync-token as its fallback.
+}
 
 type hrefProperty struct {
 	Href string `xml:"DAV: href"`
@@ -31,6 +34,8 @@ type response struct {
 			Color     string       `xml:"http://apple.com/ns/ical/ calendar-color"`
 			State     string       `xml:"https://evsyukov.org/ns/lists state"`
 			ETag      string       `xml:"DAV: getetag"`
+			Tag       string       `xml:"http://calendarserver.org/ns/ getctag"`
+			Token     string       `xml:"DAV: sync-token"`
 			Type      struct {
 				Collection *struct{} `xml:"DAV: collection"`
 				Calendar   *struct{} `xml:"urn:ietf:params:xml:ns:caldav calendar"`
@@ -43,7 +48,8 @@ type response struct {
 }
 
 const discoverProps = `<d:current-user-principal/><c:calendar-home-set/>`
-const calendarProps = `<d:resourcetype/><d:displayname/><a:calendar-color/><c:supported-calendar-component-set/><l:state xmlns:l="https://evsyukov.org/ns/lists"/>`
+const calendarStampProps = `<cs:getctag xmlns:cs="http://calendarserver.org/ns/"/><d:sync-token/>`
+const calendarProps = `<d:resourcetype/><d:displayname/><a:calendar-color/><c:supported-calendar-component-set/>` + calendarStampProps + `<l:state xmlns:l="https://evsyukov.org/ns/lists"/>`
 
 type davClient struct {
 	base           *url.URL
@@ -77,6 +83,12 @@ func (c *davClient) request(ctx context.Context, method string, target *url.URL,
 	return c.client.Do(req)
 }
 
+type propfindStatusError int
+
+func (e propfindStatusError) Error() string {
+	return fmt.Sprintf("CalDAV PROPFIND: HTTP %d", e)
+}
+
 func (c *davClient) propfind(ctx context.Context, target *url.URL, depth, props string) ([]response, error) {
 	body := `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:prop>` + props + `</d:prop></d:propfind>`
 	r, err := c.request(ctx, "PROPFIND", target, body, http.Header{
@@ -87,7 +99,7 @@ func (c *davClient) propfind(ctx context.Context, target *url.URL, depth, props 
 	}
 	defer r.Body.Close()
 	if r.StatusCode != http.StatusMultiStatus {
-		return nil, fmt.Errorf("CalDAV PROPFIND: HTTP %d", r.StatusCode)
+		return nil, propfindStatusError(r.StatusCode)
 	}
 	return readMultiStatus(r.Body)
 }
@@ -163,9 +175,38 @@ func Discover(ctx context.Context, address, user, password string) (string, []Ca
 			return "", nil, err
 		}
 	}
-	rows, err := c.propfind(ctx, collection, "1", calendarProps)
+	calendars, err := c.calendars(ctx, collection)
 	if err != nil {
 		return "", nil, err
+	}
+	return collection.EscapedPath(), calendars, nil
+}
+
+// CalendarsAt lists VTODO calendars at a previously discovered home.
+// Only an HTTP 404 means the home is no longer there.
+func CalendarsAt(ctx context.Context, address, user, password, home string) ([]Calendar, bool, error) {
+	c, err := openDAV(address, user, password)
+	if err != nil {
+		return nil, false, err
+	}
+	collection, err := directory(c.base, home)
+	if err != nil {
+		return nil, false, err
+	}
+	calendars, err := c.calendars(ctx, collection)
+	if err == propfindStatusError(http.StatusNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return calendars, true, nil
+}
+
+func (c *davClient) calendars(ctx context.Context, collection *url.URL) ([]Calendar, error) {
+	rows, err := c.propfind(ctx, collection, "1", calendarProps)
+	if err != nil {
+		return nil, err
 	}
 	var out []Calendar
 	for _, row := range rows {
@@ -189,20 +230,29 @@ func Discover(ctx context.Context, address, user, password string) (string, []Ca
 			if p.State != "" {
 				cal.State = strings.TrimSpace(p.State)
 			}
+			if p.Tag != "" {
+				cal.Tag = strings.TrimSpace(p.Tag)
+			}
+			if p.Token != "" {
+				cal.Token = strings.TrimSpace(p.Token)
+			}
 		}
 		if !calendar || !todo {
 			continue
 		}
+		if cal.Tag == "" {
+			cal.Tag = cal.Token
+		}
 		href, err := directory(collection, row.Href)
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 		cal.Href = href.EscapedPath()
 		if cal.Href != collection.EscapedPath() {
 			out = append(out, cal)
 		}
 	}
-	return collection.EscapedPath(), out, nil
+	return out, nil
 }
 
 func propOK(status string) bool {

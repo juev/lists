@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"slices"
@@ -78,17 +77,13 @@ func (s calDAVExchange) discoverCalendars() (string, []caldav.Calendar, error) {
 		normalizeCalDAVAddress(settings.URL) != normalizeCalDAVAddress(s.address) || settings.User != s.user {
 		return "", nil, errors.New("CalDAV exchange requires the configured address and user")
 	}
-	foundHome, found, err := caldav.Discover(s.ctx, s.address, s.user, s.password)
-	if err != nil {
-		return "", nil, err
-	}
-	if home != "" && foundHome != home {
-		gone, err := caldav.CollectionMissing(s.ctx, s.address, s.user, s.password, home)
+	if home != "" {
+		calendars, found, err := caldav.CalendarsAt(s.ctx, s.address, s.user, s.password, home)
 		if err != nil {
 			return "", nil, err
 		}
-		if !gone {
-			return "", nil, errors.New("the previous CalDAV calendar home still exists")
+		if found {
+			return home, calendars, nil
 		}
 		var pending bool
 		if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key GLOB ?)`,
@@ -99,110 +94,41 @@ func (s calDAVExchange) discoverCalendars() (string, []caldav.Calendar, error) {
 			return "", nil, errors.New("CalDAV calendar home moved while a task move was pending")
 		}
 	}
-	return foundHome, found, nil
+	return caldav.Discover(s.ctx, s.address, s.user, s.password)
 }
 
 func normalizeCalDAVAddress(address string) string {
 	return strings.TrimRight(strings.TrimSpace(address), "/")
 }
 
-func (s calDAVExchange) pullCalendar(list, calendar string, retired bool, seen map[string]bool) (int, error) {
-	objects, err := caldav.ListObjects(s.ctx, s.address, s.user, s.password, calendar)
-	if err != nil {
-		return 0, err
-	}
-	var pulled int
-	for _, object := range objects {
-		var known string
-		err := s.db.QueryRowContext(s.ctx, `SELECT etag FROM caldav_items WHERE href=? AND calendar=?`, object.Href, calendar).Scan(&known)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return pulled, err
-		}
-		if object.ETag != "" && object.ETag == known {
-			seen[object.Href] = true
-			continue
-		}
-		body, etag, err := caldav.GetObject(s.ctx, s.address, s.user, s.password, object.Href)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		seen[object.Href] = true
-		if etag == "" {
-			etag = object.ETag
-		}
-		parsed, parseErr := caldav.ParseCalendar(body)
-		if errors.Is(err, caldav.ErrUnreadableObject) {
-			parseErr = err
-		} else if err != nil {
-			return pulled, err
-		}
-		var task *caldav.RemoteTask
-		if parseErr == nil {
-			task = caldav.ReadTask(parsed, s.now.Location())
-		}
-		if task == nil || !validCalDAVUID(task.UID) {
-			if err := s.rememberUnreadable(calendar, object.Href, etag, parseErr != nil); err != nil {
-				return pulled, err
-			}
-			continue
-		}
-		if retired {
-			var known bool
-			if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND list_id=?)
-				OR EXISTS(SELECT 1 FROM caldav_items WHERE href=? AND uid=?)`,
-				task.UID, list, object.Href, task.UID).Scan(&known); err != nil {
-				return pulled, err
-			}
-			if !known {
-				// A foreign task added to a retired calendar stays on the server.
-				// If it reused an href, discard the previous task's delete precondition.
-				if _, err := s.db.ExecContext(s.ctx, `UPDATE caldav_items SET uid='',etag='',raw='',synced=NULL,problem=NULL
-					WHERE href=? AND uid<>''`, object.Href); err != nil {
-					return pulled, err
-				}
-				continue
-			}
-		}
-		count, err := s.mergeObject(list, calendar, object.Href, etag, body, parsed, task)
-		pulled += count
-		if err != nil {
-			return pulled, err
-		}
-	}
-	return pulled, nil
-}
-
-func (s calDAVExchange) rememberUnreadable(calendar, href, etag string, invalid bool) error {
-	var problem any
-	if invalid {
-		problem = "cannot read iCalendar body"
-	}
-	_, err := s.db.ExecContext(s.ctx, `INSERT INTO caldav_items(href,calendar,uid,etag,raw,problem) VALUES(?,?,'',?,'',?)
-		ON CONFLICT(href) DO UPDATE SET etag=excluded.etag,synced=NULL,
-		problem=CASE WHEN excluded.problem IS NULL AND caldav_items.uid!='' THEN 'no longer a usable VTODO' ELSE excluded.problem END`,
-		href, calendar, etag, problem)
+func (s calDAVExchange) invalidateCalendarRead(href string) error {
+	// Our cache may include a write that the old token never saw. Even a tag
+	// that returns to the old value cannot describe that cache.
+	_, err := s.db.ExecContext(s.ctx, `UPDATE caldav_calendars SET tag=NULL,token=NULL,kept=NULL
+		WHERE href=? AND (tag IS NOT NULL OR token IS NOT NULL OR kept IS NOT NULL)`, href)
 	return err
 }
 
-func (s calDAVExchange) markMissing(seen map[string]bool, gone map[string]string, current map[string]caldav.Calendar) (int, error) {
+func (s calDAVExchange) reconcileCalendarReads(reads map[string]calDAVRead, gone map[string]string, current map[string]caldav.Calendar) (int, error) {
 	tx, err := s.db.BeginTx(s.ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(s.ctx, `SELECT href,uid FROM caldav_items
+	rows, err := tx.QueryContext(s.ctx, `SELECT calendar,href,uid FROM caldav_items
 		WHERE calendar IN (SELECT href FROM caldav_calendars) ORDER BY href`)
 	if err != nil {
 		return 0, err
 	}
 	missing := map[string]string{}
 	for rows.Next() {
-		var href, uid string
-		if err := rows.Scan(&href, &uid); err != nil {
+		var calendar, href, uid string
+		if err := rows.Scan(&calendar, &href, &uid); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		if !seen[href] {
+		read := reads[calendar]
+		if gone[calendar] != "" || read.removed[href] || read.listed != nil && !read.listed[href] {
 			missing[href] = uid
 		}
 	}
@@ -231,6 +157,28 @@ func (s calDAVExchange) markMissing(seen map[string]bool, gone map[string]string
 	lists, err := s.forgetMissingCalendars(tx, gone, current)
 	count += lists
 	if err != nil {
+		return count, err
+	}
+	for href, read := range reads {
+		// Commit checkpoints with removals; neither may get ahead of the other.
+		if _, err := tx.ExecContext(s.ctx, `UPDATE caldav_calendars SET tag=nullif(?,''),token=nullif(?,'') WHERE href=?`,
+			read.tag, read.token, href); err != nil {
+			return count, err
+		}
+		if read.tag == "" && read.token == "" {
+			continue
+		}
+		_, digest, _, err := s.calendarObjectVersions(tx, href)
+		if err != nil {
+			return count, err
+		}
+		if _, err := tx.ExecContext(s.ctx, `INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			calDAVReadKeyPrefix+href, s.calendarCheckpoint(read.tag, read.token, digest)); err != nil {
+			return count, err
+		}
+	}
+	if _, err := tx.ExecContext(s.ctx, `DELETE FROM meta WHERE key GLOB ? AND NOT EXISTS
+		(SELECT 1 FROM caldav_calendars WHERE href=substr(meta.key,length(?)+1))`, calDAVReadKeyPrefix+"*", calDAVReadKeyPrefix); err != nil {
 		return count, err
 	}
 	return count, tx.Commit()

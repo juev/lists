@@ -13,7 +13,7 @@ import (
 	"github.com/juev/lists/web/internal/caldav"
 )
 
-type calDAVCalendarMapping struct{ id, sent string }
+type calDAVCalendarMapping struct{ id, sent, tag, token, cache string }
 
 func (s calDAVExchange) syncCalendars(home string, found []caldav.Calendar) (map[string]string, registerSyncReport, error) {
 	var report registerSyncReport
@@ -55,19 +55,24 @@ func (s calDAVExchange) syncCalendars(home string, found []caldav.Calendar) (map
 			return nil, report, err
 		}
 	}
-	seen := map[string]bool{}
+	reads := map[string]calDAVRead{}
+	multiget := true
 	for _, id := range order {
+		calendar := byList[id]
 		var retired bool
 		if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM lists WHERE id=? AND deleted=1)`, id).Scan(&retired); err != nil {
 			return nil, report, err
 		}
-		applied, err := s.pullCalendar(id, byList[id].Href, retired, seen)
+		read, applied, err := s.pullCalendar(id, calendar, known[calendar.Href], retired, &multiget)
 		report.Pulled += applied
 		if err != nil {
 			return nil, report, err
 		}
+		if read != nil {
+			reads[calendar.Href] = *read
+		}
 	}
-	pulled, err := s.markMissing(seen, gone, byList)
+	pulled, err := s.reconcileCalendarReads(reads, gone, byList)
 	report.Pulled += pulled
 	if err != nil {
 		return nil, report, err
@@ -98,7 +103,8 @@ func (s calDAVExchange) syncCalendars(home string, found []caldav.Calendar) (map
 }
 
 func (s calDAVExchange) calendarMappings() (map[string]calDAVCalendarMapping, error) {
-	rows, err := s.db.QueryContext(s.ctx, `SELECT href,list_id,coalesce(sent,'') FROM caldav_calendars`)
+	rows, err := s.db.QueryContext(s.ctx, `SELECT c.href,c.list_id,coalesce(c.sent,''),coalesce(c.tag,''),coalesce(c.token,''),coalesce(m.value,'')
+		FROM caldav_calendars c LEFT JOIN meta m ON m.key=? || c.href`, calDAVReadKeyPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +113,7 @@ func (s calDAVExchange) calendarMappings() (map[string]calDAVCalendarMapping, er
 	for rows.Next() {
 		var href string
 		var mapping calDAVCalendarMapping
-		if err := rows.Scan(&href, &mapping.id, &mapping.sent); err != nil {
+		if err := rows.Scan(&href, &mapping.id, &mapping.sent, &mapping.tag, &mapping.token, &mapping.cache); err != nil {
 			return nil, err
 		}
 		mappings[href] = mapping
@@ -239,7 +245,7 @@ func (s calDAVExchange) relocateCalendarItems(known map[string]calDAVCalendarMap
 		}
 		mapping, exists := known[href]
 		if !exists {
-			mapping = known[old]
+			mapping = calDAVCalendarMapping{id: id, sent: known[old].sent}
 			known[href] = mapping
 		}
 		if _, err := tx.ExecContext(s.ctx, `INSERT INTO caldav_calendars(href,list_id,sent) VALUES(?,?,nullif(?,''))

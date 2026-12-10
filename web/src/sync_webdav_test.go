@@ -5,8 +5,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -153,19 +153,8 @@ func rustWebDAVCLI(t *testing.T, cli string) func(string, ...string) string {
 
 func startRustWebDAV(t *testing.T, binary, dir string) *url.URL {
 	t.Helper()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, port, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(t.Context())
-	cmd := exec.CommandContext(ctx, binary, dir, port)
+	cmd := exec.CommandContext(ctx, binary, dir, "0")
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -180,18 +169,27 @@ func startRustWebDAV(t *testing.T, binary, dir string) *url.URL {
 		cancel()
 		_ = cmd.Wait()
 	})
-	started := make(chan error, 1)
+	type startup struct {
+		line string
+		err  error
+	}
+	started := make(chan startup, 1)
 	go func() {
-		_, err := bufio.NewReader(stdout).ReadString('\n')
-		started <- err
+		line, err := bufio.NewReader(stdout).ReadString('\n')
+		started <- startup{line, err}
 	}()
 	select {
-	case err := <-started:
-		if err != nil {
-			t.Fatalf("Rust WebDAV did not start: %v", err)
+	case ready := <-started:
+		if ready.err != nil {
+			t.Fatalf("Rust WebDAV did not start: %v", ready.err)
 		}
+		var port int
+		if _, err := fmt.Sscanf(ready.line, "WebDAV on port %d,", &port); err != nil || port <= 0 || port > 65535 {
+			t.Fatalf("Rust WebDAV did not announce its listening port: %q", ready.line)
+		}
+		return &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Rust WebDAV")
+		return nil
 	}
-	return &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
 }

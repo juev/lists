@@ -48,8 +48,8 @@ func TestCalDAVCollectionRelocationWithRust(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeCalDAVFixtureFile(t, filepath.Join(dir, ".home"), "/relocated/\n")
-	if _, err := goSync.run(); err == nil {
-		t.Fatal("Go accepted a replacement home while the old one still existed")
+	if report, err := goSync.run(); err != nil || report != (registerSyncReport{}) {
+		t.Fatalf("the old home is still usable: %+v, %v", report, err)
 	}
 	if got := syncMergeText(t, goSync.db, `SELECT deleted FROM lists WHERE id=?`, listID); got != "0" {
 		t.Fatal("an incomplete relocation hid the original list")
