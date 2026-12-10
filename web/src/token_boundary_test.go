@@ -66,7 +66,7 @@ func TestCallTokenRevokedMidBodyWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil, nil)
+	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil, nil, nil)
 	cookie := tokenLogin(t, h)
 	before := inboxTitles(t, h, cookie)
 
@@ -144,7 +144,7 @@ func TestRevokedTokenUndoHistoryIsReleased(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil, nil)
+	h := webRoutesWithTokens("test", db, dir, webAuthConfig{password: "fixture-only"}, fixtureLimits(), tokens, nil, nil, nil)
 	cookie := tokenLogin(t, h)
 
 	const title = "history must not survive"

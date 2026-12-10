@@ -191,9 +191,35 @@ builds nor the default branch should switch to the replacement before parity.
   saved checkpoint. `TestCalDAVCheckpointRejectsCacheDeduplicatedByRust`
   checks the latter case: Rust can keep one href for a UID even when
   more than one server copy exists.
-- Relocating a calendar involved in a pending task move, changing that
-  move's destination after its copy exists, and server integration
-  remain open.
+- `TestCalDAVRetargetsPendingMoveWithRust` covers A → B → C after a lost
+  reply from B. If A has a foreign property absent from B, both copies stay,
+  an unrelated task syncs, and the status identifies the pending move. Once
+  both copies agree, Go finishes the move with conditional deletes and Rust
+  reads the task in C. Relocating a calendar involved in a pending task move
+  remains open.
+
+## Go server: sync on a Rust data directory
+
+- `TestStandaloneSyncInterop` starts the Go binary on a stopped Rust store.
+  A Rust peer sends changes over a folder, WebDAV, and CalDAV. Go picks them
+  up on startup and in a manual pass, and the peer receives a Go edit
+  without a manual pass on Go. The folder case checks changes to the journal
+  after startup. The WebDAV and CalDAV cases use the Rust fixture server.
+- A separate run used Radicale 3.8.2 with HTTP authentication. The Go
+  server received a task from Rust, reported a successful pass through
+  `/api/overview`, and sent a task back that the Rust peer could read.
+- The encrypted folder case rejects a wrong passphrase without losing the
+  queued edit or leaking the passphrase. After restarting Go with the
+  correct passphrase, Rust receives the edit and Go downloads the exact
+  bytes of an attachment from Rust.
+- The periodic retry runs without a request or edit. Two stalled-storage
+  tests check that a vault read and a compaction listing allow local SQLite
+  writes to complete. A stalled WebDAV DELETE allows a concurrent attachment
+  upload. The local bytes stay readable and a later pass uploads them again.
+- This covers a handoff, with one server owning the data directory at a
+  time. First-time folder/WebDAV setup, vault transitions, on-demand
+  attachment downloads and ntfy sync nudges remain open. The release image
+  still builds Rust.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

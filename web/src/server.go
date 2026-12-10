@@ -58,7 +58,7 @@ func attachmentLimitFromEnvironment(name string, fallback uint64) uint64 {
 	return megabytes * attachmentLimitMiB
 }
 
-func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAuthConfig) error {
+func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAuthConfig, syncConfig webSyncConfig) error {
 	defer listener.Close()
 	if _, ok := listener.Addr().(*net.TCPAddr); !ok {
 		return errors.New("lists-web requires a TCP listener")
@@ -79,6 +79,9 @@ func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAu
 		return err
 	}
 	defer db.Close()
+	if err := syncConfig.prepare(openCtx, db); err != nil {
+		return err
+	}
 	// R140: the environment is the only place the standalone server takes its
 	// limits from, so a removed variable brings its default back, as lists-web
 	// does when it opens the store. The process then keeps this pair pinned,
@@ -97,18 +100,31 @@ func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAu
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: webRoutesWithTokens("development", db, dir, auth, limits, tokens, nil, push), ReadHeaderTimeout: 5 * time.Second,
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	defer stopWorkers()
+	exchange := newWebSyncRuntime(workerCtx, db, root, syncConfig, limits.MaxFile)
+	if exchange != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			exchange.run(webSyncQuiet, webSyncInterval)
+		}()
+		defer func() {
+			stopWorkers()
+			<-done
+		}()
+	}
+	srv := &http.Server{Handler: webRoutesWithTokens("development", db, dir, auth, limits, tokens, nil, push, exchange), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: serverReadTimeout, WriteTimeout: serverWriteTimeout, IdleTimeout: serverIdleTimeout}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
-	notifyCtx, stopNotify := context.WithCancel(ctx)
 	notifyDone := make(chan struct{})
 	go func() {
 		defer close(notifyDone)
-		push.run(notifyCtx, db)
+		push.run(workerCtx, db)
 	}()
 	defer func() {
-		stopNotify()
+		stopWorkers()
 		<-notifyDone
 	}()
 	fmt.Printf("lists-web: http://%s\n", listener.Addr())
@@ -130,8 +146,9 @@ func main() {
 		}
 		return
 	}
-	if sync := os.Getenv("LISTS_SYNC"); sync != "" && sync != "off" {
-		log.Fatal("lists-web: Go sync is not available; LISTS_SYNC must be off")
+	syncConfig, err := parseWebSyncConfig(os.Getenv)
+	if err != nil {
+		log.Fatalf("lists-web: %v", err)
 	}
 	publicURL := os.Getenv("LISTS_WEB_URL")
 	auth := webAuthConfig{
@@ -157,7 +174,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serveWeb(ctx, listener, dir, auth); err != nil {
+	if err := serveWeb(ctx, listener, dir, auth, syncConfig); err != nil {
 		log.Fatalf("lists-web: %v", err)
 	}
 }

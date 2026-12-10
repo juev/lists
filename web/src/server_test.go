@@ -22,7 +22,7 @@ func TestContainerListenerRequiresAuthentication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := serveWeb(ctx, rejected, dir, webAuthConfig{}); err == nil {
+	if err := serveWeb(ctx, rejected, dir, webAuthConfig{}, webSyncConfig{}); err == nil {
 		t.Fatal("the wildcard listener accepted an unauthenticated configuration")
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -35,7 +35,7 @@ func TestContainerListenerRequiresAuthentication(t *testing.T) {
 	}
 	password := rand.Text()
 	done := make(chan error, 1)
-	go func() { done <- serveWeb(ctx, listener, dir, webAuthConfig{password: password}) }()
+	go func() { done <- serveWeb(ctx, listener, dir, webAuthConfig{password: password}, webSyncConfig{}) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -86,7 +86,7 @@ func TestPasswordServerStartsWithExistingStore(t *testing.T) {
 	done := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	go func() { done <- serveWeb(ctx, listener, dir, webAuthConfig{password: "fixture-only"}) }()
+	go func() { done <- serveWeb(ctx, listener, dir, webAuthConfig{password: "fixture-only"}, webSyncConfig{}) }()
 	base := "http://" + listener.Addr().String()
 	client := http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()

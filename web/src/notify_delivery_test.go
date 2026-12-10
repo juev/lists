@@ -79,7 +79,7 @@ func TestWebPushTestRouteSignsEncryptsAndRetiresGoneSubscription(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	routes := webRoutesWithTokens("test", nil, dir, webAuthConfig{password: "fixture-only"}, store.Limits{}, tokens, nil, push)
+	routes := webRoutesWithTokens("test", nil, dir, webAuthConfig{password: "fixture-only"}, store.Limits{}, tokens, nil, push, nil)
 	session := tokenLogin(t, routes)
 	request := func(route string, data map[string]any, cookie *http.Cookie, marker bool, status int) {
 		t.Helper()

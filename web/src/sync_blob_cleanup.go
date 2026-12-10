@@ -12,37 +12,33 @@ import (
 	"github.com/juev/lists/web/internal/store"
 )
 
+const syncBlobsWhole = `SELECT EXISTS(SELECT 1 FROM meta WHERE key='blobs_whole')`
+
+const unneededSyncBlobs = `SELECT a.sha256 FROM attachments a JOIN fields f
+	ON (f.kind='attachment' AND f.id=a.id AND f.field='deleted') OR (f.kind='task' AND f.id=a.task_id AND f.field='purged')
+	WHERE (` + syncBlobsWhole + `)
+	AND (? IS NULL OR a.sha256=?)
+	AND a.sha256 NOT IN (` + neededSyncBlobs + `)
+	GROUP BY a.sha256 HAVING coalesce(
+		(SELECT g.stamp FROM fields g WHERE g.kind='blob' AND g.id=a.sha256 AND g.field='gone'),'')<=max(f.stamp)`
+
 func pruneSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, now time.Time, checkBinding func() error) ([]error, error) {
-	tx, err := db.BeginTx(ctx, nil)
+	read, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer read.Rollback()
 	var whole bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key='blobs_whole')`).Scan(&whole); err != nil || !whole {
+	if err := read.QueryRowContext(ctx, syncBlobsWhole).Scan(&whole); err != nil || !whole {
 		return nil, err
 	}
-	clock, err := writeClock(ctx, tx)
+	reader := importWriter{registerProjector: registerProjector{ctx: ctx, tx: read}}
+	dropped, err := reader.strings(unneededSyncBlobs+` ORDER BY a.sha256`, nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	w := importWriter{registerProjector: registerProjector{ctx: ctx, tx: tx}}
-	dropped, err := w.strings(`SELECT a.sha256 FROM attachments a JOIN fields f
-		ON (f.kind='attachment' AND f.id=a.id AND f.field='deleted') OR (f.kind='task' AND f.id=a.task_id AND f.field='purged')
-		WHERE a.sha256 NOT IN (` + neededSyncBlobs + `)
-		GROUP BY a.sha256 HAVING coalesce(
-			(SELECT g.stamp FROM fields g WHERE g.kind='blob' AND g.id=a.sha256 AND g.field='gone'),'')<=max(f.stamp)
-		ORDER BY a.sha256`)
-	if err != nil {
+	if err := read.Commit(); err != nil {
 		return nil, err
-	}
-	needed, err := w.strings(neededSyncBlobs)
-	if err != nil {
-		return nil, err
-	}
-	keep := make(map[string]bool, len(needed))
-	for _, digest := range needed {
-		keep[digest] = true
 	}
 	if err := checkBinding(); err != nil {
 		return nil, err
@@ -55,16 +51,78 @@ func pruneSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote sync
 		if err := checkBinding(); err != nil {
 			return problems, err
 		}
+		remove, err := prepareSyncBlobRemoval(ctx, db, digest)
+		if err != nil {
+			return problems, err
+		}
+		if !remove {
+			continue
+		}
 		if err := remote.removeBlob("lists/blobs/" + digest[:2] + "/" + digest); err != nil {
 			problems = append(problems, err)
 			continue
 		}
-		if _, err := writeRegister(ctx, tx, &clock, now, "blob", digest, "gone", "true"); err != nil {
+		if err := recordSyncBlobRemoval(ctx, db, digest, now); err != nil {
 			return problems, err
 		}
-		if err := w.exec(`DELETE FROM blobs_uploaded WHERE sha256=?`, digest); err != nil {
-			return problems, err
-		}
+	}
+	return pruneLocalSyncBlobs(ctx, db, local, problems)
+}
+
+func prepareSyncBlobRemoval(ctx context.Context, db *sql.DB, digest string) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var remove bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (`+unneededSyncBlobs+`)`, digest, digest).Scan(&remove); err != nil || !remove {
+		return false, err
+	}
+	// If a reference arrives while DELETE is in flight, the next attachment
+	// pass will check the remote again, even if this process stops mid-delete.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM blobs_uploaded WHERE sha256=?`, digest); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func recordSyncBlobRemoval(ctx context.Context, db *sql.DB, digest string, now time.Time) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	clock, err := writeClock(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := writeRegister(ctx, tx, &clock, now, "blob", digest, "gone", "true"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func pruneLocalSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, problems []error) ([]error, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return problems, err
+	}
+	defer tx.Rollback()
+	var whole bool
+	if err := tx.QueryRowContext(ctx, syncBlobsWhole).Scan(&whole); err != nil || !whole {
+		return problems, err
+	}
+	// Attachment uploads share this lock. Read the current references before
+	// removing any local files; the remote decision may already be stale.
+	w := importWriter{registerProjector: registerProjector{ctx: ctx, tx: tx}}
+	needed, err := w.strings(neededSyncBlobs)
+	if err != nil {
+		return problems, err
+	}
+	keep := make(map[string]bool, len(needed))
+	for _, digest := range needed {
+		keep[digest] = true
 	}
 	entries, err := fs.ReadDir(local.FS(), ".")
 	if err != nil {

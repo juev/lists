@@ -16,7 +16,7 @@ import (
 )
 
 func compactRegisters(ctx context.Context, db *sql.DB, remote syncFiles, checkVault func() error, device string, now time.Time) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
@@ -43,6 +43,9 @@ func compactRegisters(ctx context.Context, db *sql.DB, remote syncFiles, checkVa
 	}
 	batch, err := store.SnapshotBatch(ctx, tx, device, seq)
 	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	raw, err := syncwire.Encode(batch)
@@ -96,11 +99,16 @@ func compactRegisters(ctx context.Context, db *sql.DB, remote syncFiles, checkVa
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES ('log_bytes','0'),('snap_bytes',?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, strconv.Itoa(body.Len())); err != nil {
-		return err
-	}
-	return tx.Commit()
+	// New local edits may have arrived after the snapshot. Their dirty fields
+	// will be sent under a later sequence; only reset accounting for this one.
+	_, err = db.ExecContext(ctx, `INSERT INTO meta(key,value)
+		SELECT key, value FROM (SELECT 'log_bytes' AS key,'0' AS value UNION ALL SELECT 'snap_bytes',?)
+		WHERE (SELECT value FROM meta WHERE key='own_seq')=?
+		AND (SELECT value FROM meta WHERE key='device')=?
+		AND coalesce((SELECT value FROM meta WHERE key='log_bytes'),'0')=?
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		strconv.Itoa(body.Len()), strconv.FormatUint(seq, 10), device, strconv.FormatUint(logBytes, 10))
+	return err
 }
 
 func compactionFiles(remote syncFiles, dir, suffix, device string, through uint64) ([]string, error) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -9,12 +10,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/juev/lists/web/internal/store"
 )
 
 func TestExchangePlainWebDAVBlobsWithRust(t *testing.T) {
@@ -27,6 +32,10 @@ func TestExchangePlainWebDAVBlobsWithRust(t *testing.T) {
 	var corruptStage, loseReply atomic.Bool
 	var staged, moves atomic.Int32
 	var putLength atomic.Int64
+	var stallDelete atomic.Bool
+	deleteStarted := make(chan string, 1)
+	deleteReleased := make(chan struct{})
+	releaseDelete := sync.OnceFunc(func() { close(deleteReleased) })
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
 		ModifyResponse: func(response *http.Response) error {
@@ -62,7 +71,18 @@ func TestExchangePlainWebDAVBlobsWithRust(t *testing.T) {
 			http.Error(w, "attachment publication response interrupted", http.StatusBadGateway)
 		},
 	}
-	server := httptest.NewServer(proxy)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/vault/lists/blobs/") &&
+			!strings.HasSuffix(r.URL.Path, ".part") && stallDelete.CompareAndSwap(true, false) {
+			deleteStarted <- r.URL.Path
+			select {
+			case <-deleteReleased:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
 	defer server.Close()
 	address := server.URL + "/vault/"
 	rust := rustWebDAVCLI(t, cli)
@@ -169,13 +189,61 @@ func TestExchangePlainWebDAVBlobsWithRust(t *testing.T) {
 		t.Fatalf("purge uploaded task: %d, %v", n, err)
 	}
 	fields()
-	if report := blobs(); report.Waiting != 0 || len(report.Problems) != 0 {
-		t.Fatalf("WebDAV cleanup: %+v", report)
+	stallDelete.Store(true)
+	cleanupCtx, cancelCleanup := context.WithTimeout(t.Context(), 15*time.Second)
+	cleanupDone := make(chan struct{})
+	var cleanupReport syncBlobReport
+	var cleanupErr error
+	go func() {
+		defer close(cleanupDone)
+		cleanupReport, cleanupErr = exchangePlainWebDAVBlobs(cleanupCtx, db, local, address, "user", "secret", 0)
+	}()
+	defer func() {
+		releaseDelete()
+		cancelCleanup()
+		<-cleanupDone
+	}()
+	select {
+	case path := <-deleteStarted:
+		if want := "/vault/lists/blobs/" + goDigest[:2] + "/" + goDigest; path != want {
+			t.Fatalf("DELETE stalled at %s, want %s", path, want)
+		}
+	case <-cleanupDone:
+		t.Fatalf("WebDAV cleanup finished without the expected DELETE: %+v, %v", cleanupReport, cleanupErr)
+	case <-cleanupCtx.Done():
+		t.Fatal("timed out waiting for the WebDAV DELETE")
+	}
+
+	// The upload must commit a new reference before the DELETE can finish.
+	uploadCtx, cancelUpload := context.WithTimeout(cleanupCtx, 5*time.Second)
+	history := uploadHistory{mu: &sync.Mutex{}, record: func([]taskEdit) {}}
+	added, err := addAttachment(uploadCtx, db, goDir, rustTask, "reattached.txt",
+		filepath.Join(source, "go.txt"), store.Limits{}, history)
+	cancelUpload()
+	if err != nil {
+		t.Fatalf("Go upload did not finish while the WebDAV DELETE was stalled: %v", err)
+	}
+	releaseDelete()
+	<-cleanupDone
+	if cleanupErr != nil || cleanupReport.Waiting != 0 || len(cleanupReport.Problems) != 0 {
+		t.Fatalf("WebDAV cleanup: %+v, %v", cleanupReport, cleanupErr)
 	}
 	if _, err := os.Stat(remoteFile(goDigest)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("S48 did not remove the unneeded WebDAV blob: %v", err)
 	}
 	if got := syncMergeText(t, db, `SELECT value || ':' || dirty FROM fields WHERE kind='blob' AND id=? AND field='gone'`, goDigest); got != "true:1" {
 		t.Fatalf("S48 did not queue a removal register: %q", got)
+	}
+	download := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/file?task="+url.QueryEscape(rustTask)+"&id="+url.QueryEscape(added.ID), nil)
+	serveAttachment(download, req, db, goDir)
+	if download.Code != http.StatusOK || !bytes.Equal(download.Body.Bytes(), goBody) {
+		t.Fatalf("local attachment after WebDAV DELETE: HTTP %d (%d bytes)", download.Code, download.Body.Len())
+	}
+	if report := blobs(); report.Uploaded != 1 || report.Waiting != 0 || len(report.Problems) != 0 {
+		t.Fatalf("next blob pass did not re-upload the attachment: %+v", report)
+	}
+	if got := folderTestRead(t, remoteFile(goDigest)); !bytes.Equal(got, goBody) {
+		t.Fatal("re-uploaded WebDAV attachment differs from the original")
 	}
 }

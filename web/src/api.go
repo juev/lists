@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -589,13 +590,13 @@ func webRoutes(version string, db *sql.DB, dir, password string, secure bool, li
 	if tokenErr != nil {
 		log.Printf("lists-web: %v", tokenErr)
 	}
-	return webRoutesWithTokens(version, db, dir, webAuthConfig{password: password, secure: secure}, limits, tokens, tokenErr, nil)
+	return webRoutesWithTokens(version, db, dir, webAuthConfig{password: password, secure: secure}, limits, tokens, tokenErr, nil, nil)
 }
 
 // webRoutesWithTokens is webRoutes with the token list already opened, so the
 // standalone server can refuse a malformed api-tokens.json before it starts
 // serving and a test can hold the same list while a request is in flight.
-func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthConfig, limits store.Limits, tokens *tokenStore, tokenErr error, push *pushRegistry) http.Handler {
+func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthConfig, limits store.Limits, tokens *tokenStore, tokenErr error, push *pushRegistry, exchange *webSyncRuntime) http.Handler {
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
@@ -882,7 +883,10 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 					}
 					return nil
 				},
-				record: func(edits []taskEdit) { pushEdit(actor, edits) },
+				record: func(edits []taskEdit) {
+					pushEdit(actor, edits)
+					exchange.edited()
+				},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/task":
 			if db == nil {
@@ -995,6 +999,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 				apiError(w, 500, "could not import Lists JSON")
 				return
 			}
+			exchange.edited()
 			apiJSON(w, 200, report)
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/tasks" || r.URL.Path == "/api/overview"):
 			if db == nil {
@@ -1003,15 +1008,17 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 			}
 			now := requestTime(r)
 			if r.URL.Path == "/api/overview" {
-				overview, err := store.Overview(r.Context(), db, now)
-				switch {
-				case errors.Is(err, store.ErrOverviewSync):
-					apiError(w, 501, err.Error())
-				case err != nil:
+				waiting, err := exchange.waitingAttachments(r.Context())
+				if err != nil {
 					apiError(w, 500, "could not read overview")
-				default:
-					apiJSON(w, 200, overview)
+					return
 				}
+				overview, err := store.Overview(r.Context(), db, now, exchange != nil, waiting)
+				if err != nil {
+					apiError(w, 500, "could not read overview")
+					return
+				}
+				apiJSON(w, 200, overview)
 				return
 			}
 			scope := r.URL.Query().Get("scope")
@@ -1090,6 +1097,45 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 				apiError(w, 400, "invalid operation")
 				return
 			}
+			if op == "sync" {
+				ctx := r.Context()
+				if exchange != nil {
+					deadline := time.Now().Add(webSyncManual)
+					controller := http.NewResponseController(w)
+					if err := controller.SetWriteDeadline(deadline.Add(serverWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+						apiError(w, 500, "could not set sync response deadline")
+						return
+					}
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, deadline)
+					defer cancel()
+				}
+				var status int
+				report, err := exchange.syncNow(ctx, requestTime(r), func() error {
+					mu.Lock()
+					defer mu.Unlock()
+					code, message := checkLive(callerToken, cookie, tokenWrite)
+					status = code
+					if status != 0 {
+						return errors.New(message)
+					}
+					return nil
+				})
+				if err != nil {
+					switch {
+					case errors.Is(err, errWebSyncFailed):
+						status = http.StatusBadGateway
+					case errors.Is(err, context.DeadlineExceeded):
+						status = http.StatusGatewayTimeout
+					case status == 0:
+						status = http.StatusInternalServerError
+					}
+					apiError(w, status, err.Error())
+					return
+				}
+				apiJSON(w, http.StatusOK, map[string]int{"pulled": report.Pulled, "pushed": report.Pushed})
+				return
+			}
 			// The reply value is deferred, not encoded, so the session lock is
 			// released before anything reaches the client, as it is for the
 			// body read above: an unbounded write must not hold other
@@ -1104,6 +1150,9 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 				mu.Unlock()
 				if reply.status == 0 {
 					reply.status = http.StatusOK
+				}
+				if reply.status == http.StatusOK {
+					exchange.edited()
 				}
 				apiJSON(client, reply.status, reply.value)
 			}()

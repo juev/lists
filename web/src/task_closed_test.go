@@ -1721,7 +1721,7 @@ func TestTaskScopesMatchRust(t *testing.T) {
 			t.Fatalf("Rust completed: HTTP %d, %v, %v", res.StatusCode, rows, err)
 		}
 	})
-	t.Run("overview-configured-sync", func(t *testing.T) {
+	t.Run("overview-with-paused-sync", func(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO meta(key,value) VALUES('sync',?)`, `{"kind":"folder","path":"fixture"}`); err != nil {
 			t.Fatal(err)
 		}
@@ -1729,8 +1729,14 @@ func TestTaskScopesMatchRust(t *testing.T) {
 		r.AddCookie(cookies[0])
 		w := httptest.NewRecorder()
 		goWeb.ServeHTTP(w, r)
-		if w.Code != 501 {
-			t.Fatalf("Go overview with configured sync: HTTP %d, want 501", w.Code)
+		var reply struct {
+			Sync struct {
+				Configured bool
+				Pending    int
+			}
+		}
+		if err := json.NewDecoder(w.Body).Decode(&reply); w.Code != 200 || err != nil || reply.Sync.Configured || reply.Sync.Pending != 0 {
+			t.Fatalf("Go overview with paused sync: HTTP %d, %+v (%v)", w.Code, reply, err)
 		}
 	})
 }

@@ -150,72 +150,107 @@ func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote syncFiles, kin
 }
 
 func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind string, sealed bool, matches func(storedSyncConfig) (bool, error), openVault func() (string, error)) (string, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-	clock, err := writeClock(ctx, tx)
-	if err != nil {
-		return "", err
-	}
 	bindingKey := "go_" + kind + "_vault"
 	if sealed {
 		bindingKey = "go_" + kind + "_sealed_vault"
 	}
-	var config, bound, sequence, rustSealed string
-	var pendingTransition bool
-	var firstQueued, lastQueued, queued uint64
-	if err := tx.QueryRowContext(ctx, `SELECT
-		coalesce((SELECT value FROM meta WHERE key='sync'),''),
-		coalesce((SELECT value FROM meta WHERE key=?),''),
-		coalesce((SELECT value FROM meta WHERE key='own_seq'),'0'),
-		coalesce((SELECT value FROM meta WHERE key='sealed_vault'),''),
-		EXISTS(SELECT 1 FROM meta WHERE key IN ('clear_files','replace_remote','force_snapshot')),
-		coalesce(min(seq),0),coalesce(max(seq),0),count(*) FROM outbox`, bindingKey,
-	).Scan(&config, &bound, &sequence, &rustSealed, &pendingTransition, &firstQueued, &lastQueued, &queued); err != nil {
+	read, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", err
+	}
+	defer read.Rollback()
+	before, err := readSyncBinding(ctx, read, bindingKey)
+	if err != nil {
+		return "", err
+	}
+	if err := read.Commit(); err != nil {
 		return "", err
 	}
 	var settings storedSyncConfig
-	if err := json.Unmarshal([]byte(config), &settings); err != nil || settings.Kind != kind {
+	if err := json.Unmarshal([]byte(before.config), &settings); err != nil || settings.Kind != kind {
 		return "", fmt.Errorf("database has no existing Rust %s configuration", kind)
 	}
 	same, err := matches(settings)
 	if err != nil {
 		return "", err
 	}
-	if !same || pendingTransition || (!sealed && rustSealed != "") {
+	if !same || before.pendingTransition || (!sealed && before.rustSealed != "") {
 		return "", errors.New("storage does not match the database's current sync state")
 	}
 	vault, err := openVault()
 	if err != nil {
 		return "", err
 	}
-	if (bound != "" && bound != vault) || (sealed && rustSealed != vault) {
+	if (before.bound != "" && before.bound != vault) || (sealed && before.rustSealed != vault) {
 		return "", errors.New("storage does not match the database's current sync state")
 	}
-	if bound != "" {
-		return vault, tx.Commit()
+	if before.bound != "" {
+		return vault, nil
 	}
 
-	ownSeq, err := strconv.ParseUint(sequence, 10, 64)
+	ownSeq, err := strconv.ParseUint(before.sequence, 10, 64)
 	if err != nil || ownSeq > syncwire.MaxSequence {
 		return "", errors.New("invalid local log sequence")
 	}
 	acked := ownSeq
-	if queued != 0 {
-		if firstQueued == 0 || lastQueued != ownSeq || lastQueued-firstQueued+1 != queued {
+	if before.queued != 0 {
+		if before.firstQueued == 0 || before.lastQueued != ownSeq || before.lastQueued-before.firstQueued+1 != before.queued {
 			return "", errors.New("sync outbox is not a contiguous suffix")
 		}
-		acked = firstQueued - 1
+		acked = before.firstQueued - 1
 	}
-	if err := checkSyncHistory(remote, clock.Device(), acked, ownSeq); err != nil {
+	if err := checkSyncHistory(remote, before.device, acked, ownSeq); err != nil {
 		return "", err
+	}
+	// A DAV read can stall. Only take the write lock for revalidation and
+	// publication of the binding, after the remote checks have completed.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	current, err := readSyncBinding(ctx, tx, bindingKey)
+	if err != nil {
+		return "", err
+	}
+	if current.bound == vault {
+		before.bound = vault
+	}
+	if current != before {
+		return "", errors.New("database sync state changed while checking the vault")
+	}
+	if current.bound == vault {
+		return vault, nil
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES (?,?)`, bindingKey, vault); err != nil {
 		return "", err
 	}
 	return vault, tx.Commit()
+}
+
+type syncBindingState struct {
+	device, config, bound, sequence, rustSealed string
+	pendingTransition                           bool
+	firstQueued, lastQueued, queued             uint64
+}
+
+func readSyncBinding(ctx context.Context, tx *sql.Tx, key string) (syncBindingState, error) {
+	var state syncBindingState
+	clock, err := writeClock(ctx, tx)
+	if err != nil {
+		return state, err
+	}
+	state.device = clock.Device()
+	err = tx.QueryRowContext(ctx, `SELECT
+		coalesce((SELECT value FROM meta WHERE key='sync'),''),
+		coalesce((SELECT value FROM meta WHERE key=?),''),
+		coalesce((SELECT value FROM meta WHERE key='own_seq'),'0'),
+		coalesce((SELECT value FROM meta WHERE key='sealed_vault'),''),
+		EXISTS(SELECT 1 FROM meta WHERE key IN ('clear_files','replace_remote','force_snapshot')),
+		coalesce(min(seq),0),coalesce(max(seq),0),count(*) FROM outbox`, key,
+	).Scan(&state.config, &state.bound, &state.sequence, &state.rustSealed,
+		&state.pendingTransition, &state.firstQueued, &state.lastQueued, &state.queued)
+	return state, err
 }
 
 func checkSyncHistory(remote syncFiles, device string, acked, ownSeq uint64) error {

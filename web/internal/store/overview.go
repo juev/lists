@@ -4,30 +4,25 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"strconv"
 	"time"
 )
 
-var ErrOverviewSync = errors.New("sync status is not available in the Go server")
-
 const overviewOpen = `t.eff_deleted=0 AND t.log_of IS NULL AND t.done IS NULL AND NOT (t.project=1 AND t.eff_parent IS NULL) AND ` + notArchived
 const overviewToday = `substr(` + effectiveDate + `,1,10)<=?1 AND (` + effectiveStart + ` IS NULL OR substr(` + effectiveStart + `,1,10)<=?1)`
 
-func Overview(ctx context.Context, db *sql.DB, now time.Time) (map[string]any, error) {
+func Overview(ctx context.Context, db *sql.DB, now time.Time, configured bool, waiting int) (map[string]any, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	var lastOK, lastError *string
-	var configured bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key='sync'),
-		(SELECT value FROM meta WHERE key='sync_ok'), (SELECT value FROM meta WHERE key='sync_error')`).Scan(&configured, &lastOK, &lastError); err != nil {
+	var pending int
+	if err := tx.QueryRowContext(ctx, `SELECT
+		CASE WHEN ? THEN (SELECT count(*) FROM fields WHERE dirty=1) + (SELECT coalesce(sum(changes),0) FROM outbox) ELSE 0 END,
+		(SELECT value FROM meta WHERE key='sync_ok'), (SELECT value FROM meta WHERE key='sync_error')`, configured).Scan(&pending, &lastOK, &lastError); err != nil {
 		return nil, err
-	}
-	if configured {
-		return nil, ErrOverviewSync
 	}
 	var inbox, today, overdue, upcoming, trash int
 	if err := tx.QueryRowContext(ctx, `SELECT
@@ -91,7 +86,7 @@ func Overview(ctx context.Context, db *sql.DB, now time.Time) (map[string]any, e
 	return map[string]any{
 		"lists": lists, "tags": tags, "projects": projects, "filters": filters,
 		"counts":    map[string]int{"inbox": inbox, "today": today, "overdue": overdue, "upcoming": upcoming, "trash": trash},
-		"sync":      map[string]any{"configured": false, "pending": 0, "attachmentsWaiting": 0, "lastOk": lastOK, "lastError": lastError},
+		"sync":      map[string]any{"configured": configured, "pending": pending, "attachmentsWaiting": waiting, "lastOk": lastOK, "lastError": lastError},
 		"todaySort": sort, "keepDone": keep, "keptFor": kept,
 	}, nil
 }

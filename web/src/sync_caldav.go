@@ -42,21 +42,29 @@ func (s calDAVExchange) run() (registerSyncReport, error) {
 	if err != nil {
 		return report, err
 	}
+	var moveProblems []string
 	for _, task := range targets {
 		calendar := calendars[task.list]
 		if calendar == "" {
 			continue
 		}
 		wrote, err := s.pushTask(task, calendar)
-		if err != nil {
-			return report, err
-		}
 		if wrote {
 			report.Pushed++
+		}
+		if errors.Is(err, errCalDAVRetargetConflict) {
+			moveProblems = append(moveProblems, fmt.Sprintf("task %q: %v", task.id, err))
+			continue
+		}
+		if err != nil {
+			return report, err
 		}
 	}
 	removed, err := s.retireCalendars(calendars)
 	report.Pushed += removed
+	if err == nil && len(moveProblems) != 0 {
+		err = calDAVMoveProblems(strings.Join(moveProblems, "; "))
+	}
 	return report, err
 }
 

@@ -4,12 +4,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 
 	"github.com/juev/lists/web/internal/caldav"
 )
 
 const calDAVMovePrefix = "go_caldav_move:"
+
+var errCalDAVRetargetConflict = errors.New("pending CalDAV move could not verify the copies")
+
+type calDAVMoveProblems string
+
+func (p calDAVMoveProblems) Error() string { return string(p) }
 
 type calDAVMove struct {
 	Source, Target, Calendar string
@@ -34,13 +41,21 @@ func (s calDAVExchange) pendingMove(uid string) (*calDAVMove, error) {
 	return &move, nil
 }
 
-func (s calDAVExchange) objectAt(uid, href string) (calDAVObject, error) {
+func (s calDAVExchange) moveCopy(uid, href string, retarget bool) (calDAVObject, error) {
 	object := calDAVObject{href: href}
 	var owner string
 	err := s.db.QueryRowContext(s.ctx, `SELECT uid,calendar,etag,raw,problem IS NOT NULL FROM caldav_items WHERE href=?`,
 		href).Scan(&owner, &object.calendar, &object.etag, &object.raw, &object.problem)
-	if err == nil && owner != uid {
-		return calDAVObject{}, caldav.ErrConflict
+	if err != nil {
+		return object, err
+	}
+	if object.problem {
+		err = caldav.ErrUnreadableObject
+	} else if owner != uid {
+		err = caldav.ErrConflict
+	}
+	if err != nil && retarget {
+		err = fmt.Errorf("%w: %v", errCalDAVRetargetConflict, err)
 	}
 	return object, err
 }
@@ -61,57 +76,65 @@ func (s calDAVExchange) startMove(task calDAVTask, calendar string, source calDA
 }
 
 func (s calDAVExchange) finishMove(task calDAVTask, calendar string, move calDAVMove) (bool, error) {
-	source, err := s.objectAt(task.id, move.Source)
+	retarget := task.gone || calendar != move.Calendar
+	source, err := s.moveCopy(task.id, move.Source, retarget)
 	sourceMissing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !sourceMissing {
 		return false, err
 	}
-	target, err := s.objectAt(task.id, move.Target)
+	target, err := s.moveCopy(task.id, move.Target, retarget)
 	targetMissing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !targetMissing {
 		return false, err
 	}
-	if task.gone || calendar != move.Calendar {
-		// shortcut: once a copy exists, finish the previous move before retargeting it.
-		if !sourceMissing && targetMissing {
-			if _, err := s.db.ExecContext(s.ctx, `DELETE FROM meta WHERE key=?`, s.moveScope+task.id); err != nil {
-				return false, err
-			}
-			return s.pushTask(task, calendar)
+	if retarget && !sourceMissing && targetMissing {
+		if _, err := s.db.ExecContext(s.ctx, `DELETE FROM meta WHERE key=?`, s.moveScope+task.id); err != nil {
+			return false, err
 		}
-		return false, errors.New("task changed destination while its CalDAV move was pending")
+		return s.pushTask(task, calendar)
 	}
 	if sourceMissing && targetMissing {
 		return false, errors.New("both copies of a pending CalDAV move disappeared")
 	}
-	if source.problem || target.problem {
-		return false, errors.New("cannot move an unreadable CalDAV VTODO")
-	}
 	if !sourceMissing && !caldav.StrongETag(source.etag) {
+		if retarget {
+			return false, fmt.Errorf("%w: the source has no strong ETag", errCalDAVRetargetConflict)
+		}
 		return false, errors.New("cannot complete a CalDAV move without a source version")
 	}
 	var sourceBody *caldav.Component
 	if !sourceMissing {
 		sourceBody, err = caldav.ParseCalendar(source.raw)
 		if err != nil {
+			if retarget {
+				err = fmt.Errorf("%w: the source is unreadable", errCalDAVRetargetConflict)
+			}
 			return false, err
 		}
 	}
-	if targetMissing {
-		target = calDAVObject{href: move.Target, calendar: move.Calendar}
-	}
-	wrote, err := s.writeTask(task, target, sourceBody)
-	if err != nil {
-		return wrote, err
-	}
-	if !sourceMissing {
-		// A stored destination (including a retry after a lost reply) must be
-		// confirmed before deleting the original version.
-		if err := s.confirmMovedObject(task, move.Target, sourceBody); err != nil {
+	var wrote bool
+	if !retarget {
+		if targetMissing {
+			target = calDAVObject{href: move.Target, calendar: move.Calendar}
+		}
+		wrote, err = s.writeTask(task, target, sourceBody)
+		if err != nil {
 			return wrote, err
 		}
+	}
+	if !sourceMissing || retarget {
+		// Confirm the previously published destination before removing the source.
+		// If the task moved again, do not publish its new location at the old destination.
+		if err := s.confirmMovedObject(task, move.Target, sourceBody, retarget); err != nil {
+			return wrote, err
+		}
+	}
+	if !sourceMissing {
 		deleted, err := s.deleteCalDAVObject(source)
 		if err != nil {
+			if retarget && errors.Is(err, caldav.ErrConflict) {
+				err = fmt.Errorf("%w: the source changed", errCalDAVRetargetConflict)
+			}
 			return wrote, err
 		}
 		wrote = wrote || deleted
@@ -127,16 +150,26 @@ func (s calDAVExchange) finishMove(task calDAVTask, calendar string, move calDAV
 	if _, err := tx.ExecContext(s.ctx, `DELETE FROM meta WHERE key=?`, s.moveScope+task.id); err != nil {
 		return wrote, err
 	}
-	return wrote, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return wrote, err
+	}
+	if retarget {
+		next, err := s.pushTask(task, calendar)
+		return wrote || next, err
+	}
+	return wrote, nil
 }
 
-func (s calDAVExchange) confirmMovedObject(task calDAVTask, href string, source *caldav.Component) error {
-	object, err := s.objectAt(task.id, href)
+func (s calDAVExchange) confirmMovedObject(task calDAVTask, href string, source *caldav.Component, retarget bool) error {
+	object, err := s.moveCopy(task.id, href, retarget)
 	if err != nil {
 		return err
 	}
 	body, _, err := caldav.GetObject(s.ctx, s.address, s.user, s.password, href)
 	if err != nil {
+		if retarget && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, caldav.ErrUnreadableObject)) {
+			return fmt.Errorf("%w: the destination became missing or unreadable", errCalDAVRetargetConflict)
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return errors.New("the new CalDAV VTODO disappeared before the move was confirmed")
 		}
@@ -144,22 +177,51 @@ func (s calDAVExchange) confirmMovedObject(task calDAVTask, href string, source 
 	}
 	expected, err := caldav.ParseCalendar(object.raw)
 	if err != nil {
+		if retarget {
+			return fmt.Errorf("%w: the cached destination is unreadable", errCalDAVRetargetConflict)
+		}
 		return err
 	}
 	current, err := caldav.ParseCalendar(body)
 	if err != nil {
+		if retarget {
+			return fmt.Errorf("%w: the destination is unreadable", errCalDAVRetargetConflict)
+		}
 		return err
 	}
 	if caldav.Fingerprint(expected) != caldav.Fingerprint(current) {
+		if retarget {
+			return fmt.Errorf("%w: the destination changed", errCalDAVRetargetConflict)
+		}
 		return caldav.ErrConflict
+	}
+	if source == nil {
+		return nil
 	}
 	// If both copies exist, rendering incorporates the shared fields. Any
 	// remaining difference may be a foreign property that only the source has.
-	rendered, err := s.renderTask(task, source)
+	render := func(base *caldav.Component) (*caldav.Component, error) {
+		if task.gone {
+			// A trashed task has no live state to render. Neutralize the managed
+			// fields on both copies, but compare foreign properties and inline bytes.
+			return caldav.RenderTask(task.id, caldav.TaskState{}, base, s.now, caldav.AttachmentBlobs(base))
+		}
+		return s.renderTask(task, base)
+	}
+	if retarget {
+		current, err = render(current)
+		if err != nil {
+			return err
+		}
+	}
+	rendered, err := render(source)
 	if err != nil {
 		return err
 	}
 	if caldav.Fingerprint(rendered) != caldav.Fingerprint(current) {
+		if retarget {
+			return fmt.Errorf("%w: copies differ; kept both", errCalDAVRetargetConflict)
+		}
 		return errors.New("CalDAV move copies differ after merging; kept the source")
 	}
 	return nil
