@@ -200,18 +200,25 @@ def prepare(source, destination, mutate):
 
 
 def expect_refusal(native, file, message):
+    # A read-only open of a WAL store cannot rely on creating the shared-memory
+    # index beside it: macOS answers "unable to open database file" and the read
+    # never reaches the schema check. This connection therefore stays open while
+    # the reader runs: it owns the -wal/-shm pair, and every byte and row check
+    # below still sees the same store the reader opened.
     with closing(sqlite3.connect(str(file))) as db:
         before = snapshot(db)
-    before_main = digest(file)
-    before_side = sidecar_state(file)
-    refused = run([str(native), str(file)], SWIFT_TIMEOUT)
-    after_side = sidecar_state(file)
+        before_main = digest(file)
+        before_side = sidecar_state(file)
+        refused = run([str(native), str(file)], SWIFT_TIMEOUT)
+        after_main = digest(file)
+        after_side = sidecar_state(file)
+        db.rollback()  # end the read snapshot so the rows are read again
+        after = snapshot(db)
     assert refused.returncode == 1, (refused.returncode, refused.stderr)
     assert message in refused.stderr, refused.stderr
     assert refused.stdout == "", f"a refused read printed a partial row: {refused.stdout!r}"
     if before_side["-wal"] is None:
-        # A read-only open of a WAL-mode file may create an empty WAL and the
-        # shared-memory index next to it; no committed frame may appear.
+        # A copy that has no WAL of its own may gain an empty one, but no frame.
         assert after_side["-wal"] is None or after_side["-wal"]["bytes"] == 0, (
             f"the refused read wrote WAL frames: {before_side} -> {after_side}"
         )
@@ -219,9 +226,8 @@ def expect_refusal(native, file, message):
         assert after_side["-wal"] == before_side["-wal"], (
             f"the refused read changed the WAL: {before_side} -> {after_side}"
         )
-    assert digest(file) == before_main, "the refused read changed the main file"
-    with closing(sqlite3.connect(str(file))) as db:
-        assert_same(snapshot(db), before, "the refused read changed logical data")
+    assert after_main == before_main, "the refused read changed the main file"
+    assert_same(after, before, "the refused read changed logical data")
 
 
 def self_check():
