@@ -18,6 +18,14 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 		return store.OpenTask{}, nil, err
 	}
 	defer tx.Rollback()
+	task, edits, err := changeTaskCompletionTx(ctx, tx, id, op, now)
+	if err == nil && len(edits) != 0 {
+		err = tx.Commit()
+	}
+	return task, edits, err
+}
+
+func changeTaskCompletionTx(ctx context.Context, tx *sql.Tx, id, op string, now time.Time) (store.OpenTask, []taskEdit, error) {
 	undoClose := op == "undoClose"
 	reopen := op == "reopen" || undoClose
 	task, err := store.Task(ctx, tx, id)
@@ -43,9 +51,6 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 			}
 		}
 		edits, err := reopenOccurrence(ctx, tx, record, now)
-		if err == nil && len(edits) != 0 {
-			err = tx.Commit()
-		}
 		return task, edits, err
 	}
 	if !reopen && task.Repeat != nil {
@@ -69,7 +74,7 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 			if err != nil {
 				return task, nil, err
 			}
-			return task, edits, tx.Commit()
+			return task, edits, nil
 		}
 	}
 
@@ -124,7 +129,7 @@ func changeTaskCompletion(ctx context.Context, db *sql.DB, id, op string, now ti
 	if task, err = store.Task(ctx, tx, id); err != nil {
 		return task, nil, err
 	}
-	return task, edits, tx.Commit()
+	return task, edits, nil
 }
 
 func projectTaskClose(ctx context.Context, tx *sql.Tx, id string) error {

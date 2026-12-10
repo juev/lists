@@ -125,7 +125,9 @@ func RenderTask(uid string, state TaskState, base *Component, now time.Time, blo
 	if state.Fields == nil {
 		state.Fields = TaskRegisters{}
 	}
-	body, err := jsonv2.Marshal(state, jsonv2.Deterministic(true))
+	// Match Rust's ordered JSON objects inside register values as well as the
+	// register names. Both clients compare the serialized X-LISTS-STATE.
+	body, err := jsonv2.Marshal(state, jsonv2.Deterministic(true), orderedRegisterValues)
 	if err != nil {
 		return nil, err
 	}

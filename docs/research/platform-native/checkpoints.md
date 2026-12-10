@@ -144,9 +144,16 @@ builds nor the default branch should switch to the replacement before parity.
 - If an unrecognized property changes on the source after the destination
   already exists, Go reports the difference and keeps both copies. The
   test confirms that the move resumes when the copies agree.
+- `TestCalDAVForeignRepeatCompletionWithRust` checks that `COMPLETED`
+  and `CANCELLED` advance a repeating task once and keep one occurrence
+  record with the right outcome. It covers an exhausted rule, reopening
+  the last occurrence during a conditional write, and a completion
+  already recorded locally. A rejected SQLite write leaves both the
+  schedule and history intact. Rust reads the Go result, and the HTTP
+  log confirms that neither client rewrites it (C11, C13, C16, C27).
 - Calendar removal and relocation, retargeting a move after the
-  destination copy exists, foreign completions of recurring tasks,
-  incremental reports, and server integration remain open.
+  destination copy exists, incremental reports, and server integration
+  remain open.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

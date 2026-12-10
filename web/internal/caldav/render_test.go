@@ -53,3 +53,22 @@ func TestRenderTaskKeepsForeignCalendarData(t *testing.T) {
 		t.Fatalf("rendered values did not round-trip: %+v", remote)
 	}
 }
+
+func TestRenderTaskOrdersNestedRegistersLikeRust(t *testing.T) {
+	const stamp = `"000000000001-0000-aaaaaaaaaaaa"`
+	state := TaskState{Fields: TaskRegisters{
+		"undo": {json.RawMessage(`{"subtasks":{"😀":9007199254740993,"\ue000":1},"next_due":"2026-12-11"}`), json.RawMessage(stamp)},
+	}}
+	object, err := RenderTask("one", state, nil, time.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := ReadTask(object, time.UTC)
+	if remote == nil || remote.State == nil {
+		t.Fatal("missing rendered task state")
+	}
+	const want = `{"next_due":"2026-12-11","subtasks":{"` + "\ue000" + `":1,"😀":9007199254740993}}`
+	if got := string(remote.State.Fields["undo"][0]); got != want {
+		t.Fatalf("nested register serialization: %s", got)
+	}
+}

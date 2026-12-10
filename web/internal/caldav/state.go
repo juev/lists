@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"io"
 	"strings"
@@ -18,6 +19,28 @@ type TaskState struct {
 	Fields      TaskRegisters            `json:"f"`
 	Attachments map[string]TaskRegisters `json:"a,omitempty"`
 }
+
+var orderedRegisterValues = jsonv2.WithMarshalers(jsonv2.MarshalFunc(func(raw json.RawMessage) ([]byte, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' && raw[0] != '[' {
+		return raw, nil
+	}
+	if !jsontext.Value(raw).IsValid() {
+		return nil, errInvalidCalendar
+	}
+	// Decode numeric tokens without rounding them to float64, then sort
+	// object keys in Go's string order, which matches Rust's UTF-8 order.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	numbers := jsonv2.WithMarshalers(jsonv2.MarshalFunc(func(n json.Number) ([]byte, error) {
+		return []byte(n), nil
+	}))
+	return jsonv2.Marshal(value, jsonv2.Deterministic(true), numbers)
+}))
 
 func EncodeListState(fields TaskRegisters) (string, error) {
 	data, err := jsonv2.Marshal(fields, jsonv2.Deterministic(true))
