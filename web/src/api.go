@@ -566,6 +566,7 @@ type webAuthConfig struct {
 	password   string
 	secure     bool
 	trustProxy bool
+	oidc       *oidcLogin
 }
 
 func (auth webAuthConfig) clientAddress(r *http.Request) string {
@@ -608,6 +609,27 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 	}
 	ledger := newAttemptLedger(loginLimit, loginClients, loginWindow)
 	expected := sha256.Sum256([]byte(auth.password))
+
+	openSession := func(passwordClient *string) *http.Cookie {
+		var secret [32]byte
+		rand.Read(secret[:])
+		token := hex.EncodeToString(secret[:])
+		mu.Lock()
+		if passwordClient != nil {
+			ledger.clear(*passwordClient)
+		}
+		now := time.Now()
+		for key, until := range sessions {
+			if !now.Before(until) {
+				delete(sessions, key)
+				delete(history, key)
+			}
+		}
+		sessions[token] = now.Add(sessionTTL)
+		mu.Unlock()
+		return &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
+			Secure: auth.secure, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)}
+	}
 
 	// noteAttempt counts a failed sign-in, as R134 does. The same ledger
 	// counts a wrong API token, so five bad tokens also refuse a password from
@@ -655,8 +677,11 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 	}
 
 	routes.HandleFunc("GET /auth/methods", func(w http.ResponseWriter, _ *http.Request) {
-		apiJSON(w, 200, map[string]bool{"password": auth.password != "", "oidc": false})
+		apiJSON(w, 200, map[string]bool{"password": auth.password != "", "oidc": auth.oidc != nil})
 	})
+	if auth.oidc != nil {
+		auth.oidc.registerRoutes(routes, auth.secure, func() *http.Cookie { return openSession(nil) })
+	}
 	routes.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		if r.ContentLength > loginMaxBody {
 			apiError(w, 413, "too large")
@@ -689,25 +714,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthCon
 			apiError(w, 401, "wrong password")
 			return
 		}
-		var secret [32]byte
-		if _, err := rand.Read(secret[:]); err != nil {
-			apiError(w, 500, "could not create session")
-			return
-		}
-		token := hex.EncodeToString(secret[:])
-		mu.Lock()
-		ledger.clear(client)
-		now := time.Now()
-		for key, until := range sessions {
-			if !now.Before(until) {
-				delete(sessions, key)
-				delete(history, key)
-			}
-		}
-		sessions[token] = now.Add(sessionTTL)
-		mu.Unlock()
-		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
-			Secure: auth.secure, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
+		http.SetCookie(w, openSession(&client))
 		apiJSON(w, 200, map[string]bool{"ok": true})
 	})
 	routes.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

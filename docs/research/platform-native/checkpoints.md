@@ -5,6 +5,27 @@ ledger records evidence, not completion of the issue. The replacement remains
 in [draft #509](https://github.com/juev/lists/pull/509). Neither the shipping
 builds nor the default branch should switch to the replacement before parity.
 
+## Swift title collation and Go sign-in
+
+- [macOS arm64 run 48560155558](https://github.com/juev/lists/actions/runs/48560155558/job/149200002288)
+  rebuilt the ICU4C title probe from tree `e89c34c1f85ad523bdc46882025ad8ca2912a518`
+  on draft `55765de`. Both ID orders and all 3,160 pair signs matched the
+  locked Rust oracle on 80 titles. The static link, package, no-file fallback,
+  Han ordering and UTF-8 length controls passed. The probe embedded 33,156,544
+  bytes of ICU data. This run covers the test corpus on macOS 15; it did not
+  run on macOS 14 or measure a shipping app with reduced collation data.
+- Go `7297145` honors `LISTS_TRUST_PROXY=1` for the shared password and bearer
+  failure counter. Real Go and Rust processes passed the same cases for the
+  last forwarded address, disabled trust, and absent or empty forwarded
+  addresses.
+- The Go candidate reuses the OIDC provider and token verification work from
+  `eede43c` (#505). `TestStandaloneOIDCSignIn` uses a local signed provider
+  and the compiled Go server. Unlike the Rust server, Go requires a signed
+  ID token, explicit verification for email allowlist entries, and exact
+  case for a subject allowlist entry. Use the provider's exact subject if it
+  does not send an `email_verified` claim. No hosted provider or reverse
+  proxy was exercised. The Go server still binds only to loopback.
+
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 
 - The draft head, remote source ref and local source commit all matched. The

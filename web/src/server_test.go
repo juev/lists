@@ -21,7 +21,7 @@ func TestPasswordServerStartsWithExistingStore(t *testing.T) {
 	done := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	go func() { done <- servePasswordWeb(ctx, listener, dir, webAuthConfig{password: "fixture-only"}) }()
+	go func() { done <- serveWeb(ctx, listener, dir, webAuthConfig{password: "fixture-only"}) }()
 	base := "http://" + listener.Addr().String()
 	client := http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
