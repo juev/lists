@@ -60,7 +60,8 @@ class NativeStoreTest {
             it.execSQL("UPDATE meta SET value='999' WHERE key='schema_version'")
         }
         val wrongSchema = runCatching { store.rename(id, "Wrong schema", 1uL) }.exceptionOrNull()
-        assertEquals("unsupported data schema", wrongSchema?.message)
+        assertTrue(wrongSchema?.message?.startsWith("unsupported data schema") == true)
+        assertTrue(wrongSchema?.message?.contains("schema_version=999") == true)
         assertEquals(changed, readRegister(file, id))
     }
 
