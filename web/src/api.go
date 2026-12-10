@@ -562,18 +562,39 @@ func (l *attemptLedger) clear(client string) {
 	delete(l.entries, client)
 }
 
+type webAuthConfig struct {
+	password   string
+	secure     bool
+	trustProxy bool
+}
+
+func (auth webAuthConfig) clientAddress(r *http.Request) string {
+	if auth.trustProxy {
+		values := r.Header.Values("X-Forwarded-For")
+		if len(values) != 0 {
+			// The trusted proxy appends its address entry to the end of the field.
+			last := values[len(values)-1]
+			if address := strings.TrimSpace(last[strings.LastIndexByte(last, ',')+1:]); address != "" {
+				return address
+			}
+		}
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return host
+}
+
 func webRoutes(version string, db *sql.DB, dir, password string, secure bool, limits store.Limits) http.Handler {
 	tokens, tokenErr := openAPITokens(dir)
 	if tokenErr != nil {
 		log.Printf("lists-web: %v", tokenErr)
 	}
-	return webRoutesWithTokens(version, db, dir, password, secure, limits, tokens, tokenErr)
+	return webRoutesWithTokens(version, db, dir, webAuthConfig{password: password, secure: secure}, limits, tokens, tokenErr)
 }
 
 // webRoutesWithTokens is webRoutes with the token list already opened, so the
 // standalone server can refuse a malformed api-tokens.json before it starts
 // serving and a test can hold the same list while a request is in flight.
-func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secure bool, limits store.Limits, tokens *tokenStore, tokenErr error) http.Handler {
+func webRoutesWithTokens(version string, db *sql.DB, dir string, auth webAuthConfig, limits store.Limits, tokens *tokenStore, tokenErr error) http.Handler {
 	routes := publicRoutes(version)
 	var mu sync.Mutex
 	sessions := make(map[string]time.Time)
@@ -586,7 +607,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secur
 		history[session] = append(stack, edits)
 	}
 	ledger := newAttemptLedger(loginLimit, loginClients, loginWindow)
-	expected := sha256.Sum256([]byte(password))
+	expected := sha256.Sum256([]byte(auth.password))
 
 	// noteAttempt counts a failed sign-in, as R134 does. The same ledger
 	// counts a wrong API token, so five bad tokens also refuse a password from
@@ -634,14 +655,14 @@ func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secur
 	}
 
 	routes.HandleFunc("GET /auth/methods", func(w http.ResponseWriter, _ *http.Request) {
-		apiJSON(w, 200, map[string]bool{"password": password != "", "oidc": false})
+		apiJSON(w, 200, map[string]bool{"password": auth.password != "", "oidc": false})
 	})
 	routes.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		if r.ContentLength > loginMaxBody {
 			apiError(w, 413, "too large")
 			return
 		}
-		client, _, _ := net.SplitHostPort(r.RemoteAddr)
+		client := auth.clientAddress(r)
 		if wait := noteAttempt(client); wait != 0 {
 			setRetryAfter(w, wait)
 			apiError(w, 429, "too many failed logins")
@@ -659,7 +680,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secur
 		}
 		var fields map[string]json.RawMessage
 		var given string
-		if password == "" || json.Unmarshal(body, &fields) != nil || json.Unmarshal(fields["password"], &given) != nil {
+		if auth.password == "" || json.Unmarshal(body, &fields) != nil || json.Unmarshal(fields["password"], &given) != nil {
 			apiError(w, 401, "wrong password")
 			return
 		}
@@ -686,7 +707,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secur
 		sessions[token] = now.Add(sessionTTL)
 		mu.Unlock()
 		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
-			Secure: secure, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
+			Secure: auth.secure, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
 		apiJSON(w, 200, map[string]bool{"ok": true})
 	})
 	routes.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -706,7 +727,7 @@ func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secur
 				apiError(w, 503, "token store unavailable")
 				return
 			}
-			client, _, _ := net.SplitHostPort(r.RemoteAddr)
+			client := auth.clientAddress(r)
 			// R152: unlike a password, a valid token is not counted in
 			// advance; only a failed lookup is a failed sign-in attempt.
 			if wait, tooMany := refused(client); tooMany {

@@ -58,10 +58,10 @@ func attachmentLimitFromEnvironment(name string, fallback uint64) uint64 {
 	return megabytes * attachmentLimitMiB
 }
 
-func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password string, secure bool) error {
+func servePasswordWeb(ctx context.Context, listener net.Listener, dir string, auth webAuthConfig) error {
 	defer listener.Close()
 	addr, ok := listener.Addr().(*net.TCPAddr)
-	if !ok || !addr.IP.IsLoopback() || password == "" {
+	if !ok || !addr.IP.IsLoopback() || auth.password == "" {
 		return errors.New("the Go port currently requires a loopback listener and LISTS_WEB_PASSWORD")
 	}
 	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -86,7 +86,7 @@ func servePasswordWeb(ctx context.Context, listener net.Listener, dir, password 
 	if err := store.SetAttachmentLimits(openCtx, db, limits); err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: webRoutesWithTokens("development", db, dir, password, secure, limits, tokens, nil), ReadHeaderTimeout: 5 * time.Second,
+	srv := &http.Server{Handler: webRoutesWithTokens("development", db, dir, auth, limits, tokens, nil), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: serverReadTimeout, WriteTimeout: serverWriteTimeout, IdleTimeout: serverIdleTimeout}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
@@ -112,8 +112,8 @@ func main() {
 	if sync := os.Getenv("LISTS_SYNC"); sync != "" && sync != "off" {
 		log.Fatal("lists-web: Go sync is not available; LISTS_SYNC must be off")
 	}
-	if os.Getenv("LISTS_OIDC_ISSUER") != "" || os.Getenv("LISTS_TRUST_PROXY") == "1" {
-		log.Fatal("lists-web: Go OIDC and trusted-proxy mode are not available")
+	if os.Getenv("LISTS_OIDC_ISSUER") != "" {
+		log.Fatal("lists-web: Go OIDC is not available")
 	}
 	dir := os.Getenv("LISTS_WEB_DATA")
 	if dir == "" {
@@ -125,8 +125,12 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := servePasswordWeb(ctx, listener, dir, os.Getenv("LISTS_WEB_PASSWORD"),
-		strings.HasPrefix(strings.ToLower(os.Getenv("LISTS_WEB_URL")), "https://")); err != nil {
+	auth := webAuthConfig{
+		password:   os.Getenv("LISTS_WEB_PASSWORD"),
+		secure:     strings.HasPrefix(strings.ToLower(os.Getenv("LISTS_WEB_URL")), "https://"),
+		trustProxy: os.Getenv("LISTS_TRUST_PROXY") == "1",
+	}
+	if err := servePasswordWeb(ctx, listener, dir, auth); err != nil {
 		log.Fatalf("lists-web: %v", err)
 	}
 }

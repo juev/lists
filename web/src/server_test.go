@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -18,7 +21,7 @@ func TestPasswordServerStartsWithExistingStore(t *testing.T) {
 	done := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	go func() { done <- servePasswordWeb(ctx, listener, dir, "fixture-only", false) }()
+	go func() { done <- servePasswordWeb(ctx, listener, dir, webAuthConfig{password: "fixture-only"}) }()
 	base := "http://" + listener.Addr().String()
 	client := http.Client{Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
@@ -37,5 +40,70 @@ func TestPasswordServerStartsWithExistingStore(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// R134/R152: passwords and tokens share the same per-client failure count.
+// Run both executables so the environment flag is tested through main.
+func TestStandaloneTrustedProxyMatchesRust(t *testing.T) {
+	rust := os.Getenv("LISTS_RUST_WEB")
+	if rust == "" {
+		t.Skip("set LISTS_RUST_WEB to the baseline lists-web executable")
+	}
+	db, _, fixture, _ := taskStore(t)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	goWeb := buildStandaloneGoWeb(t)
+	for _, server := range []struct{ name, binary string }{{"rust", rust}, {"go", goWeb}} {
+		t.Run(server.name, func(t *testing.T) {
+			for _, trust := range []string{"0", "1"} {
+				t.Run("trust="+trust, func(t *testing.T) {
+					process := startWebProcess(t, server.binary, copyFixture(t, fixture), map[string]string{"LISTS_TRUST_PROXY": trust})
+					client := handoffLoopbackClient(5 * time.Second)
+					defer client.CloseIdleConnections()
+					request := func(method, path, body, bearer, forwarded string, status int) {
+						t.Helper()
+						req, err := http.NewRequestWithContext(t.Context(), method, process.base+path, strings.NewReader(body))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if forwarded != "" {
+							req.Header.Set("X-Forwarded-For", forwarded)
+						}
+						if bearer != "" {
+							req.Header.Set("Authorization", "Bearer "+bearer)
+						}
+						res, err := client.Do(req)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer res.Body.Close()
+						if _, err := io.Copy(io.Discard, res.Body); err != nil {
+							t.Fatal(err)
+						}
+						if res.StatusCode != status || (status == 429 && res.Header.Get("Retry-After") == "") {
+							t.Fatalf("%s %s via %q: HTTP %d, want %d (with Retry-After for 429)", method, path, forwarded, res.StatusCode, status)
+						}
+					}
+					const password = `{"password":"fixture-only"}`
+					const limited = "203.0.113.1, 2001:db8::1"
+					for range 4 {
+						request("POST", "/api/login", `{"password":"wrong"}`, "", limited, 401)
+					}
+					request("GET", "/api/overview", "", "fixture-unknown", "203.0.113.2, 2001:db8::1", 401)
+					request("POST", "/api/login", password, "", limited, 429)
+					request("GET", "/api/overview", "", "fixture-unknown", limited, 429)
+
+					other := 429
+					if trust == "1" {
+						other = 200
+					}
+					request("POST", "/api/login", password, "", "203.0.113.1, 2001:db8::2", other)
+					request("POST", "/api/login", password, "", "", other)
+					request("POST", "/api/login", password, "", limited+", ", other)
+				})
+			}
+		})
 	}
 }
