@@ -162,7 +162,7 @@ const RU = {
   "Clear…": "Очистить…", "Older than a month": "Старше месяца", "Older than a year": "Старше года", "Everything": "Всё",
   "Delete completed tasks older than a month for good?": "Удалить навсегда выполненное старше месяца?", "Delete completed tasks older than a year for good?": "Удалить навсегда выполненное старше года?",
   "Delete all completed tasks for good?": "Удалить навсегда всё выполненное?",
-  "Password": "Пароль", "Sign in": "Войти", "Wrong password": "Неверный пароль", "Sign out": "Выйти", "All done for today": "На сегодня всё",
+  "Password": "Пароль", "Sign in": "Войти", "Signing in…": "Вход…", "Wrong password": "Неверный пароль", "Sign out": "Выйти", "All done for today": "На сегодня всё",
   "No tasks": "Задач нет", "Nothing found": "Ничего не найдено", "Synced": "Синхронизировано", "Sync failed": "Синхронизация не удалась",
   "waiting": "ожидает отправки", "Deleted": "Удалено", "Undo": "Отменить", "Created": "Создано", "Task completed": "Выполнено", "Moved to the next occurrence": "Перенесено на следующий повтор",
   "not downloaded yet": "ещё не загружено", "downloading…": "загружается…", "could not download, try later": "не удалось загрузить, попробуйте позже", "Attachments waiting to sync": "Вложения ждут синхронизации", "Download": "Скачать", "Close": "Закрыть", "from": "с", "Delete list": "Удалить список", "Delete this list and move its tasks to the trash?": "Удалить список и отправить его задачи в корзину?",
@@ -206,7 +206,7 @@ const ZH = {
   "After a number of repeats": "重复指定次数后", "On a date": "在指定日期", "first": "第1个", "second": "第2个", "third": "第3个", "fourth": "第4个", "fifth": "第5个",
   "last": "最后一个", "Tag": "标签", "Subtask": "子任务", "Attach file": "附加文件", "Move to": "移到", "Duplicate": "复制", "Delete": "删除",
   "Restore": "恢复", "Empty Trash": "清空回收站", "Delete everything in the trash for good?": "要永久删除回收站中的所有内容吗？", "Clear…": "清除…", "Older than a month": "超过一个月", "Older than a year": "超过一年", "Everything": "全部",
-  "Delete completed tasks older than a month for good?": "要永久删除一个月前已完成的任务吗？", "Delete completed tasks older than a year for good?": "要永久删除一年前已完成的任务吗？", "Delete all completed tasks for good?": "要永久删除所有已完成的任务吗？", "Password": "密码", "Sign in": "登录", "Wrong password": "密码错误", "Sign out": "退出登录",
+  "Delete completed tasks older than a month for good?": "要永久删除一个月前已完成的任务吗？", "Delete completed tasks older than a year for good?": "要永久删除一年前已完成的任务吗？", "Delete all completed tasks for good?": "要永久删除所有已完成的任务吗？", "Password": "密码", "Sign in": "登录", "Signing in…": "正在登录…", "Wrong password": "密码错误", "Sign out": "退出登录",
   "All done for today": "今天的都完成了", "No tasks": "没有任务", "Nothing found": "没有找到结果", "Synced": "已同步", "Sync failed": "同步失败", "waiting": "项等待上传", "Deleted": "已删除",
   "Undo": "撤销", "Created": "已创建", "Task completed": "任务已完成", "Moved to the next occurrence": "已移到下一次", "not downloaded yet": "尚未下载", "downloading…": "正在下载…", "could not download, try later": "下载失败，请稍后再试",
   "Attachments waiting to sync": "等待同步的附件", "Download": "下载", "Close": "关闭", "from": "从", "Delete list": "删除清单", "Delete this list and move its tasks to the trash?": "要删除此清单并把其中的任务移到回收站吗？", "Sort": "排序",
@@ -250,13 +250,24 @@ const $ = (tag, props = {}, ...kids) => {
 
 // An image or a PDF over the page (R56). The file comes from `/api/file` with `view`,
 // which answers in place only for the types the server allows.
+// R150: the overlay is drawn beside #root, so a session transition has to close
+// it explicitly; otherwise it would stay over the page of the session that follows.
+let closePreviewOverlay = null;
+function closePreview() {
+  if (!closePreviewOverlay) return;
+  const close = closePreviewOverlay;
+  closePreviewOverlay = null;
+  close();
+}
 function preview(a, href) {
-  const close = () => { box.remove(); document.removeEventListener("keydown", key); };
+  closePreview();
+  const close = () => { box.remove(); document.removeEventListener("keydown", key); closePreviewOverlay = null; };
   const key = e => { if (e.key === "Escape") close(); };
   const body = a.preview === "image" ? $("img", { src: href + "&view=1", alt: a.name }) : $("iframe", { src: href + "&view=1", title: a.name });
   const box = $("div", { id: "viewer", role: "dialog", "aria-label": a.name, onclick: e => { if (e.target === box || e.target.className === "body") close(); } },
     $("div", { class: "bar" }, $("span", { class: "name" }, a.name), $("a", { href }, t("Download")), $("button", { onclick: close }, t("Close"))),
     $("div", { class: "body" }, body));
+  closePreviewOverlay = close;
   document.addEventListener("keydown", key);
   document.body.append(box);
 }
@@ -264,22 +275,43 @@ function preview(a, href) {
 // or why it did not come, and the next click tries again.
 const waitingNote = a => {
   const s = state.fetching[a.id];
-  return !s ? $("span", {}, t("not downloaded yet")) : s === true ? $("span", {}, t("downloading…"))
-    : $("span", { class: "bad", title: s }, t("could not download, try later"));
+  return !s ? $("span", {}, t("not downloaded yet")) : s.loading ? $("span", {}, t("downloading…"))
+    : $("span", { class: "bad", title: s.error }, t("could not download, try later"));
 };
 async function fetchFile(task, a, href) {
-  if (state.fetching[a.id] === true) return;
-  state.fetching[a.id] = true; render();
+  // A pending sign-out, the sign-in page or the gap before a fresh view has no
+  // attachment action: a stale control must not dispatch a request under it.
+  if (!sessionLive()) return;
+  // The marker belongs to the request that set it, not to the attachment id
+  // alone: a reply from an older session must not clear a newer request for
+  // the same attachment. A marker from a session that has ended is stale and
+  // is replaced instead of blocking the new session.
+  const pending = state.fetching[a.id];
+  if (pending && pending.session === state.sessionEpoch && pending.loading) return;
+  const session = state.sessionEpoch;
+  const request = { session, loading: true, error: "" };
+  state.fetching[a.id] = request;
+  const live = () => effectLive(session, null) && state.fetching[a.id] === request;
+  render();
   try {
     const res = await fetch(href);
+    if (!live()) return;
     if (res.status === 401) { delete state.fetching[a.id]; showLogin(); return; }
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
     // The content is on the server now; the page opens it the way it opens any other file.
     if (res.body) res.body.cancel().catch(() => {});
-    delete state.fetching[a.id];
     await load();
+    // load() drops a reply from an older session; the opening follows the same rule.
+    if (!live()) return;
+    delete state.fetching[a.id];
+    render();
     if (a.preview) preview(a, href); else location.assign(href);
-  } catch (e) { state.fetching[a.id] = e.message || "error"; render(); }
+  } catch (e) {
+    if (!live()) return;
+    request.loading = false;
+    request.error = e.message || "error";
+    render();
+  }
 }
 // The look of the page (R61) belongs to this browser: `light` or `dark` in `localStorage`, nothing for the system's.
 const look = () => { try { const v = localStorage.getItem("appearance"); return v === "light" || v === "dark" ? v : "system"; } catch { return "system"; } };
@@ -289,27 +321,132 @@ function setLook(v) {
   c.toggle("light", v === "light"); c.toggle("dark", v === "dark");
 }
 // `sel` is the set of selected tasks while the selection mode is open (R118), and null otherwise.
-const state = { fetching: {}, repeatEdit: null, filterEdit: null, notifyEdit: false, push: null, tokensEdit: false, tokens: null, newToken: null, exportEdit: false, scope: "today", search: "", overview: null, tasks: [], open: new Set(), details: {}, drawer: false, typing: false, sel: null, more: false };
+const state = { fetching: {}, repeatEdit: null, filterEdit: null, notifyEdit: false, notifyEpoch: 0, push: null, tokensEdit: false, tokens: null, newToken: null, tokenEpoch: 0, tokensView: "", sessionEpoch: 0, signingOut: false, login: false, sessionReady: false, exportEdit: false, scope: "today", search: "", overview: null, tasks: [], open: new Set(), details: {}, drawer: false, typing: false, sel: null, more: false };
+// R150: the token dialog and its one-time secret are transient. Leaving the
+// dialog, changing the view, signing out or a 401 drops both, so another
+// session in the same tab cannot see a token that was already shown. The counter
+// makes every dialog opening its own generation: a reply that arrives after the
+// dialog was closed or reopened is for the old generation and is dropped.
+function clearTokenDialog() {
+  state.tokenEpoch++;
+  state.tokensView = "";
+  const shown = document.getElementById("new-token");
+  if (shown) shown.remove();
+  Object.assign(state, { tokensEdit: false, tokens: null, newToken: null });
+}
+// R147/R150: the notifications panel belongs to an active authenticated page.
+// A page or session transition closes it synchronously and moves on to a new
+// generation, so its controls cannot act into the transition and a save or
+// disable that already started is dropped at its next guard.
+function closeNotify() {
+  state.notifyEpoch++;
+  state.notifyEdit = false;
+  state.push = null;
+}
+// R150: a reply to a token-dialog request belongs to the dialog that sent it.
+// The generation changes whenever the dialog closes, so a reply from an older
+// dialog is dropped before it can show a secret.
+function tokenReplyLive(epoch) {
+  return state.tokensEdit && state.tokenEpoch === epoch;
+}
+// R147: a notifications-settings read belongs to one concrete opening of the
+// panel. Every opening takes a new generation, so a reply of a panel that was
+// closed and opened again in the same session is dropped as well.
+function notifyReplyLive(epoch) {
+  return state.notifyEdit && state.notifyEpoch === epoch;
+}
+// R149/R150: an asynchronous step may touch the page only while the session
+// (and, for a token-dialog or notifications-panel request, the generation of
+// that dialog or opening) that started it is still the current one. One check
+// is used for every late effect, so a stale reply cannot show a secret, a
+// failure toast or the sign-in page over a newer session.
+function effectLive(session, dialogEpoch, notifyEpoch = null) {
+  return session === state.sessionEpoch && (dialogEpoch === null || tokenReplyLive(dialogEpoch)) && (notifyEpoch === null || notifyReplyLive(notifyEpoch));
+}
+// R150: the person may act in the page only between a successful sign-in and the
+// start of the next transition, and only once that session's own view has loaded.
+// The sign-in page, a pending sign-out and the gap after a successful sign-in
+// have no usable authenticated view, so global shortcuts, actions and an Undo
+// button must do nothing there. Readiness is the fresh view of this session,
+// never the overview of the one that ended.
+function sessionLive() {
+  return !state.login && !state.signingOut && state.sessionReady;
+}
+// R150: the preview overlay and the toast sit beside #root. Both belong to the
+// session that opened them, so one session transition takes them with it and the
+// sign-in page never inherits a dialog or an Undo of the session that ended.
+function dropSessionUI() {
+  closePreview();
+  clearToast();
+}
+// A session transition drops every attachment request of the ending session:
+// its replies can no longer touch the page, and its "downloading" marker must
+// not block the same attachment in the session that follows.
+function beginSession() {
+  state.sessionEpoch++;
+  state.fetching = {};
+  dropSessionUI();
+}
+// R150: one place for a change of view. Leaving the view closes the token
+// dialog and removes its secret synchronously, before the caller awaits
+// anything, and the new generation drops replies for the old view.
+function changeView(scope, search = "") {
+  clearTokenDialog();
+  state.scope = scope;
+  state.search = search;
+}
+// R150: one place for opening a side panel. A panel replaces the token dialog,
+// so the dialog and its secret are dropped synchronously as well.
+function openPanel(panel) {
+  clearTokenDialog();
+  Object.assign(state, { notifyEdit: false, tokensEdit: false, filterEdit: null, exportEdit: false, drawer: false, sel: null }, panel);
+}
 const root = document.getElementById("root");
 
 // R135: the server takes today and the time of day from the zone of the browser, in minutes east of UTC.
 // R149: no answer, or a proxy that has no server behind it, is an error with `offline` set.
-async function api(path, options = {}) {
-  const unreachable = () => { toast(t("The server cannot be reached.")); return Object.assign(new Error("offline"), { offline: true }); };
+async function api(path, options = {}, dialogEpoch = null, notifyEpoch = null) {
+  const session = state.sessionEpoch;
+  const live = () => effectLive(session, dialogEpoch, notifyEpoch);
+  const unreachable = () => {
+    if (live()) toast(t("The server cannot be reached."));
+    return Object.assign(new Error("offline"), { offline: true, session });
+  };
   let res;
   try { res = await fetch(path, { ...options, headers: { ...options.headers, "X-Lists-Zone": String(-new Date().getTimezoneOffset()) } }); } catch { throw unreachable(); }
   if ([502, 503, 504].includes(res.status) && !(res.headers.get("Content-Type") || "").includes("json")) throw unreachable();
-  if (res.status === 401) { showLogin(); throw new Error("login"); }
+  if (res.status === 401) {
+    // A 401 ends the session of the UI that sent the request. A late reply from
+    // a token dialog that has since closed or reopened, or from a sign-out that
+    // is already under way, belongs to that older UI: it is reported to its
+    // caller but must not replace the page with the sign-in form.
+    if (live()) showLogin();
+    throw new Error("login");
+  }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) { toast(data.error || res.statusText); throw new Error(data.error); }
+  if (!res.ok) { if (live()) toast(data.error || res.statusText); throw new Error(data.error); }
   return data;
 }
 const call = (op, args = {}) => api("/api/call", { method: "POST", headers: { "Content-Type": "application/json", "X-Lists": "1" }, body: JSON.stringify({ op, ...args }) });
 
 let toastTimer;
-function toast(text, undo) {
+function clearToast() {
+  clearTimeout(toastTimer);
   const el = document.getElementById("toast");
-  el.replaceChildren(text, undo ? $("button", { class: "link", style: "margin-left:12px;color:inherit;text-decoration:underline", onclick: () => { el.style.display = "none"; undo(); } }, t("Undo")) : "");
+  if (!el) return;
+  el.replaceChildren();
+  el.style.display = "none";
+}
+function toast(text, undo, session = state.sessionEpoch) {
+  // R150: a reply of an ended session must not present a toast, and an Undo
+  // belongs both to the session that showed it and to the transition that is
+  // still current. While the sign-in page is up, a sign-out is pending or the
+  // fresh view is not loaded, the button is not offered; a click after any
+  // newer transition does nothing.
+  if (!effectLive(session, null)) return;
+  const el = document.getElementById("toast");
+  const action = undo && sessionLive() ? () => { if (!effectLive(session, null) || !sessionLive()) return; el.style.display = "none"; undo(); } : null;
+  el.replaceChildren(text, action ? $("button", { class: "link", style: "margin-left:12px;color:inherit;text-decoration:underline", onclick: action }, t("Undo")) : "");
   el.style.display = "block";
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (el.style.display = "none"), 4000);
@@ -363,8 +500,23 @@ const readOnly = () => state.search || ["completed", "wontdo", "trash"].includes
 
 let keptTimer;
 async function load() {
+  // While the sign-in page is up there is no session to load for, and a pending
+  // sign-out owns the transition; a timer or a reply of the page that ended must
+  // not start requests or paint it again.
+  if (state.login || state.signingOut) return;
+  // R150: a view change closes the token dialog synchronously, before the
+  // first await, so a secret already on screen is gone even if the request
+  // that follows is slow or fails. The counter then makes the reply to the
+  // old view unable to put it back.
+  if (state.tokensEdit && state.scope + "\u0000" + state.search !== state.tokensView) clearTokenDialog();
+  // A load belongs to the session that started it. If the session is replaced
+  // while the requests are in flight, its answers are for the old page and
+  // must not be applied to the new one.
+  const session = state.sessionEpoch;
+  const live = () => effectLive(session, null);
   const scope = state.search ? "search:" + state.search : state.scope;
   const [overview, tasks] = await Promise.all([api("/api/overview"), api("/api/tasks?scope=" + encodeURIComponent(scope))]);
+  if (!live()) return;
   state.overview = overview; state.tasks = tasks;
   // R118: a task that left the view drops out of the selection.
   if (state.sel) state.sel = new Set(tasks.filter(x => state.sel.has(x.id)).map(x => x.id));
@@ -373,8 +525,17 @@ async function load() {
   if (overview.keptFor != null) keptTimer = setTimeout(() => { if (!state.typing) load().catch(() => {}); }, overview.keptFor * 1000);
   writeHash();
   await Promise.all([...state.open].map(async id => {
-    try { state.details[id] = await api("/api/task?id=" + encodeURIComponent(id)); } catch { state.open.delete(id); delete state.details[id]; }
+    try {
+      const detail = await api("/api/task?id=" + encodeURIComponent(id));
+      if (live()) state.details[id] = detail;
+    } catch {
+      if (live()) { state.open.delete(id); delete state.details[id]; }
+    }
   }));
+  if (!live()) return;
+  // The session's own view is now fresh: only from here may its authenticated
+  // actions run. The overview of the session that ended is never the signal.
+  state.sessionReady = true;
   render();
 }
 // R131: what changes a task can be taken back; the bar comes after every such action but an edit of a text.
@@ -383,15 +544,21 @@ const UNDONE = new Set(["quickAdd", "addSubtask", "duplicate", "setStart", "setD
 const CREATED = new Set(["quickAdd", "addSubtask", "duplicate"]);
 const undo = () => call("undo").then(load);
 const act = async (op, args, note) => {
+  // An action is dispatched only by a live session with its fresh view.
+  if (!sessionLive()) return;
+  const session = state.sessionEpoch;
   await call(op, args);
-  if (UNDONE.has(op)) toast(note || t(CREATED.has(op) ? "Created" : "Changed"), undo);
+  // R150: an action that lost its session must not toast or load the page that
+  // followed; its Undo would otherwise outlive the page that owns it.
+  if (!effectLive(session, null)) return;
+  if (UNDONE.has(op)) toast(note || t(CREATED.has(op) ? "Created" : "Changed"), undo, session);
   else if (note) toast(note);
   await load();
 };
 // R131: Ctrl+Z or ⌘Z takes the last action back, unless a field has the keyboard and its own undo.
 document.addEventListener("keydown", e => {
   const field = e.target.closest && e.target.closest("input, textarea, select, [contenteditable]");
-  if (e.code === "KeyZ" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !field && state.overview) {
+  if (e.code === "KeyZ" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !field && sessionLive()) {
     e.preventDefault();
     undo();
   }
@@ -463,10 +630,15 @@ function destinations(refused = () => false) {
 function selectionBar() {
   const chosen = state.tasks.filter(x => state.sel.has(x.id)), none = !chosen.length;
   const run = async (action, value, done) => {
+    if (!sessionLive()) return;
+    const session = state.sessionEpoch;
     const r = await call("batch", { action, value, ids: chosen.map(x => x.id) });
+    // The reply belongs to the selection it was sent for: a newer transition
+    // owns the page, so it must not clear the new selection or show Undo.
+    if (!effectLive(session, null)) return;
     state.sel = null; state.more = false;
     // One bar for the whole action; nothing to say when no task was changed.
-    if (r.changed) toast(`${t(done)}: ${r.changed}`, undo);
+    if (r.changed) toast(`${t(done)}: ${r.changed}`, undo, session);
     await load();
   };
   const button = (name, action, done, cls = "") => $("button", { class: "link " + cls, disabled: none, onclick: () => run(action, null, done) }, t(name));
@@ -636,8 +808,20 @@ function editor(d) {
     // What a drop onto a project passes over is not offered (R123).
     destinations(p => x.project || x.subtasks > 0 || x.parent === p.id || x.id === p.id));
   const file = $("input", { type: "file", multiple: true, style: "display:none", onchange: async e => {
-    for (const f of e.target.files) await api(`/api/upload?task=${encodeURIComponent(id)}&name=${encodeURIComponent(f.name)}`, { method: "POST", headers: { "X-Lists": "1" }, body: f });
-    toast(t("Changed"), undo);
+    // R150: the whole multiple-file upload is one operation of one live session.
+    // A pending sign-out, or the gap before a fresh view, dispatches nothing; if
+    // the session ends between two files, the rest is not sent under the next
+    // one and the ended batch offers no Undo.
+    if (!sessionLive()) return;
+    const session = state.sessionEpoch;
+    try {
+      for (const f of e.target.files) {
+        if (!effectLive(session, null)) return;
+        await api(`/api/upload?task=${encodeURIComponent(id)}&name=${encodeURIComponent(f.name)}`, { method: "POST", headers: { "X-Lists": "1" }, body: f });
+      }
+    } catch { return; }
+    if (!effectLive(session, null)) return;
+    toast(t("Changed"), undo, session);
     load();
   } });
   const sub = $("input", { type: "text", placeholder: t("Subtask"), onkeydown: e => { if (e.key === "Enter" && e.target.value.trim()) act("addSubtask", { parent: id, title: e.target.value.trim() }); } });
@@ -652,7 +836,8 @@ function editor(d) {
       d.attachments.map(a => {
         const href = `/api/file?task=${encodeURIComponent(id)}&id=${encodeURIComponent(a.id)}`;
         // The server names what may be shown in place (R56); the rest is a plain download.
-        const show = a.present && a.preview ? e => { e.preventDefault(); preview(a, href); } : null;
+        // A stale control of an ended session must not open a viewer over the next page.
+        const show = a.present && a.preview ? e => { e.preventDefault(); if (sessionLive()) preview(a, href); } : null;
         return $("div", { class: "meta file" },
           show && a.preview === "image" ? $("img", { class: "thumb", src: href + "&view=1", alt: "", loading: "lazy", onclick: show }) : null,
           $("a", { class: "link", href, onclick: a.present ? show : e => { e.preventDefault(); fetchFile(id, a, href); } }, a.name),
@@ -660,7 +845,7 @@ function editor(d) {
           $("button", { class: "link danger", onclick: () => act("removeAttachment", { id: a.id }) }, "×"));
       }),
       $("div", { class: "chips" },
-        $("button", { class: "link", onclick: () => file.click() }, t("Attach file")), file, $("span", { class: "chip" }, move),
+        $("button", { class: "link", onclick: () => { if (sessionLive()) file.click(); } }, t("Attach file")), file, $("span", { class: "chip" }, move),
         $("button", { class: "link", onclick: () => act("duplicate", { id }) }, t("Duplicate")),
         x.done ? null : $("button", { class: "link", onclick: () => wontDo(x) }, t("Won't do")),
         // A project that has tasks stays a project (R32): as subtasks they would lose their fields.
@@ -740,7 +925,7 @@ function icon(name) {
 }
 
 function nav(scope, label, count, opts = {}) {
-  return $("button", { class: "nav" + (state.scope === scope && !state.search ? " on" : ""), onclick: () => { state.scope = scope; state.search = ""; state.open.clear(); state.drawer = false; state.sel = null; state.notifyEdit = false; state.tokensEdit = false; state.exportEdit = false; load(); } },
+  return $("button", { class: "nav" + (state.scope === scope && !state.search ? " on" : ""), onclick: () => { changeView(scope, ""); state.open.clear(); state.drawer = false; state.sel = null; state.notifyEdit = false; state.exportEdit = false; load(); } },
     opts.icon ? icon(opts.icon) : null,
     opts.color !== undefined ? $("span", { class: "dot", style: /^#[0-9a-f]{6}$/i.test(opts.color) ? `background:${opts.color}` : "" }) : null, $("span", {}, label),
     count ? $("span", { class: "n" + (opts.bad ? " bad" : "") }, count) : null);
@@ -749,7 +934,7 @@ function nav(scope, label, count, opts = {}) {
 // R126: completes the project whatever the state of its tasks; they close with it (R11). It leaves the sidebar
 // at once, and its own view gives way to the Inbox.
 function completeProject(p) {
-  if (state.scope === "project:" + p.id) state.scope = "inbox";
+  if (state.scope === "project:" + p.id) changeView("inbox", "");
   act("complete", { id: p.id }, t("Project completed"));
 }
 
@@ -768,7 +953,7 @@ function listTools(l) {
     sortChoices.map(([v, n]) => $("option", { value: v, selected: l.sort === v }, t(n))));
   return [$("span", { class: "chip" }, sort),
     l.id === "inbox" ? null : $("button", { class: "link", onclick: () => { const name = prompt(t("List name"), l.name); if (name && name.trim()) act("renameList", { id: l.id, value: name.trim() }); } }, t("Rename")),
-    l.id === "inbox" ? null : $("button", { class: "link danger", onclick: () => { if (confirm(t("Delete this list and move its tasks to the trash?"))) { state.scope = "inbox"; act("deleteList", { id: l.id }); } } }, t("Delete list"))];
+    l.id === "inbox" ? null : $("button", { class: "link danger", onclick: () => { if (confirm(t("Delete this list and move its tasks to the trash?"))) { changeView("inbox", ""); act("deleteList", { id: l.id }); } } }, t("Delete list"))];
 }
 
 const sortChoices = [["manual", "Manually"], ["due", "By due date"], ["start", "By start date"], ["priority", "By priority"], ["title", "By title"]];
@@ -816,31 +1001,72 @@ function filterForm(f) {
     row(t("Status"), $("span", { class: "chip" }, status)), row(t("Contains"), $("span", { class: "chip" }, text)),
     $("div", { class: "chips" },
       $("button", { class: "link", onclick: async () => {
+        if (!sessionLive()) return;
         if (!name.value.trim()) return name.focus();
-        if (f.id) await call("updateFilter", { id: f.id, name: name.value.trim(), spec: read() });
-        else { const made = await call("createFilter", { name: name.value.trim(), spec: read() }); state.scope = "filter:" + made.id; }
+        // The form was opened by one session. Its save belongs to that session:
+        // a reply that arrives after the page was replaced must not change the
+        // view, close the newer form or load the newer page.
+        const session = state.sessionEpoch;
+        if (f.id) {
+          await call("updateFilter", { id: f.id, name: name.value.trim(), spec: read() });
+          if (!effectLive(session, null)) return;
+        } else {
+          const made = await call("createFilter", { name: name.value.trim(), spec: read() });
+          if (!effectLive(session, null)) return;
+          changeView("filter:" + made.id, "");
+        }
         close();
       } }, t("Save")),
       $("button", { class: "link", onclick: close }, t("Cancel")),
-      f.id ? $("button", { class: "link danger", onclick: async () => { await call("deleteFilter", { id: f.id }); state.scope = "inbox"; close(); } }, t("Delete filter")) : null));
+      f.id ? $("button", { class: "link danger", onclick: async () => {
+        if (!sessionLive()) return;
+        const session = state.sessionEpoch;
+        await call("deleteFilter", { id: f.id });
+        if (!effectLive(session, null)) return;
+        changeView("inbox", "");
+        close();
+      } }, t("Delete filter")) : null));
+}
+
+function pickImport(e) {
+  const button = e.currentTarget;
+  if (!sessionLive() || !root.contains(button)) return;
+  // A failed sign-out can leave the sidebar in place while editing. The
+  // owner is the session that opened this picker, not the one that rendered it.
+  const importSession = state.sessionEpoch;
+  const importer = $("input", { type: "file", style: "display:none", oncancel: () => importer.remove(), onchange: async () => {
+    if (!root.contains(importer)) return;
+    const f = importer.files[0];
+    importer.remove();
+    if (!f || !sessionLive() || !effectLive(importSession, null)) return;
+    const r = await api("/api/import?name=" + encodeURIComponent(f.name), { method: "POST", headers: { "X-Lists": "1" }, body: f });
+    if (!effectLive(importSession, null)) return;
+    const summary = format(t("Imported from %@: %@ lists, %@ tasks, %@ attachments."), [r.source, r.lists, r.tasks, r.attachments]);
+    alert([summary, ...r.notes].join("\n\n"));
+    load();
+  } });
+  button.parentNode.append(importer);
+  importer.click();
 }
 
 function render() {
   if (state.typing) return; // never rebuild the page under the user's cursor
+  // The sign-in page is not built by render(), and the authenticated page is
+  // painted only once this session's own view has loaded: a late reply or a
+  // timer must not paint the controls of the session that ended over the
+  // sign-in page or the gap after a successful sign-in.
+  if (state.login || !state.sessionReady) return;
+  // R150: a secret shown in the token dialog lives only while that dialog is
+  // open. Navigating away is closing it, even if the view is not re-rendered
+  // through the Close button.
+  if (!state.tokensEdit) { state.tokens = null; state.newToken = null; }
   const o = state.overview, c = o.counts, secs = sections(), origin = state.search || ["today", "upcoming", "all", "completed", "wontdo", "trash"].includes(state.scope) || state.scope.startsWith("tag:") || state.scope.startsWith("filter:");
   const empty = secs.every(s => !s.tasks.length);
   const project = o.projects.find(p => "project:" + p.id === state.scope);
   const current = state.scope.startsWith("list:") ? o.lists.find(l => "list:" + l.id === state.scope) : state.scope === "inbox" ? o.lists.find(l => l.id === "inbox") : null;
   const syncText = !o.sync.configured ? "" : o.sync.lastError ? t("Sync failed") : o.sync.pending ? `${o.sync.pending} ${t("waiting")}` : o.sync.attachmentsWaiting ? `${t("Attachments waiting to sync")}: ${o.sync.attachmentsWaiting}` : t("Synced");
-  const search = $("input", { type: "search", placeholder: t("Search"), value: state.search, oninput: e => { state.search = e.target.value; state.sel = null; clearTimeout(search.timer); search.timer = setTimeout(async () => { await load(); const again = document.querySelector("header input"); again.focus(); again.setSelectionRange(again.value.length, again.value.length); }, 250); } });
-  const importer = $("input", { type: "file", style: "display:none", onchange: async e => {
-    const f = e.target.files[0];
-    if (!f) return;
-    const r = await api("/api/import?name=" + encodeURIComponent(f.name), { method: "POST", headers: { "X-Lists": "1" }, body: f });
-    const summary = format(t("Imported from %@: %@ lists, %@ tasks, %@ attachments."), [r.source, r.lists, r.tasks, r.attachments]);
-    alert([summary, ...r.notes].join("\n\n"));
-    load();
-  } });
+  const search = $("input", { type: "search", placeholder: t("Search"), value: state.search, oninput: e => { changeView(state.scope, e.target.value); state.sel = null; clearTimeout(search.timer); search.timer = setTimeout(async () => { await load(); const again = document.querySelector("header input"); again.focus(); again.setSelectionRange(again.value.length, again.value.length); }, 250); } });
+
   const add = $("input", { type: "text", placeholder: t("New task"), enterkeyhint: "done", onkeydown: async e => { if (e.key === "Enter" && e.target.value.trim()) { const text = e.target.value; e.target.value = ""; await act("quickAdd", { text, scope: state.scope }); document.querySelector("#add input").focus(); } } });
   root.replaceChildren($("div", { id: "app", class: state.drawer ? "drawer" : "" },
     $("nav", { id: "side" },
@@ -850,13 +1076,36 @@ function render() {
       c.trash ? nav("trash", t("Trash"), c.trash, { icon: "trash" }) : null,
       $("div", { class: "side-title" }, t("Lists")),
       o.lists.filter(l => l.id !== "inbox" && !l.archived).map(l => nav("list:" + l.id, l.name, l.open, { color: l.color })),
-      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => { const name = prompt(t("List name")); if (name && name.trim()) call("createList", { name: name.trim() }).then(l => { state.scope = "list:" + l.id; load(); }); } }, "+ " + t("New list")),
+      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => {
+        if (!sessionLive()) return;
+        const name = prompt(t("List name"));
+        if (!name || !name.trim()) return;
+        const session = state.sessionEpoch;
+        call("createList", { name: name.trim() }).then(l => {
+          // A list made by a page that has since been replaced belongs to that
+          // older page: its reply must not move the new session or load it.
+          if (!effectLive(session, null)) return;
+          changeView("list:" + l.id, "");
+          load();
+        });
+      } }, "+ " + t("New list")),
       // R127: the section is shown without projects as well, since a project is made from it.
       $("div", { class: "side-title" }, t("Projects")),
       o.projects.map(projectNav),
-      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => { const title = prompt(t("Project name")); if (title && title.trim()) call("createProject", { title: title.trim(), scope: state.scope }).then(p => { state.scope = "project:" + p.id; toast(t("Created"), undo); load(); }); } }, "+ " + t("New project")),
+      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => {
+        if (!sessionLive()) return;
+        const title = prompt(t("Project name"));
+        if (!title || !title.trim()) return;
+        const session = state.sessionEpoch;
+        call("createProject", { title: title.trim(), scope: state.scope }).then(p => {
+          if (!effectLive(session, null)) return;
+          changeView("project:" + p.id, "");
+          toast(t("Created"), undo, session);
+          load();
+        });
+      } }, "+ " + t("New project")),
       $("div", { class: "side-title" }, t("Filters")), o.filters.map(f => nav("filter:" + f.id, f.name, f.open, { icon: "filter" })),
-      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => { state.filterEdit = {}; state.drawer = false; render(); } }, "+ " + t("New filter")),
+      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => { openPanel({ filterEdit: {} }); render(); } }, "+ " + t("New filter")),
       o.tags.length ? $("div", { class: "side-title" }, t("Tags")) : null, o.tags.map(g => nav("tag:" + g.name, g.name, g.open, { icon: "tag" })),
       // R162: the settings stand apart from the views, each choice under its label.
       $("div", { class: "side-title" }, t("Settings")),
@@ -868,10 +1117,10 @@ function render() {
           keepChoices(o.keepDone).map(([v, n]) => $("option", { value: v, selected: o.keepDone === v }, n)))),
       $("button", { class: "nav", style: "color:var(--muted)", onclick: openNotify }, t("Notifications…")),
       $("button", { class: "nav", style: "color:var(--muted)", onclick: openTokens }, t("API tokens…")),
-      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => importer.click() }, t("Import…")), importer,
-      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => { Object.assign(state, { exportEdit: true, notifyEdit: false, tokensEdit: false, filterEdit: null, drawer: false, sel: null }); render(); } }, t("Export…")),
+      $("button", { class: "nav", style: "color:var(--muted)", onclick: pickImport }, t("Import…")),
+      $("button", { class: "nav", style: "color:var(--muted)", onclick: () => { openPanel({ exportEdit: true }); render(); } }, t("Export…")),
       // R148: a browser that signs out stops getting notifications first.
-      $("button", { class: "nav", style: "color:var(--muted)", onclick: async () => { await pushOff().catch(() => {}); api("/api/logout", { method: "POST", headers: { "X-Lists": "1" } }).then(showLogin); } }, t("Sign out")),
+      $("button", { class: "nav", style: "color:var(--muted)", onclick: signOut }, t("Sign out")),
       $("div", { class: "about" }, "Lists " + VERSION + " · ", $("a", { href: "https://denis.evsyukov.org", target: "_blank", rel: "noopener noreferrer" }, "Denis Evsyukov"))),
     $("div", { id: "shade", onclick: () => { state.drawer = false; render(); } }),
     $("div", { id: "main" },
@@ -887,7 +1136,15 @@ function render() {
           state.scope === "today" && !state.search ? $("div", { class: "chips", style: "padding:8px 10px 0" }, todayTools(o)) : null,
         // R126 and R32: the project is completed here, and an empty one turns back into a task, since a project is not a row of its list (R120).
         project && !state.search ? $("div", { class: "chips", style: "padding:8px 10px 0" }, $("button", { class: "link", onclick: () => completeProject(project) }, t("Complete project")),
-          project.subtasks ? null : $("button", { class: "link", onclick: async () => { await call("setProject", { id: project.id, value: false }); state.scope = project.list === "inbox" ? "inbox" : "list:" + project.list; toast(t("Changed"), undo); load(); } }, t("Turn back into a task"))) : null,
+          project.subtasks ? null : $("button", { class: "link", onclick: async () => {
+            if (!sessionLive()) return;
+            const session = state.sessionEpoch;
+            await call("setProject", { id: project.id, value: false });
+            if (!effectLive(session, null)) return;
+            changeView(project.list === "inbox" ? "inbox" : "list:" + project.list, "");
+            toast(t("Changed"), undo, session);
+            load();
+          } }, t("Turn back into a task"))) : null,
         empty ? $("div", { class: "empty" }, t(state.search ? "Nothing found" : state.scope === "today" ? "All done for today" : "No tasks"))
           : secs.map(s => [s.title ? $("div", { class: "section" + (s.bad ? " bad" : "") }, s.title) : null, s.tasks.map((x, i) => taskNode(x, origin, s, i))]),
         state.scope === "trash" && !empty ? $("div", { style: "text-align:right;padding:14px" }, $("button", { class: "link danger", onclick: () => confirm(t("Delete everything in the trash for good?")) && act("emptyTrash") }, t("Empty Trash"))) : null,
@@ -920,12 +1177,28 @@ function clearCompleted() {
 // it with the settings and the zone, and sends what comes due.
 const zoneInfo = () => ({ zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "", offset: -new Date().getTimezoneOffset() });
 const keyBytes = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
-const postJson = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Lists": "1" }, body: JSON.stringify(body) });
-const subscribeOnServer = (sub, extra = {}) => postJson("/api/notifications/subscribe", { ...sub.toJSON(), ...zoneInfo(), ...extra });
+const postJson = (path, body, dialogEpoch = null, notifyEpoch = null) => api(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Lists": "1" }, body: JSON.stringify(body) }, dialogEpoch, notifyEpoch);
+const subscribeOnServer = (sub, extra = {}, owner = null) => postJson("/api/notifications/subscribe", { ...sub.toJSON(), ...zoneInfo(), ...extra }, null, owner && owner.panel);
 const pushRegistration = async () => ("serviceWorker" in navigator ? navigator.serviceWorker.getRegistration() : null);
 
+// R147: a settings read belongs to the session and the concrete opening of the
+// notifications panel that asked for it. Closing or reopening the panel in the
+// same session moves on to a new generation, so the old owner is not live.
+const notifyOwner = () => ({ session: state.sessionEpoch, panel: state.notifyEpoch });
+// R150: a panel operation also needs the authenticated page of its session to
+// be active. A sign-out, the sign-in page or the gap before a fresh view has no
+// live panel handlers. A session-only push-off (its panel is null) is the
+// exception: the sign-out keeps its own unsubscribe while the page is leaving.
+const notifyLive = owner => effectLive(owner.session, null, owner.panel) && (owner.panel === null || sessionLive());
+
 // R147: what the form can offer: a reason why not, or the subscription and its settings.
-async function pushState() {
+async function pushState(owner = notifyOwner()) {
+  const live = () => notifyLive(owner);
+  if (!live()) return null;
+  // R150: this read answers for the panel view as it was when the read started.
+  // A disable that begins while the settings request is pending takes a new
+  // turn, so its cleared view stands and this reply does not repopulate it.
+  const order = pushOrder;
   if (!isSecureContext) return { reason: "Notifications work over HTTPS only." };
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
     const apple = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -933,32 +1206,286 @@ async function pushState() {
   }
   if (Notification.permission === "denied") return { reason: "The browser does not allow notifications for this site." };
   await navigator.serviceWorker.register("/sw.js");
-  const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
-  return sub && Notification.permission === "granted" ? { sub, settings: (await subscribeOnServer(sub)).settings } : { sub: null, settings: null };
+  if (!live()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  if (!live()) return null;
+  const sub = await reg.pushManager.getSubscription();
+  if (!live()) return null;
+  if (!sub || Notification.permission !== "granted") {
+    if (pushWork && pushWork.hold && samePushOwner(pushWork.hold.owner, owner)) pushWork.hold = null;
+    return { sub: null, settings: null };
+  }
+  // R150: this opening is about to register the subscription on the server. The
+  // boundary holds it for the opening until that request settles, so a cleanup
+  // of a retired panel cannot detach the endpoint the live panel is registering.
+  pushWorkFor(reg).hold = { sub, owner };
+  const settings = (await subscribeOnServer(sub, {}, owner)).settings;
+  // R150: a disable that started while this read was pending owns the view now.
+  if (!live() || order !== pushOrder) return null;
+  return { sub, settings };
 }
 async function openNotify() {
-  Object.assign(state, { notifyEdit: true, tokensEdit: false, filterEdit: null, drawer: false, sel: null, push: null });
+  // R150: a pending sign-out, the sign-in page and the gap after a successful
+  // sign-in have no authenticated view. A control of the page must be inert
+  // before it touches the state: a panel opened into that transition would
+  // belong to no owner that could close it again and would paint over the page
+  // that is leaving.
+  if (!sessionLive()) return;
+  // R147: this opening is its own generation, so a read of a closed and opened
+  // again panel cannot write the newer panel's state or paint over it.
+  openPanel({ notifyEdit: true, push: null });
+  state.notifyEpoch++;
+  const owner = notifyOwner();
   render();
-  state.push = await pushState().catch(e => ({ reason: e.message }));
+  const push = await pushState(owner).catch(e => ({ reason: e.message }));
+  // The answer belongs to the session and the concretely opened notifications
+  // panel that asked for it. After a sign-out, a 401, closing or reopening the
+  // panel it must neither write the next UI's state nor paint over its page.
+  if (!notifyLive(owner) || !push) return;
+  state.push = push;
   render();
+}
+// R150: one record for the browser subscription work of this page. A panel's
+// read, the subscribe a click dispatched and the browser cleanup that drops a
+// subscription all go through this one boundary: the record keeps the
+// registration, the opening that may still register a dispatched subscribe, the
+// subscription a live panel holds while its settings request is pending, the
+// server unsubscribe and the single browser drop. One ordering stands for the
+// whole page instead of a flag per operation, so a second sign-out or a retired
+// panel cannot act in the gap another operation left.
+let pushWork = null;
+// R150: the turn of the panel's own view. Every enable that reaches its
+// dispatch and every disable starts a new turn; a reply or a cleanup that
+// started under an older turn may finish its own work but must not write the
+// panel's view over the newer action. A read does not start a turn: it answers
+// for the view it read, so it is only stopped by a disable.
+let pushOrder = 0;
+const samePushOwner = (a, b) => !!a && !!b && a.session === b.session && a.panel === b.panel;
+const samePushSubscription = (a, b) => !!a && !!b && a.endpoint === b.endpoint;
+const pushWorkFor = reg => {
+  if (!pushWork) pushWork = { reg: null, owner: null, subscribe: null, result: null, seen: null, hold: null, disable: null, server: null, drop: null };
+  if (reg) pushWork.reg = reg;
+  return pushWork;
+};
+// The subscription the current live notifications panel shows or is asking the
+// server about. A read holds it before its settings request settles, so a
+// retired cleanup cannot detach the endpoint the live panel is registering.
+const livePushHold = () => {
+  if (pushWork && pushWork.hold && notifyLive(pushWork.hold.owner)) return pushWork.hold;
+  const owner = notifyOwner();
+  if (notifyLive(owner) && state.push && state.push.sub) return { sub: state.push.sub, owner };
+  return null;
+};
+// R150: the endpoint this push-off already knows for its own view, for a browser
+// read that returned nothing or failed. The server registration names it before
+// the browser subscription is detached, so a failed read cannot leave a stale
+// subscription behind. An endpoint a newer live opening owns is not this
+// push-off's to remove; a session-only sign-out may use the endpoint its closed
+// panel left, since no panel is live while the page is leaving.
+function pushOwnedSubscription(owner) {
+  if (state.push && state.push.sub && notifyLive(owner)) return state.push.sub;
+  const work = pushWork;
+  if (!work) return null;
+  if (work.hold && work.hold.sub && samePushOwner(work.hold.owner, owner)) return work.hold.sub;
+  if (work.result && samePushOwner(work.owner, owner)) return work.result;
+  if (owner.panel === null && work.hold && work.hold.sub && !notifyLive(work.hold.owner)) return work.hold.sub;
+  return null;
+}
+// R150: a settled disable writes its own view only while that view is still the
+// current turn: a later enable or a repeating disable owns it now, and a
+// session-only sign-out has no panel view to write.
+function settlePushView(owner, order) {
+  if (order !== pushOrder || !notifyLive(owner) || !state.push) return;
+  state.push = { sub: null, settings: null };
+}
+function dispatchPushSubscription(reg, options, owner = null) {
+  // The second enable of a reopened panel adopts the subscribe that is still
+  // open: the browser is asked once and both openings wait for that record. A
+  // settled subscribe, or one a push-off is already dropping, is not adopted.
+  const work = pushWork;
+  // R150: a record whose browser cleanup is in flight still owns its subscribe
+  // and result fields. Reusing or overwriting it here would lose the dispatched
+  // browser call the cleanup has to track, so this dispatch starts no work; the
+  // caller waits for the cleanup and then asks again.
+  if (work && work.drop) return null;
+  if (work && work.subscribe && !work.disable &&
+    (work.reg === reg ||
+      (work.reg && reg && work.reg.pushManager === reg.pushManager))) {
+    work.owner = owner;
+    return work;
+  }
+  const fresh = pushWorkFor(reg);
+  fresh.owner = owner;
+  fresh.result = null;
+  fresh.seen = null;
+  fresh.subscribe = Promise.resolve(reg.pushManager.subscribe(options));
+  fresh.subscribe.catch(() => {}); // a refusal is the caller's error to report
+  return fresh;
+}
+// R150: the one browser cleanup of this page. The server unsubscribe of a
+// disable settles before the browser subscription is dropped, so a subscribe
+// that resolves while that request is pending cannot detach it first. Distinct
+// endpoints are dropped once; a subscription the current live panel holds is
+// kept, and a push-off displaced by a newer transition drops nothing.
+function pushDrop(work) {
+  if (!work.drop) {
+    work.drop = (work.server || Promise.resolve())
+      .catch(() => {})
+      .then(async () => {
+        const targets = [];
+        const made = work.result || (work.subscribe ? await work.subscribe.catch(() => null) : null);
+        for (const target of [made, work.seen, work.hold && work.hold.sub]) {
+          if (target && !targets.some(t => samePushSubscription(t, target))) targets.push(target);
+        }
+        for (const target of targets) {
+          const hold = livePushHold();
+          if (work.disable ? !notifyLive(work.disable)
+            : !!hold && samePushSubscription(target, hold.sub)) continue;
+          await target.unsubscribe().catch(() => {});
+          // The browser subscription is gone; the panel no longer holds it.
+          if (work.hold && samePushSubscription(work.hold.sub, target)) work.hold = null;
+        }
+      })
+      .catch(() => {})
+      .then(() => {
+        work.server = null;
+        work.disable = null;
+        work.result = null;
+        work.seen = null;
+        work.drop = null;
+        if (pushWork === work && !(work.hold && notifyLive(work.hold.owner))) pushWork = null;
+      });
+  }
+  return work.drop;
 }
 // The permission is asked first, while the click still counts as the person's own.
-async function pushOn() {
-  if (await Notification.requestPermission() !== "granted") { state.push = await pushState(); return render(); }
+async function pushOn(owner = notifyOwner()) {
+  const live = () => notifyLive(owner);
+  if (!live()) return;
+  if (await Notification.requestPermission() !== "granted") {
+    const push = await pushState(owner);
+    if (!live() || !push) return;
+    state.push = push; return render();
+  }
   const reg = await navigator.serviceWorker.ready;
-  const { key } = await api("/api/notifications/key");
-  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key) });
-  state.push = { sub, settings: (await subscribeOnServer(sub)).settings };
+  if (!live()) return;
+  const { key } = await api("/api/notifications/key", {}, null, owner.panel);
+  if (!live()) return;
+  // R150: an enable that begins while a browser cleanup is still in flight waits
+  // for it first. The cleanup owns the record's subscribe and result fields; the
+  // enable then rechecks its opening and dispatches fresh tracked work, so the
+  // browser call of the cleanup is never lost and this one is never mistaken for
+  // it. Only the wait for that cleanup sits here: the permission prompt and the
+  // requests above are never delayed by it.
+  if (pushWork && pushWork.drop) await pushWork.drop;
+  if (!live()) return;
+  // R150: only the dispatch itself is tracked. The permission prompt and the
+  // waits above are not the browser's own work, so they never hold up a
+  // transition and a failed or refused request leaves nothing behind.
+  const order = ++pushOrder;
+  const work = dispatchPushSubscription(reg, { userVisibleOnly: true, applicationServerKey: keyBytes(key) }, owner);
+  if (!work) return;
+  let sub;
+  try {
+    sub = await work.subscribe;
+  } catch (e) {
+    work.result = null;
+    work.subscribe = null;
+    if (pushWork === work && !work.drop && !work.disable && !(work.hold && notifyLive(work.hold.owner))) pushWork = null;
+    throw e;
+  }
+  work.result = sub;
+  work.subscribe = null;
+  // R150: a reopened panel adopted this record and owns it now; this retired
+  // opening must not release the subscription from under the live panel.
+  if (work.owner && !samePushOwner(work.owner, owner)) return;
+  if (!live() || work.drop || work.disable) {
+    // R150: this opening or session is gone, or a push-off already owns the
+    // drop. The subscription the browser made belongs to it, so it is dropped
+    // through the boundary and the retired panel never registers it.
+    await pushDrop(work);
+    return;
+  }
+  // R150: the live panel holds this subscription while its server request is
+  // pending, so a retired cleanup cannot detach the endpoint being registered.
+  work.hold = { sub, owner };
+  const settings = (await subscribeOnServer(sub, {}, owner)).settings;
+  // R150: a disable that began while the registration was pending owns the view
+  // now: the panel stays off and this reply does not revive it.
+  if (!live() || order !== pushOrder) return;
+  state.push = { sub, settings };
   render();
 }
-async function pushOff() {
-  const reg = await pushRegistration();
-  const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
-  if (sub) {
-    await postJson("/api/notifications/unsubscribe", { endpoint: sub.endpoint }).catch(() => {});
-    await sub.unsubscribe().catch(() => {});
+async function pushOff(owner = { session: state.sessionEpoch, panel: null }) {
+  // R150: a push-off belongs to the ordering transition and, for an ordinary
+  // "turn off", to the concrete opening of the notifications panel that asked
+  // for it. The sign-out carries only its session; the panel disable carries
+  // its opening too, so a close and reopen in the same session stops it. After
+  // every wait the same check runs before the next side effect: a newer
+  // transition or opening must not send the server unsubscribe, touch the
+  // browser subscription or write over its push state.
+  const live = () => notifyLive(owner);
+  if (!live()) return;
+  // R150: this pass starts a new turn of the panel's view. From here on a reply
+  // or a cleanup of an older turn may finish its own work but cannot write the
+  // view that this disable settles.
+  const order = ++pushOrder;
+  // R150: the endpoint this pass already knows for its own view. A browser read
+  // that returns nothing or fails must still remove the server registration the
+  // page owns, and its unsubscribe has to settle before the browser detaches.
+  const known = pushOwnedSubscription(owner);
+  // R150: a cleanup an earlier push-off already started is this disable's
+  // cleanup too. Joining it means no second server call, no second read and no
+  // second browser unsubscribe, and the transition cannot reach its logout
+  // before that cleanup settled even if this pass would read nothing.
+  let work = pushWork;
+  if (work && work.drop) {
+    work.disable = owner;
+    await work.drop;
+    // R150: the joined cleanup belongs to this live opening too, so this caller
+    // applies its own still-current view instead of leaving it enabled.
+    settlePushView(owner, order);
+    return;
   }
-  if (state.push) state.push = { sub: null, settings: null };
+  // R150: a failed registration lookup is the read's answer, not the end of the
+  // push-off. The browser then reads nothing, so the pass falls back to the
+  // endpoint it already owns for its own view and the server unsubscribe still
+  // settles before the browser subscription is detached.
+  const reg = await pushRegistration().catch(() => null);
+  if (!live()) return;
+  const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription().catch(() => null) : null;
+  if (!live()) return;
+  work = pushWorkFor(reg);
+  if (work.drop) { // another push-off claimed the drop while this read ran
+    work.disable = owner;
+    await work.drop;
+    settlePushView(owner, order);
+    return;
+  }
+  // R150: the destructive part of a push-off waits for its turn. An enable of
+  // this same opening that reached its dispatch while these lookups were
+  // pending took a newer turn and owns the browser subscription now, so the
+  // endpoint read here is not this pass's to remove: no server unsubscribe and
+  // no browser detach for it. A repeated disable or sign-out still joins a
+  // cleanup that already started above; one that has not started yet does this
+  // work itself under its own newer turn.
+  if (order !== pushOrder) return;
+  // R150: this pass owns the drop. The record keeps the handle until the server
+  // unsubscribe settled and the browser cleanup finished, so one logical disable
+  // detaches the endpoint once and a later call waits for it. The server
+  // unsubscribe names the endpoint the browser just read, or the one this page
+  // already owns when that read found nothing: a failed read never leaves the
+  // registration behind while the browser subscription goes away.
+  work.disable = owner;
+  const seen = sub || known;
+  work.seen = seen;
+  if (seen) work.server = postJson("/api/notifications/unsubscribe", { endpoint: seen.endpoint }, null, owner.panel).catch(() => {});
+  if (seen || work.subscribe || work.result || livePushHold()) {
+    await pushDrop(work);
+  } else if (pushWork === work) {
+    pushWork = null;
+  }
+  settlePushView(owner, order);
 }
 // R148: an open page gives its zone again, so the server follows a move to another zone.
 async function refreshPush() {
@@ -971,14 +1498,36 @@ async function refreshPush() {
 const LEADS = [[0, "At the due time"], [5, "5 minutes before"], [15, "15 minutes before"], [30, "30 minutes before"], [60, "1 hour before"], [120, "2 hours before"], [1440, "1 day before"]];
 function notifyForm() {
   const p = state.push || {}, s = p.settings;
+  // R147: the controls act for the opening that built them, not for whichever
+  // panel is current when their reply arrives.
+  const owner = notifyOwner();
   const row = (label, ...kids) => $("div", { class: "chips" }, $("span", { style: "min-width:150px;color:var(--muted)" }, label), kids);
-  const save = async change => { try { p.settings = (await subscribeOnServer(p.sub, { settings: { ...s, ...change } })).settings; } catch {} render(); };
+  const save = async change => {
+    // R147: a settings write belongs to the opening that built the form. It is
+    // not dispatched once that opening has gone, and its answer, its 401 and
+    // its repaint are checked against the same owner.
+    if (!notifyLive(owner)) return;
+    // R150: the answer is also checked against the turn of the panel's view: a
+    // disable that started while the save was pending owns it now, so the save
+    // neither revives that view nor repaints over it.
+    const order = pushOrder;
+    try {
+      const settings = (await subscribeOnServer(p.sub, { settings: { ...s, ...change } }, owner)).settings;
+      if (!notifyLive(owner) || order !== pushOrder) return;
+      p.settings = settings;
+    } catch {}
+    if (notifyLive(owner) && order === pushOrder) render();
+  };
   const time = key => $("input", { type: "time", value: s[key] || "", onchange: e => save({ [key]: e.target.value || null }) });
   const toggle = async on => {
-    try { await (on ? pushOn() : pushOff()); } catch (e) { if (e.message !== "offline") toast(e.message); }
-    if (!on) render();
+    try { await (on ? pushOn(owner) : pushOff(owner)); } catch (e) { if (notifyLive(owner) && e.message !== "offline") toast(e.message); }
+    if (!on && notifyLive(owner)) render();
   };
-  const test = () => postJson("/api/notifications/test", { endpoint: p.sub.endpoint }).then(() => toast(t("Sent")), async () => { state.push = await pushState().catch(() => state.push); render(); });
+  const test = () => postJson("/api/notifications/test", { endpoint: p.sub.endpoint }, null, owner.panel).then(() => { if (notifyLive(owner)) toast(t("Sent")); }, async () => {
+    const push = await pushState(owner).catch(() => null);
+    if (!notifyLive(owner) || !push) return;
+    state.push = push; render();
+  });
   return $("div", { class: "edit", style: "padding:16px;max-width:640px" },
     $("div", { class: "name", style: "border-bottom:1px solid var(--line);padding-bottom:6px;font-weight:600" }, t("Notifications")),
     row("", $("label", { class: "chip" }, $("input", { type: "checkbox", checked: !!p.sub, disabled: !state.push || !!p.reason, onchange: e => toggle(e.target.checked) }), t("Show notifications in this browser"))),
@@ -996,28 +1545,51 @@ function notifyForm() {
 
 // R150: tokens for scripts. A new token is shown once, until the form closes.
 async function openTokens() {
-  Object.assign(state, { tokensEdit: true, notifyEdit: false, filterEdit: null, drawer: false, sel: null, tokens: null, newToken: null });
+  // A sign-out that is already under way is a session transition: the token
+  // dialog must not open into it.
+  if (state.signingOut) return;
+  const session = state.sessionEpoch;
+  openPanel({ tokensEdit: true, tokens: null, newToken: null, tokensView: state.scope + "\u0000" + state.search });
+  const epoch = state.tokenEpoch;
   render();
-  state.tokens = await api("/api/tokens").catch(() => []);
+  const list = await api("/api/tokens", {}, epoch).catch(() => []);
+  if (!effectLive(session, epoch)) return;
+  state.tokens = list;
   render();
 }
 function tokensForm() {
+  const session = state.sessionEpoch;
+  const epoch = state.tokenEpoch;
   const row = (label, ...kids) => $("div", { class: "chips" }, $("span", { style: "min-width:150px;color:var(--muted)" }, label), kids);
   const when = v => (v ? new Date(v + "Z").toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) : t("never"));
-  const refresh = async () => { state.tokens = await api("/api/tokens").catch(() => state.tokens); render(); };
+  const refresh = async () => {
+    // A reply after the dialog closed, the view changed or the session was
+    // replaced must not start a fresh GET for the old dialog.
+    if (!effectLive(session, epoch)) return;
+    const list = await api("/api/tokens", {}, epoch).catch(() => state.tokens);
+    if (!effectLive(session, epoch)) return;
+    state.tokens = list; render();
+  };
   const name = $("input", { type: "text", placeholder: t("Name"), "aria-label": t("Name"), maxlength: 100 });
   const scope = $("select", { "aria-label": t("Scope") }, [["read", "Read"], ["write", "Read and write"]].map(([v, n]) => $("option", { value: v }, t(n))));
   const create = async () => {
     if (!name.value.trim()) return name.focus();
-    state.newToken = (await postJson("/api/tokens", { name: name.value.trim(), scope: scope.value })).token;
+    const made = await postJson("/api/tokens", { name: name.value.trim(), scope: scope.value }, epoch);
+    // The dialog may have been closed, left or reopened while the request was
+    // in flight. The secret belongs to the generation that asked for it.
+    if (!effectLive(session, epoch)) return;
+    state.newToken = made.token;
     await refresh();
   };
   const revoke = async tok => {
     if (!confirm(t("Revoke this token? Scripts that use it stop working."))) return;
-    await postJson("/api/tokens/revoke", { id: tok.id });
+    await postJson("/api/tokens/revoke", { id: tok.id }, epoch);
+    // The revoke may have ended the session. Do not follow it with a GET for a
+    // dialog that is no longer the current one.
+    if (!effectLive(session, epoch)) return;
     await refresh();
   };
-  const copy = () => navigator.clipboard.writeText(state.newToken).then(() => toast(t("Copied")), () => {});
+  const copy = () => state.newToken ? navigator.clipboard.writeText(state.newToken).then(() => toast(t("Copied")), () => {}) : null;
   return $("div", { class: "edit", style: "padding:16px;max-width:640px" },
     $("div", { class: "name", style: "border-bottom:1px solid var(--line);padding-bottom:6px;font-weight:600" }, t("API tokens")),
     $("div", { class: "meta" }, t("A token lets a script reach this server without a password: send it as Authorization: Bearer <token>.")),
@@ -1030,7 +1602,7 @@ function tokensForm() {
       $("span", { class: "meta" }, `${t("Created")} ${when(tok.created)} · ${t("Last used")}: ${when(tok.used)}`),
       $("button", { class: "link danger", onclick: () => revoke(tok) }, t("Revoke")))),
     row(t("New token"), name, scope, $("button", { class: "link", onclick: create }, t("Create"))),
-    $("div", { class: "chips" }, $("button", { class: "link", onclick: () => { Object.assign(state, { tokensEdit: false, newToken: null }); render(); } }, t("Close"))));
+    $("div", { class: "chips" }, $("button", { class: "link", onclick: () => { clearTokenDialog(); render(); } }, t("Close"))));
 }
 
 // R155, R156: the export downloads as a file: everything, or the list on screen.
@@ -1053,19 +1625,99 @@ function exportForm() {
 }
 
 // R149: without the server the page says so, and offers to look again; it shows no stale data.
-function lost(e) { if (e && e.offline) showOffline(); }
+function lost(e) {
+  // Only the session that met the error may replace its page with the offline
+  // notice; a late failure from an older session belongs to that older UI.
+  if (e && e.offline && effectLive(e.session, null)) showOffline();
+}
 function showOffline() {
+  // The offline page must not leave a one-time token or a live notifications
+  // panel behind: drop the dialog and its plaintext, and retire the panel and
+  // its generation synchronously, before the page is replaced.
+  clearTokenDialog();
+  closeNotify();
   root.replaceChildren($("div", { class: "empty", style: "margin-top:15vh" },
     $("p", {}, t("The server cannot be reached.")), $("button", { class: "link", onclick: () => load().catch(lost) }, t("Try again"))));
 }
 
+// R150: a sign-out is a session transition. It is marked synchronously, so the
+// token dialog cannot be opened while it is pending, and replies from the
+// ending session cannot replace the sign-in page.
+async function signOut() {
+  state.signingOut = true;
+  beginSession();
+  clearTokenDialog();
+  // R150: the panel of the session that is leaving closes with the transition,
+  // before render, so no panel control is rebuilt for the pending sign-out.
+  closeNotify();
+  render();
+  // R150: this sign-out owns only the transition it started. Every wait is
+  // followed by the same check, so a newer transition (another sign-out, a 401,
+  // the sign-in page) stops this continuation before it sends the logout or
+  // changes the page.
+  const session = state.sessionEpoch;
+  await pushOff({ session, panel: null }).catch(() => {});
+  if (!effectLive(session, null)) return;
+  try {
+    await api("/api/logout", { method: "POST", headers: { "X-Lists": "1" } });
+  } catch {
+    // The session did not end here; let the page be used again, unless a newer
+    // transition already owns it.
+    if (effectLive(session, null)) state.signingOut = false;
+    return;
+  }
+  if (!effectLive(session, null)) return;
+  showLogin();
+}
+
 async function showLogin() {
+  // R150: a session ended here, whether by signing out, a 401 or expiry. Drop
+  // the token dialog and any secret it was showing before the login form, and
+  // make every reply from the old session belong to that older UI.
+  state.signingOut = false;
+  // There is no authenticated view until showLogin finishes with a fresh load.
+  state.sessionReady = false;
+  // Already on the sign-in page: this is the same transition, and a second 401
+  // from a request of the ended session must not rebuild the form under the
+  // user (it would drop what was already typed).
+  if (state.login) return;
+  state.login = true;
+  beginSession();
+  clearTokenDialog();
+  // The authenticated page goes at once, before the methods request is
+  // awaited: no control of the session that ended stays on screen or can act.
+  root.replaceChildren($("div", { class: "empty", style: "margin-top:15vh" }, $("p", {}, t("Signing in…"))));
+  // A newer transition while the methods are in flight owns the page now; the
+  // form belongs to the session that was replaced and is not shown.
+  const session = state.sessionEpoch;
   const methods = await fetch("/auth/methods").then(r => r.json()).catch(() => ({ password: true, oidc: false }));
+  if (!effectLive(session, null)) return;
   const input = $("input", { type: "password", placeholder: t("Password"), autocomplete: "current-password" });
+  // R150: one sign-in request at a time. The flag is set before the first await,
+  // so a double Enter or a second click while the password is being checked does
+  // not send another POST. An ordinary failure clears it and the form can be
+  // tried again; the single sign-on link is untouched.
+  let loginPending = false;
   const form = $("form", { id: "login", onsubmit: async e => {
     e.preventDefault();
-    const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: input.value }) });
-    if (res.ok) load(); else { toast(t("Wrong password")); input.select(); }
+    if (loginPending || !effectLive(session, null)) return;
+    loginPending = true;
+    try {
+      const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: input.value }) });
+      // The form may have been replaced while the password was checked. Only the
+      // sign-in that still owns the page may act on its answer.
+      if (!effectLive(session, null)) return;
+      if (!res.ok) { toast(t("Wrong password")); input.select(); return; }
+      // A successful sign-in is a new session: the page it loads starts on a
+      // fresh epoch, so no reply from the login UI can touch it. Until that
+      // load paints the new view, its authenticated actions stay inactive.
+      state.sessionReady = false;
+      state.login = false;
+      beginSession();
+      load();
+    } finally {
+      loginPending = false;
+    }
   } }, $("h1", { style: "margin:0" }, "Lists"),
     methods.password ? [input, $("button", {}, t("Sign in"))] : null,
     methods.oidc ? $("a", { href: "/auth/login", style: "text-align:center;padding:10px 12px;border-radius:10px;border:1px solid var(--line);color:inherit;text-decoration:none" }, t("Sign in with single sign-on")) : null);
@@ -1076,7 +1728,7 @@ async function showLogin() {
 // The address keeps the place: `#scope=today&open=<task id>` survives a reload and can be bookmarked.
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
-  if (p.get("scope")) state.scope = p.get("scope");
+  if (p.get("scope")) changeView(p.get("scope"), "");
   state.open = new Set(p.getAll("open"));
 }
 function writeHash() {

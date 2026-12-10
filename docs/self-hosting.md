@@ -92,6 +92,15 @@ Everything is configured through environment variables, so that no password show
 
 Without `LISTS_WEB_PASSWORD` and without the `LISTS_OIDC_*` variables the server refuses to listen on anything but a loopback address.
 
+For first-time setup of the standalone Go migration build, point `LISTS_SYNC_PATH`
+at an existing directory, or set `LISTS_SYNC_URL` to a WebDAV collection. Go
+creates a missing WebDAV collection if the account has permission. It joins
+an existing plaintext vault in `lists/` or initializes an empty one. The first
+sync upgrades a format 1 header to format 2. This upgrade on WebDAV requires a
+strong ETag and `If-Match` support. To create headers for a new vault,
+the WebDAV server must honor either `If-None-Match: *` or `Overwrite: F`.
+Let the first sync finish before starting a Rust client on a new location.
+
 ## Signing in
 
 There are two ways, usable together: the password and an OpenID Connect provider such as Keycloak, Authentik or Authelia.

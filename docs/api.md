@@ -38,7 +38,7 @@ Each token has its own undo history: `undo` with a token takes back the last act
 | `GET /api/overview` | counts of the views, the lists, projects, filters, tags and the sync state |
 | `GET /api/tasks?scope=<scope>` | the tasks of a view, as shown in the page |
 | `GET /api/task?id=<id>` | one task with its subtasks and attachments, and its notes laid out from Markdown |
-| `GET /api/file?task=<task id>&id=<attachment id>` | the content of an attachment; `Range` is supported |
+| `GET` or `HEAD /api/file?task=<task id>&id=<attachment id>` | the content or headers of an attachment; `Range` is supported. A pending file is fetched from folder or WebDAV storage before the response. |
 
 A scope is one of `inbox`, `today`, `upcoming`, `all`, `completed`, `wontdo`, `trash`, or `list:<id>`, `project:<id>`, `filter:<id>`, `tag:<name>`, `search:<text>`. Put it in the address percent-encoded.
 
@@ -85,4 +85,4 @@ An error comes as `{"error": "…"}` with the status:
 - 404: nothing with that id;
 - 413: a file above the limit;
 - 429: too many requests;
-- 502: the storage failed during `sync`.
+- 502: the storage failed during `sync` or could not supply a pending attachment.

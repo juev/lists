@@ -1,0 +1,128 @@
+[
+  {
+    "id": "default-5s",
+    "nowUTCms": 1791194404250,
+    "offsetMinutes": 0,
+    "keep": "default",
+    "expected": {"utcMs": [1791194399250, 1791194409250], "civilMinutes": ["2026-10-05T09:58", "2026-10-05T10:01"]},
+    "checks": [
+      [1791194399249, "2026-10-05T10:00", false],
+      [1791194399250, "2026-10-05T10:00", true],
+      [1791194409250, "2026-10-05T10:00", true],
+      [1791194409251, "2026-10-05T10:00", false],
+      [1791194404250, "2026-10-05T09:57", false],
+      [1791194404250, "2026-10-05T09:58", true],
+      [1791194404250, "2026-10-05T10:01", true],
+      [1791194404250, "2026-10-05T10:02", false]
+    ]
+  },
+  {
+    "id": "zero",
+    "nowUTCms": 1791194404250,
+    "offsetMinutes": 0,
+    "keep": "0s",
+    "expected": null,
+    "checks": []
+  },
+  {
+    "id": "15s-fixed-east-crosses-civil-midnight",
+    "nowUTCms": 1791224990900,
+    "offsetMinutes": 330,
+    "keep": "15s",
+    "expected": {"utcMs": [1791224975900, 1791225005900], "civilMinutes": ["2026-10-05T23:58", "2026-10-06T00:01"]},
+    "checks": []
+  },
+  {
+    "id": "seconds-cap",
+    "nowUTCms": 1791194404250,
+    "offsetMinutes": 0,
+    "keep": "86401s",
+    "expected": {"utcMs": [1791108004250, 1791280804250], "civilMinutes": ["2026-10-04T09:59", "2026-10-06T10:01"]},
+    "checks": []
+  },
+  {
+    "id": "stamp-bottom-clamps",
+    "nowUTCms": 250,
+    "offsetMinutes": 0,
+    "keep": "default",
+    "expected": {"utcMs": [0, 5250], "civilMinutes": ["1969-12-31T23:58", "1970-01-01T00:01"]},
+    "checks": []
+  },
+  {
+    "id": "day-fixed-west-is-local-oct-4",
+    "nowUTCms": 1791159330175,
+    "offsetMinutes": -210,
+    "keep": "day",
+    "expected": {"utcMs": [1791084600000, 1791170999999], "civilMinutes": ["2026-10-04T00:00", "2026-10-04T23:59"]},
+    "checks": []
+  },
+  {
+    "id": "santiago-seconds-use-civil-not-elapsed",
+    "nowUTCms": 1725768020125,
+    "namedZone": "America/Santiago",
+    "keep": "15s",
+    "expected": {"utcMs": [1725768005125, 1725768035125], "civilMinutes": ["2024-09-08T00:59", "2024-09-08T01:01"]},
+    "checks": []
+  },
+  {
+    "id": "santiago-skipped-start",
+    "nowUTCms": 1725796800000,
+    "namedZone": "America/Santiago",
+    "keep": "day",
+    "expected": {"utcMs": [1725768000000, 1725850799999], "civilMinutes": ["2024-09-08T00:00", "2024-09-08T23:59"]},
+    "checks": [
+      [1725767999999, "2024-09-08T00:00", false],
+      [1725768000000, "2024-09-08T00:00", true],
+      [1725850799999, "2024-09-08T23:59", true],
+      [1725850800000, "2024-09-08T23:59", false],
+      [1725768000000, "2024-09-07T23:59", false],
+      [1725768000000, "2024-09-09T00:00", false]
+    ]
+  },
+  {
+    "id": "santiago-skipped-next-midnight",
+    "nowUTCms": 1725710400000,
+    "namedZone": "America/Santiago",
+    "keep": "day",
+    "expected": {"utcMs": [1725681600000, 1725767999999], "civilMinutes": ["2024-09-07T00:00", "2024-09-07T23:59"]},
+    "checks": [
+      [1725767999999, "2024-09-07T23:59", true],
+      [1725768000000, "2024-09-07T23:59", false]
+    ]
+  },
+  {
+    "id": "havana-first-midnight",
+    "nowUTCms": 1730606400000,
+    "namedZone": "America/Havana",
+    "keep": "day",
+    "expected": {"utcMs": [1730606400000, 1730696399999], "civilMinutes": ["2024-11-03T00:00", "2024-11-03T23:59"]},
+    "checks": [
+      [1730606399999, "2024-11-03T00:00", false],
+      [1730606400000, "2024-11-03T00:00", true],
+      [1730609999999, "2024-11-03T00:59", true],
+      [1730610000000, "2024-11-03T00:00", true],
+      [1730696399999, "2024-11-03T23:59", true],
+      [1730696400000, "2024-11-03T23:59", false]
+    ]
+  },
+  {
+    "id": "havana-second-midnight-now",
+    "nowUTCms": 1730610000000,
+    "namedZone": "America/Havana",
+    "keep": "day",
+    "expected": {"utcMs": [1730606400000, 1730696399999], "civilMinutes": ["2024-11-03T00:00", "2024-11-03T23:59"]},
+    "checks": []
+  },
+  {
+    "id": "havana-repeated-next-midnight",
+    "nowUTCms": 1730548800000,
+    "namedZone": "America/Havana",
+    "keep": "day",
+    "expected": {"utcMs": [1730520000000, 1730606399999], "civilMinutes": ["2024-11-02T00:00", "2024-11-02T23:59"]},
+    "checks": [
+      [1730606399999, "2024-11-02T23:59", true],
+      [1730606400000, "2024-11-02T23:59", false],
+      [1730610000000, "2024-11-02T23:59", false]
+    ]
+  }
+]

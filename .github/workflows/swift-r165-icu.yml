@@ -1,0 +1,113 @@
+name: Swift R165 ICU4C research
+
+# After review, pin draft #509's full head/base SHAs in SWIFT_R165_ICU_HEAD
+# and SWIFT_R165_ICU_BASE, then add (or re-add) the swift-r165-icu label.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  swift-r165-icu:
+    name: Swift R165 ICU4C on macOS arm64
+    if: >-
+      github.repository == 'juev/lists' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'swift-r165-icu' &&
+      github.event.pull_request.number == 509 &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.sha == vars.SWIFT_R165_ICU_HEAD &&
+      github.event.pull_request.base.sha == vars.SWIFT_R165_ICU_BASE
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      REVIEWED_HEAD: ${{ vars.SWIFT_R165_ICU_HEAD }}
+      REVIEWED_PR_BASE: ${{ vars.SWIFT_R165_ICU_BASE }}
+      REVIEWED_PROBE_TREE: e89c34c1f85ad523bdc46882025ad8ca2912a518
+    steps:
+      - name: Check out the reviewed draft head with its history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ vars.SWIFT_R165_ICU_HEAD }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify provenance and reconstruct the reviewed probe tree
+        id: probe
+        env:
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -Eeuo pipefail
+          trap 'printf "R165 setup error at line %s (no comparison verdict)\n" "$LINENO" >&2; exit 2' ERR
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted &&
+             "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+          printf 'runner=%s os=%s arch=%s\n' "$RUNNER_ENVIRONMENT" "$(uname -s)" "$(uname -m)"
+          [[ "$REVIEWED_HEAD" =~ ^[0-9a-f]{40}$ && "$REVIEWED_PR_BASE" =~ ^[0-9a-f]{40}$ &&
+             "$EVENT_HEAD" == "$REVIEWED_HEAD" && "$EVENT_BASE" == "$REVIEWED_PR_BASE" ]]
+          [[ "$(git rev-parse --verify 'HEAD^{commit}')" == "$REVIEWED_HEAD" ]]
+          [[ "$(git rev-parse --verify "${REVIEWED_PR_BASE}^{commit}")" == "$REVIEWED_PR_BASE" ]]
+          printf 'run=%s attempt=%s event_sha=%s workflow_sha=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA"
+          printf 'published_draft_head=%s head_tree=%s pr_base=%s\n' \
+            "$REVIEWED_HEAD" "$(git rev-parse 'HEAD^{tree}')" "$REVIEWED_PR_BASE"
+
+          oracle_base=914d9c32b9b0dd8451279b7dd87bec03b03e7056
+          oracle_tree=5f956f7e2773727b49cd3352789bdfbbbbde824e
+          [[ "$(git rev-parse --verify "${oracle_base}^{tree}")" == "$oracle_tree" ]]
+          git merge-base --is-ancestor "$oracle_base" "$REVIEWED_HEAD"
+          objects=$(git rev-parse --path-format=absolute --git-path objects)
+          temp=$(mktemp -d "$RUNNER_TEMP/swift-r165-icu.XXXXXX")
+          checkout="$temp/checkout"
+          git init --quiet --template= "$checkout"
+          printf '%s\n' "$objects" > "$checkout/.git/objects/info/alternates"
+
+          # The integrated head has unrelated Android changes. Import only these Git entries.
+          export GIT_INDEX_FILE="$temp/probe.index"
+          git -C "$checkout" read-tree "$oracle_base"
+          probe=docs/research/platform-native/collation/swift-icu
+          git ls-tree -r "$REVIEWED_HEAD" -- "$probe/"{README.md,candidate.swift,check_icu.py,file_control.c,run.sh,shim.c,shim.h} |
+            git -C "$checkout" update-index --index-info
+          tree=$(git -C "$checkout" write-tree)
+          printf 'oracle_base=%s oracle_tree=%s reconstructed_tree=%s reviewed_probe_tree=%s\n' \
+            "$oracle_base" "$oracle_tree" "$tree" "$REVIEWED_PROBE_TREE"
+          [[ "$tree" == "$REVIEWED_PROBE_TREE" ]]
+          local_commit=$(git -C "$checkout" -c commit.gpgsign=false \
+            -c user.name='Swift R165 research' -c user.email='r165@users.noreply.github.com' \
+            commit-tree "$tree" -p "$oracle_base" -m 'Ephemeral reviewed R165 probe tree')
+          unset GIT_INDEX_FILE
+          git -C "$checkout" checkout --quiet --detach "$local_commit"
+          [[ "$(git -C "$checkout" rev-parse 'HEAD^{commit}')" == "$local_commit" ]]
+          [[ "$(git -C "$checkout" rev-parse 'HEAD^{tree}')" == "$REVIEWED_PROBE_TREE" ]]
+          dirty=$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)
+          [[ -z "$dirty" ]]
+          printf 'ephemeral_probe_commit=%s (runner-local, not the published draft head)\n' "$local_commit"
+          printf 'path=%s\n' "$checkout" >> "$GITHUB_OUTPUT"
+
+      - name: Run the frozen native probe (controls and both ID orders)
+        env:
+          PROBE_CHECKOUT: ${{ steps.probe.outputs.path }}
+        run: |
+          if [[ -z "$PROBE_CHECKOUT" ]] || ! cd "$PROBE_CHECKOUT" ||
+             [[ "$(git rev-parse 'HEAD^{tree}')" != "$REVIEWED_PROBE_TREE" ]]; then
+            printf 'R165 setup error: missing or wrong probe checkout (no comparison verdict)\n' >&2
+            exit 2
+          fi
+          status=0
+          bash docs/research/platform-native/collation/swift-icu/run.sh "$REVIEWED_PROBE_TREE" || status=$?
+          case "$status" in
+            0) verdict='corpus match only; not R165 parity' ;;
+            1) verdict='comparison mismatch' ;;
+            2) verdict='setup/control error; no comparison verdict' ;;
+            *) verdict="unexpected probe exit $status; no comparison verdict"; status=2 ;;
+          esac
+          printf 'R165 ICU4C exit %s: %s\n' "$status" "$verdict"
+          exit "$status"

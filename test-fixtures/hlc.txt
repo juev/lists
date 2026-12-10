@@ -1,0 +1,19 @@
+# All ticks use device aaaaaaaaaaaa. Fields are separated by |.
+tick|1000|0000000003e8-0000-aaaaaaaaaaaa
+tick|1000|0000000003e8-0001-aaaaaaaaaaaa
+tick|999|0000000003e8-0002-aaaaaaaaaaaa
+observe|000000000400-fffe-bbbbbbbbbbbb
+observe|000000000399-ffff-bbbbbbbbbbbb
+observe|invalid
+observe|000000000٥00-ffff-bbbbbbbbbbbb
+tick|999|000000000400-ffff-aaaaaaaaaaaa
+tick|999|000000000401-0000-aaaaaaaaaaaa
+tick|1100|00000000044c-0000-aaaaaaaaaaaa
+valid|000000000001-0000-0123456789ab
+invalid|
+invalid|00000000000A-0000-0123456789ab
+invalid|000000000001-0000-0123456789aB
+invalid|000000000001:0000-0123456789ab
+invalid|000000000001-00000-0123456789ab
+invalid|000000000001-0000-0123456789ä
+invalid|000000000001-0000-0123456789a

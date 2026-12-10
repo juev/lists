@@ -1,0 +1,48 @@
+name: Go OCI research
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  go-oci:
+    name: Go OCI candidate
+    if: >-
+      github.repository == 'juev/lists' &&
+      github.event.label.name == 'go-oci' &&
+      github.event.pull_request.number == 509 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      REVIEWED_HEAD: ${{ github.event.pull_request.head.sha }}
+      CGO_ENABLED: '0'
+      GOOS: linux
+      GOARCH: amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Build Go and run the candidate image
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$REVIEWED_HEAD" ]]
+          git rev-parse HEAD 'HEAD^{tree}'
+          binary="$RUNNER_TEMP/lists-web-go"
+          go build -mod=readonly -trimpath -o "$binary" ./web/src
+          program_headers=$(readelf --program-headers "$binary")
+          if grep -q 'INTERP' <<< "$program_headers"; then
+            echo 'the Go binary requires a dynamic loader' >&2
+            exit 1
+          fi
+          file "$binary"
+          sha256sum "$binary"
+          bash docs/research/platform-native/check-go-image.sh "$binary"

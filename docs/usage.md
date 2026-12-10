@@ -161,7 +161,11 @@ Open Settings → Sync and choose the kind:
 
 On macOS and Android, Test connection asks the server with the address, user name and password as typed, before anything is saved, and says whether it answered. For WebDAV it also says when the folder at the address does not exist yet and the first sync will create it. Saving does not require the test.
 
+The web server takes sync settings from the environment. In the web interface, click the sync status to run a pass immediately. The standalone Go migration build can create a plaintext vault in an empty folder or WebDAV location, or join an existing one in `lists/`. Its first sync upgrades a format 1 header to format 2 and keeps the vault ID. In that build, `LISTS_SYNC=off` pauses sync while keeping its settings and progress.
+
 Use the same kind and the same address on every device. After that sync needs no attention: a small icon shows the state, and an error does not block work. With WebDAV and a folder the content of attachments moves after the tasks themselves; the icon on macOS and Settings → Sync on both apps show how many attachments still wait, and a file that the storage refuses does not stop the rest. On Android sync also runs in the background every 15 minutes, and a change made on the phone is sent even if the app is closed right after.
+
+Open a pending attachment in the web interface to fetch it from the folder or WebDAV storage ahead of the other files. If the file has not reached storage, the row shows the error and you can try again.
 
 The content of an attachment stays while its task is in the Trash, so a restored task gets its files back. Once the task is deleted for good (Empty Trash, clearing Completed) or the attachment is removed from a task, the file is deleted from the device. With WebDAV and a folder it is deleted from the storage and from the other devices too; with CalDAV, whose Trash is not shared, each device deletes it when the task is deleted for good there.
 
@@ -181,7 +185,7 @@ A forgotten passphrase cannot be recovered, and the data in the storage is lost 
 
 Storage cannot tell a device that something changed, so an edit made elsewhere waits for the next run: up to a minute in an open app. To shorten the wait, a device that uploads a change can ask the others to sync, and they do so within seconds.
 
-- **Mac app and web server**: give them the address of an [ntfy](https://ntfy.sh) server, the public `https://ntfy.sh` or your own, in Settings → Sync → Push server and in `LISTS_PUSH_SERVER`.
+- **Mac app and web server**: give them the address of an [ntfy](https://ntfy.sh) server, the public `https://ntfy.sh` or your own, in Settings → Sync → Push server and in `LISTS_PUSH_SERVER`. The standalone Go migration build uses the same server and topic as the Rust clients.
 - **Android**: install a [UnifiedPush](https://unifiedpush.org) app such as ntfy, open it once, then turn on Settings → Sync → "Sync at once after a change elsewhere". This works with the app closed too.
 
 The request carries no data, only "sync now"; tasks still travel through your storage. The Mac app and the web server that use the same ntfy server listen on one topic with a random name, so one request reaches them all; they agree on the name through the storage, with nothing to set up. A phone keeps the address its UnifiedPush app gave it and gets a request of its own. On a server open to everyone the name of the topic is the only protection: the ntfy server can see when you edit, not what. Devices may use different servers, as long as each can reach the others'; a device on another server keeps a topic of its own. The requests go out together after the sync run has finished, so an address that does not answer does not hold the run back.

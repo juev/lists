@@ -35,6 +35,27 @@ jobs:
         run: make lint
       - name: Test
         run: make test
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Check Go compatibility with the Rust store
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cargo build --locked --manifest-path core/Cargo.toml --example lists --example webdav
+          cargo build --locked --manifest-path web/Cargo.toml
+          LISTS_RUST_READER="$PWD/core/target/debug/examples/lists" \
+            LISTS_RUST_WEBDAV="$PWD/core/target/debug/examples/webdav" \
+            LISTS_RUST_WEB="$PWD/web/target/debug/lists-web" go test -count=1 ./...
+          go vet ./...
+          go build -trimpath -o "$RUNNER_TEMP/lists-web-go" ./web/src
+      - name: Smoke-test Go export downloads in Google Chrome
+        timeout-minutes: 2
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: node scripts/check-go-export-browser.mjs "$RUNNER_TEMP/lists-web-go" "$PWD/core/target/debug/examples/lists"
+      - name: Check the web token state
+        run: node web/src/token_state_check.mjs
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.20.2
@@ -105,7 +126,61 @@ jobs:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ runner.os }}-${{ hashFiles('android/app/build.gradle.kts') }}
       - name: Build the debug APK
-        run: make android
+        run: |
+          (cd core && cargo build --locked --example lists --example lists-probe)
+          LISTS_RUST_READER="$PWD/core/target/debug/examples/lists" make android
+      - name: Verify the native 2/4 to 2/5 derived rebuild and lists projection
+        working-directory: android
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --format='checkout=%H tree=%T'
+          migration=org.evsyukov.lists.NativeStoreDerivedUpgradeTest
+          lists=org.evsyukov.lists.NativeStoreListsTest
+          reports=app/build/test-results/testDebugUnitTest
+          probe="$GITHUB_WORKSPACE/core/target/debug/examples/lists-probe"
+          [[ -f "$probe" && -x "$probe" ]]
+          # The debug APK step already ran the unfiltered suite.
+          rm -f "$reports"/*.xml
+          LISTS_RUST_READER="$GITHUB_WORKSPACE/core/target/debug/examples/lists" \
+            LISTS_RUST_LISTS_PROBE="$probe" \
+            ./gradlew --console=plain --no-build-cache :app:testDebugUnitTest --rerun --tests "$migration" --tests "$lists"
+          python3 - "$reports" "$migration" "$lists" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          reports = Path(sys.argv[1])
+          migration, lists = sys.argv[2:]
+          suites = {
+              migration: {
+                  "rebuildsRealV4LikeRustAndReopensWithoutWriting",
+                  "schemaErrorDuringRebuildRollsBackOldVersionAndRows",
+                  "refusesUnsupportedOrDamagedFilesBeforeOpeningWritable",
+              },
+              lists: {
+                  "listsMatchRustOnIndependentFixturesAndReadTheLiveWal",
+                  "listsRefuseMissingAndDamagedPathsWithoutChangingThem",
+                  "listsRefuseOldDerivedAndUnknownSchemaWithoutUpgrading",
+              },
+          }
+          if {report.name for report in reports.glob("*.xml")} != {f"TEST-{cls}.xml" for cls in suites}:
+              sys.exit("expected exactly the migration and lists test reports")
+          for cls, expected in suites.items():
+              suite = ET.parse(reports / f"TEST-{cls}.xml").getroot()
+              cases = suite.findall("testcase")
+              counters = {"tests": str(len(expected)), "failures": "0", "errors": "0", "skipped": "0"}
+              if (suite.tag != "testsuite" or suite.get("name") != cls
+                      or any(suite.get(key) != value for key, value in counters.items())
+                      or len(cases) != len(expected)
+                      or {(case.get("classname"), case.get("name")) for case in cases} != {(cls, name) for name in expected}
+                      or list(suite.iter("testcase")) != cases
+                      or any(node.tag in {"testsuite", "testsuites", "failure", "error", "skipped", "flakyFailure", "rerunFailure"}
+                             for node in suite.iter() if node is not suite)):
+                  sys.exit(f"unexpected test report for {cls}")
+              for name in sorted(expected):
+                  print(f"PASS {cls}.{name}")
+              print(f"{cls}: {len(cases)} tests, 0 skipped, 0 failures, 0 errors")
+          PY
       # The release goes through R8, and a rule missing from proguard-rules.pro is a crash at run
       # time, not a build error. The APK is built as published, but for the x86_64 emulator and
       # signed with the debug key; the tag workflow builds the signed arm64 one.
@@ -159,6 +234,29 @@ jobs:
         run: make apple
       - name: Run the Swift tests
         run: make apple-test
+      - name: Check Swift compatibility with the Rust store
+        run: |
+          cargo build --locked --manifest-path core/Cargo.toml --example lists
+          swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/clock-swift" \
+            apple/Shared/LogicalClock.swift docs/research/platform-native/check-hlc-swift.swift
+          "$RUNNER_TEMP/clock-swift" test-fixtures/hlc.txt
+          swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/store-swift" \
+            apple/Shared/LogicalClock.swift apple/Shared/NativeStore.swift \
+            docs/research/platform-native/check-store-swift.swift
+          TMPDIR="$RUNNER_TEMP" python3 docs/research/platform-native/check-native-rename.py \
+            core/target/debug/examples/lists "$RUNNER_TEMP/store-swift"
+          swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/contention-swift" \
+            apple/Shared/LogicalClock.swift apple/Shared/NativeStore.swift \
+            apple/Shared/StoreLocation.swift \
+            docs/research/platform-native/contention-writer-swift.swift
+          TMPDIR="$RUNNER_TEMP" python3 docs/research/platform-native/check-swift-contention.py \
+            core/target/debug/examples/lists "$RUNNER_TEMP/contention-swift"
+          cargo build --locked --manifest-path core/Cargo.toml --example lists-probe
+          swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/lists-swift" \
+            apple/Shared/LogicalClock.swift apple/Shared/NativeStore.swift \
+            docs/research/platform-native/read-lists-swift.swift
+          TMPDIR="$RUNNER_TEMP" python3 docs/research/platform-native/check-lists-swift.py \
+            core/target/debug/examples/lists-probe "$RUNNER_TEMP/lists-swift"
       # A build that compiles can still stop at launch, as 0.3.1 did (#239, #240).
       - name: Start the app
         run: ./scripts/check-launch.sh apple/build/Build/Products/Debug/Lists.app debug

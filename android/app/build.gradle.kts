@@ -71,6 +71,7 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }
+    sourceSets.getByName("test").resources.srcDir(rootProject.file("../test-fixtures"))
 }
 
 // The screenshots are kept with the tests; `make android` compares them, `make android-screenshots` records them anew.

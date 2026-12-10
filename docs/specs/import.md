@@ -8,6 +8,10 @@ Move data from another manager with a single file. The format is detected from t
 
 The entry point is the "File → Import…" menu on macOS, the settings on Android, and the sidebar of the web interface.
 
+The development Go web server (#508) implements only I11 at `POST /api/import`. It takes raw Lists JSON v1 bytes (up to 64 MiB), ignores the `name` query value and needs an authenticated browser session with `X-Lists`. Its report has `source`, `lists`, `tasks`, `attachments` and `notes`, like the Rust route. Invalid input returns 400; an oversized body returns 413. The Go route does not write a temporary import file or add an Undo entry.
+
+In contrast, the Rust web route accepts write tokens and uses the core's multi-format importer, activity log and sync wakeup. It also does not add a browser-session Undo entry. The other source formats below are not supported by the Go route, and error details can differ. The shipped server is unchanged.
+
 ## Requirements
 
 - I1. **2Do**, a `.2dodb` file ("Save a Copy…" or the automatic copies in `~/Library/Containers/com.guidedways.TodoMac/Data/Library/Application Support/Backups`). It is a zip with the SQLite database `2do.db` and a folder of attachments. Imported: regular lists with their colour; tasks with title, note, due date (with time), start date, priority, tags, completion, nesting, the project flag, link and attachment files.

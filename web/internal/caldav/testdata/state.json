@@ -1,0 +1,15 @@
+[
+  {
+    "name": "filters invalid field keys and stamps independently",
+    "body": {"f":{"title":["Go and Rust","000000000001-0000-aaaaaaaaaaaa"],"due":[null,"000000000002-0000-aaaaaaaaaaaa"],"":[true,"000000000001-0000-aaaaaaaaaaaa"],"bad":[1,"000000000001-0000-AAAAAAAAAAAA"]},"a":{"a1":{"name":["notes.txt","000000000003-0000-aaaaaaaaaaaa"],"deleted":[false,"bad"]},"a2":{"name":["removed","bad"]}},"ignored":42},
+    "want": {"f":{"title":["Go and Rust","000000000001-0000-aaaaaaaaaaaa"],"due":[null,"000000000002-0000-aaaaaaaaaaaa"]},"a":{"a1":{"name":["notes.txt","000000000003-0000-aaaaaaaaaaaa"]},"a2":{}}}
+  },
+  {"name":"missing field map", "body":{"a":{}}, "want":null},
+  {"name":"null attachment map", "body":{"f":{},"a":null}, "want":null},
+  {"name":"null attachment registers", "body":{"f":{},"a":{"a1":null}}, "want":null},
+  {"name":"wrong stamp type", "body":{"f":{"title":["x",null]}}, "want":null},
+  {"name":"wrong tuple size", "body":{"f":{"title":["x","000000000001-0000-aaaaaaaaaaaa",true]}}, "want":null},
+  {"name":"empty but valid", "body":{"f":{}}, "want":{"f":{}}},
+  {"name":"duplicate fields map", "body":"{\"f\":{},\"f\":{}}", "want":null},
+  {"name":"duplicate attachment map", "body":"{\"f\":{},\"a\":{},\"\\u0061\":{}}", "want":null}
+]
