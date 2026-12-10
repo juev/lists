@@ -34,37 +34,53 @@ type ImportJSON struct {
 	SkippedAttachments int
 }
 
+// Import error categories that callers can check without exposing parser details.
+var (
+	ErrImportUTF8         = errors.New("the file is not UTF-8 text")
+	ErrImportFormat       = errors.New("unknown import format: expected Lists JSON")
+	ErrImportNewerVersion = errors.New("newer Lists JSON version")
+)
+
+type importVersionError struct{ version uint64 }
+
+func (e importVersionError) Error() string {
+	return fmt.Sprintf("the export uses version %d of the format, this version understands version %d; update the app", e.version, exportVersion)
+}
+
+func (e importVersionError) Is(target error) bool {
+	return target == ErrImportNewerVersion && e.version > exportVersion
+}
+
 // DecodeImportJSON validates the envelope before any writes. Inside v1, follow the
 // reference's handling of absent or ill-typed fields, including unrecognized rules.
 func DecodeImportJSON(data []byte) (ImportJSON, error) {
 	if !utf8.Valid(data) {
-		return ImportJSON{}, errors.New("the file is not UTF-8 text")
+		return ImportJSON{}, ErrImportUTF8
 	}
 	for len(data) >= 3 && bytes.HasPrefix(data, []byte("\ufeff")) {
 		data = data[3:]
 	}
 	data = bytes.TrimLeftFunc(data, unicode.IsSpace)
-	unknown := errors.New("unknown import format: expected Lists JSON")
 	allowDuplicateNames := jsontext.AllowDuplicateNames(true) // serde reads objects as maps
 	if err := validateImportJSON(jsontext.NewDecoder(bytes.NewReader(data), allowDuplicateNames)); err != nil {
 		return ImportJSON{}, fmt.Errorf("not valid Lists JSON: %w", err)
 	}
 	if data[0] != '{' {
-		return ImportJSON{}, unknown
+		return ImportJSON{}, ErrImportFormat
 	}
 	var root map[string]json.RawMessage
 	if err := jsonv2.Unmarshal(data, &root, allowDuplicateNames); err != nil {
 		return ImportJSON{}, fmt.Errorf("not valid Lists JSON: %w", err)
 	}
 	if importValue[string](root["format"]) != exportFormat {
-		return ImportJSON{}, unknown
+		return ImportJSON{}, ErrImportFormat
 	}
 	version, err := strconv.ParseUint(string(root["version"]), 10, 64)
 	if err != nil {
 		version = 0
 	}
 	if version != exportVersion {
-		return ImportJSON{}, fmt.Errorf("the export uses version %d of the format, this version understands version %d; update the app", version, exportVersion)
+		return ImportJSON{}, importVersionError{version: version}
 	}
 	var out ImportJSON
 	objects := func(key string) []json.RawMessage { return importValue[[]json.RawMessage](root[key]) }

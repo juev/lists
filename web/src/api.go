@@ -866,6 +866,59 @@ func webRoutesWithTokens(version string, db *sql.DB, dir, password string, secur
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.WriteHeader(200)
 			_, _ = w.Write(body)
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/import":
+			if callerToken != nil {
+				apiError(w, 403, "this needs a session of the web interface")
+				return
+			}
+			if db == nil {
+				apiError(w, 503, "task store unavailable")
+				return
+			}
+			if r.ContentLength > callMaxBody {
+				apiError(w, 413, "too large")
+				return
+			}
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, callMaxBody))
+			if err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					apiError(w, 413, "too large")
+				} else {
+					apiError(w, 400, "unreadable body")
+				}
+				return
+			}
+			// I11 identifies the format from the bytes, never the file name.
+			parsed, err := store.DecodeImportJSON(body)
+			if err != nil {
+				message := "invalid: not valid Lists JSON"
+				switch {
+				case errors.Is(err, store.ErrImportUTF8):
+					message = "invalid: the file is not UTF-8 text"
+				case errors.Is(err, store.ErrImportFormat):
+					message = "invalid: unknown import format: expected Lists JSON"
+				case errors.Is(err, store.ErrImportNewerVersion):
+					message = "invalid: the export uses a newer Lists JSON version; update the app"
+				}
+				apiError(w, 400, message)
+				return
+			}
+			// Read and validate outside the lock; serialize the live-session
+			// check and the transaction with /api/call, uploads and logout.
+			mu.Lock()
+			if status, message := checkLive(callerToken, cookie, tokenWrite); status != 0 {
+				mu.Unlock()
+				apiError(w, status, message)
+				return
+			}
+			report, err := writeListsImport(r.Context(), db, parsed, time.Now())
+			mu.Unlock()
+			if err != nil {
+				apiError(w, 500, "could not import Lists JSON")
+				return
+			}
+			apiJSON(w, 200, report)
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/tasks" || r.URL.Path == "/api/overview"):
 			if db == nil {
 				apiError(w, 503, "task store unavailable")

@@ -18,18 +18,24 @@ import (
 )
 
 type listsImportReport struct {
-	Source                    string
-	Lists, Tasks, Attachments int
-	Notes                     []string
+	Source      string   `json:"source"`
+	Lists       int      `json:"lists"`
+	Tasks       int      `json:"tasks"`
+	Attachments int      `json:"attachments"`
+	Notes       []string `json:"notes"`
 }
 
-// importListsJSON imports Lists v1 into an existing store. A commit error is
-// returned as such; it does not certify that the transaction was rolled back.
 func importListsJSON(ctx context.Context, db *sql.DB, data []byte, now time.Time) (listsImportReport, error) {
 	parsed, err := store.DecodeImportJSON(data)
 	if err != nil {
 		return listsImportReport{}, err
 	}
+	return writeListsImport(ctx, db, parsed, now)
+}
+
+// writeListsImport imports preflighted Lists v1 into an existing store. A
+// commit error does not certify that the transaction was rolled back.
+func writeListsImport(ctx context.Context, db *sql.DB, parsed store.ImportJSON, now time.Time) (listsImportReport, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return listsImportReport{}, err
