@@ -15,7 +15,7 @@ import (
 	"github.com/juev/lists/web/internal/syncwire"
 )
 
-func compactPlainRegisters(ctx context.Context, db *sql.DB, remote syncFiles, checkVault func() error, device string, now time.Time) error {
+func compactRegisters(ctx context.Context, db *sql.DB, remote syncFiles, checkVault func() error, device string, now time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

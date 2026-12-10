@@ -12,7 +12,7 @@ import (
 	"github.com/juev/lists/web/internal/store"
 )
 
-func prunePlainBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, now time.Time, checkBinding func() error) ([]error, error) {
+func pruneSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, now time.Time, checkBinding func() error) ([]error, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err

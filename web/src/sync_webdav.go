@@ -26,7 +26,7 @@ func exchangePlainWebDAVBlobs(ctx context.Context, db *sql.DB, local *os.Root, a
 	if err != nil {
 		return syncBlobReport{}, err
 	}
-	return exchangePlainBlobs(ctx, db, local, webDAVBlobFiles{remote}, maxFile, func() error { return verifyPlainVault(remote, vault) })
+	return exchangeSyncBlobs(ctx, db, local, webDAVBlobFiles{remote}, maxFile, func() error { return verifyPlainVault(remote, vault) })
 }
 
 func openPlainWebDAVBinding(ctx context.Context, db *sql.DB, address, user, password string) (*webdav.Store, string, error) {
@@ -34,10 +34,14 @@ func openPlainWebDAVBinding(ctx context.Context, db *sql.DB, address, user, pass
 	if err != nil {
 		return nil, "", err
 	}
-	vault, err := openPlainSyncBinding(ctx, db, remote, "webdav", func(config storedSyncConfig) (bool, error) {
-		return remote.Matches(config.URL, config.User), nil
-	})
+	vault, err := openPlainSyncBinding(ctx, db, remote, "webdav", webDAVBindingMatch(remote))
 	return remote, vault, err
+}
+
+func webDAVBindingMatch(remote *webdav.Store) func(storedSyncConfig) (bool, error) {
+	return func(config storedSyncConfig) (bool, error) {
+		return remote.Matches(config.URL, config.User), nil
+	}
 }
 
 type webDAVBlobFiles struct{ *webdav.Store }
@@ -56,15 +60,7 @@ func (s webDAVBlobFiles) uploadBlob(ctx context.Context, name, digest string, so
 		return false, errors.New("attachment size cannot be verified")
 	}
 	verify := func(body io.Reader) error {
-		// In particular, verify an empty blob without reading an unlimited response.
-		limited := &io.LimitedReader{R: body, N: size + 1}
-		if err := verifySyncBlob(ctx, io.Discard, limited, digest, uint64(size)); err != nil {
-			return err
-		}
-		if limited.N != 1 {
-			return errors.New("WebDAV attachment differs from its upload size")
-		}
-		return nil
+		return verifySyncBlobSize(ctx, body, digest, size)
 	}
 	return s.PutStream(name, source, size, verify, checkBinding)
 }

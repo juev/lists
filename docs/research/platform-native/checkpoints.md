@@ -104,9 +104,23 @@ builds nor the default branch should switch to the replacement before parity.
   with a lost reply, Go verifies the existing file and records it
   without another upload. After a complete pull, Go removes unneeded
   content on WebDAV and queues the `gone` register (S13, S34, S47, S48).
-- These tests use an existing plaintext WebDAV vault. The server does
-  not yet run sync. Fetch on demand, encryption, and migration from
-  the old vault layout remain open.
+- These tests use an existing plaintext WebDAV vault.
+
+## Encrypted folder and WebDAV exchange
+
+- `TestEncryptedSyncWithRust` takes over a database already synced by
+  Rust to a format-4 vault. On folder and WebDAV, Go reads Rust changes
+  and attachments. Rust reads the Go journal and attachment, and a fresh
+  Rust device reads the Go snapshot after compaction (S54, S55).
+- On both transports a wrong passphrase leaves the sync binding and log
+  sequence unchanged. A truncated register file leaves the peer cursor
+  in place. A file copied to a different path fails authentication, and
+  an attachment truncated after a complete chunk is not published
+  locally. The next pass reads the restored bytes (S57, S58).
+- This covers exchange in an existing encrypted vault. The Go server
+  still disables sync. Turning encryption on, changing the passphrase,
+  joining a vault from a previously unencrypted Go store, and fetch on
+  demand remain open.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

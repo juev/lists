@@ -26,6 +26,10 @@ func exchangePlainFolderRegisters(ctx context.Context, db *sql.DB, folder *os.Ro
 }
 
 func exchangePlainRegisters(ctx context.Context, db *sql.DB, remote syncFiles, vault string, now time.Time) (registerSyncReport, error) {
+	return exchangeRegisters(ctx, db, remote, now, func() error { return verifyPlainVault(remote, vault) })
+}
+
+func exchangeRegisters(ctx context.Context, db *sql.DB, remote syncFiles, now time.Time, checkVault func() error) (registerSyncReport, error) {
 	var report registerSyncReport
 	if err := refuseUnmovedLogs(remote); err != nil {
 		return report, err
@@ -45,7 +49,7 @@ func exchangePlainRegisters(ctx context.Context, db *sql.DB, remote syncFiles, v
 	for len(remaining) != 0 {
 		missing := map[string]uint64{}
 		for _, peer := range remaining {
-			count, gap, err := pullPlainPeer(ctx, db, remote, vault, peer, index[peer])
+			count, gap, err := pullSyncPeer(ctx, db, remote, checkVault, peer, index[peer])
 			report.Pulled += count
 			if err != nil {
 				return report, err
@@ -68,7 +72,6 @@ func exchangePlainRegisters(ctx context.Context, db *sql.DB, remote syncFiles, v
 			return report, errors.New("sync log gap has no covering snapshot")
 		}
 	}
-	checkVault := func() error { return verifyPlainVault(remote, vault) }
 	if err := checkVault(); err != nil {
 		return report, err
 	}
@@ -81,11 +84,11 @@ func exchangePlainRegisters(ctx context.Context, db *sql.DB, remote syncFiles, v
 	if err != nil {
 		return report, err
 	}
-	return report, compactPlainRegisters(ctx, db, remote, checkVault, local, now)
+	return report, compactRegisters(ctx, db, remote, checkVault, local, now)
 }
 
 // gap is the missing sequence, or zero when the peer is up to date.
-func pullPlainPeer(ctx context.Context, db *sql.DB, remote syncFiles, vault, peer string, files peerSyncFiles) (count int, gap uint64, err error) {
+func pullSyncPeer(ctx context.Context, db *sql.DB, remote syncFiles, checkVault func() error, peer string, files peerSyncFiles) (count int, gap uint64, err error) {
 	cursor, err := syncPeerCursor(ctx, db, peer)
 	if err != nil {
 		return count, 0, err
@@ -104,7 +107,7 @@ func pullPlainPeer(ctx context.Context, db *sql.DB, remote syncFiles, vault, pee
 		if err != nil {
 			return count, 0, fmt.Errorf("read %s: %w", name, err)
 		}
-		if err := verifyPlainVault(remote, vault); err != nil {
+		if err := checkVault(); err != nil {
 			return count, 0, err
 		}
 		n, err := mergeSyncFile(ctx, db, peer, seq, snapshot, body)

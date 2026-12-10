@@ -55,12 +55,12 @@ func exchangePlainFolderBlobs(ctx context.Context, db *sql.DB, local, folder *os
 		return syncBlobReport{}, err
 	}
 	remote := folderSyncFiles{folder}
-	return exchangePlainBlobs(ctx, db, local, remote, maxFile, func() error { return verifyPlainVault(remote, vault) })
+	return exchangeSyncBlobs(ctx, db, local, remote, maxFile, func() error { return verifyPlainVault(remote, vault) })
 }
 
-// exchangePlainBlobs transfers content after the field pass. Its caller
+// exchangeSyncBlobs transfers content after the field pass. Its caller
 // serializes blob passes; field passes may continue while bytes are moving.
-func exchangePlainBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, maxFile uint64, checkVault func() error) (syncBlobReport, error) {
+func exchangeSyncBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote syncBlobFiles, maxFile uint64, checkVault func() error) (syncBlobReport, error) {
 	var report syncBlobReport
 	blobs, err := attachmentBlobs(local)
 	if err != nil {
@@ -114,7 +114,7 @@ func exchangePlainBlobs(ctx context.Context, db *sql.DB, local *os.Root, remote 
 			report.Waiting++
 		}
 	}
-	problems, err := prunePlainBlobs(ctx, db, blobs, remote, time.Now(), checkBinding)
+	problems, err := pruneSyncBlobs(ctx, db, blobs, remote, time.Now(), checkBinding)
 	report.Problems = append(report.Problems, problems...)
 	return report, err
 }
@@ -228,6 +228,18 @@ func verifySyncBlob(ctx context.Context, dest io.Writer, source io.Reader, diges
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != digest {
 		return errors.New("attachment content does not match its SHA-256")
+	}
+	return nil
+}
+
+func verifySyncBlobSize(ctx context.Context, source io.Reader, digest string, size int64) error {
+	// In particular, verify an empty blob without reading an unlimited response.
+	limited := &io.LimitedReader{R: source, N: size + 1}
+	if err := verifySyncBlob(ctx, io.Discard, limited, digest, uint64(size)); err != nil {
+		return err
+	}
+	if limited.N != 1 {
+		return errors.New("attachment differs from its upload size")
 	}
 	return nil
 }

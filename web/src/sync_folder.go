@@ -54,6 +54,10 @@ func (s folderSyncFiles) Get(name string, limit int64) ([]byte, error) {
 	return readFolderFile(s.Root, name, limit)
 }
 
+func (s folderSyncFiles) OpenRead(name string) (io.ReadCloser, error) {
+	return openPinnedRegular(s.Root, name)
+}
+
 func (s folderSyncFiles) SyncDir(dir string) error {
 	return syncFolderDirectory(s.Root, dir)
 }
@@ -68,7 +72,11 @@ type storedSyncConfig struct {
 // openPlainFolderBinding continues an already initialized Rust folder setup.
 // The old process must have stopped before Go opens the data directory.
 func openPlainFolderBinding(ctx context.Context, db *sql.DB, folder *os.Root) (string, error) {
-	return openPlainSyncBinding(ctx, db, folderSyncFiles{folder}, "folder", func(config storedSyncConfig) (bool, error) {
+	return openPlainSyncBinding(ctx, db, folderSyncFiles{folder}, "folder", folderBindingMatch(folder))
+}
+
+func folderBindingMatch(folder *os.Root) func(storedSyncConfig) (bool, error) {
+	return func(config storedSyncConfig) (bool, error) {
 		if config.Path == "" {
 			return false, nil
 		}
@@ -81,7 +89,7 @@ func openPlainFolderBinding(ctx context.Context, db *sql.DB, folder *os.Root) (s
 			return false, err
 		}
 		return os.SameFile(configured, opened), nil
-	})
+	}
 }
 
 func verifyPlainFolderVault(folder *os.Root, expected string) error {
@@ -138,6 +146,10 @@ func logNameFromMarker(name string) string {
 }
 
 func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote syncFiles, kind string, matches func(storedSyncConfig) (bool, error)) (string, error) {
+	return bindSyncStorage(ctx, db, remote, kind, false, matches, func() (string, error) { return readPlainVault(remote) })
+}
+
+func bindSyncStorage(ctx context.Context, db *sql.DB, remote syncFiles, kind string, sealed bool, matches func(storedSyncConfig) (bool, error), openVault func() (string, error)) (string, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
@@ -148,16 +160,20 @@ func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote syncFiles, kin
 		return "", err
 	}
 	bindingKey := "go_" + kind + "_vault"
-	var config, bound, sequence string
+	if sealed {
+		bindingKey = "go_" + kind + "_sealed_vault"
+	}
+	var config, bound, sequence, rustSealed string
 	var pendingTransition bool
 	var firstQueued, lastQueued, queued uint64
 	if err := tx.QueryRowContext(ctx, `SELECT
 		coalesce((SELECT value FROM meta WHERE key='sync'),''),
 		coalesce((SELECT value FROM meta WHERE key=?),''),
 		coalesce((SELECT value FROM meta WHERE key='own_seq'),'0'),
-		EXISTS(SELECT 1 FROM meta WHERE key IN ('sealed_vault','clear_files','replace_remote','force_snapshot')),
+		coalesce((SELECT value FROM meta WHERE key='sealed_vault'),''),
+		EXISTS(SELECT 1 FROM meta WHERE key IN ('clear_files','replace_remote','force_snapshot')),
 		coalesce(min(seq),0),coalesce(max(seq),0),count(*) FROM outbox`, bindingKey,
-	).Scan(&config, &bound, &sequence, &pendingTransition, &firstQueued, &lastQueued, &queued); err != nil {
+	).Scan(&config, &bound, &sequence, &rustSealed, &pendingTransition, &firstQueued, &lastQueued, &queued); err != nil {
 		return "", err
 	}
 	var settings storedSyncConfig
@@ -168,15 +184,15 @@ func openPlainSyncBinding(ctx context.Context, db *sql.DB, remote syncFiles, kin
 	if err != nil {
 		return "", err
 	}
-	if !same || pendingTransition {
-		return "", errors.New("storage does not match the database's current plaintext sync state")
+	if !same || pendingTransition || (!sealed && rustSealed != "") {
+		return "", errors.New("storage does not match the database's current sync state")
 	}
-	vault, err := readPlainVault(remote)
+	vault, err := openVault()
 	if err != nil {
 		return "", err
 	}
-	if bound != "" && bound != vault {
-		return "", errors.New("storage does not match the database's current plaintext sync state")
+	if (bound != "" && bound != vault) || (sealed && rustSealed != vault) {
+		return "", errors.New("storage does not match the database's current sync state")
 	}
 	if bound != "" {
 		return vault, tx.Commit()
@@ -268,44 +284,73 @@ func readFolderFile(folder *os.Root, name string, limit int64) ([]byte, error) {
 }
 
 func (folder folderSyncFiles) Put(target string, body []byte, replace bool, beforePublish func() error) error {
-	parent := path.Dir(target)
-	if err := folder.MkdirAll(parent, 0700); err != nil {
-		return err
-	}
-	part := parent + "/.lists-" + rand.Text() + ".part"
-	file, err := folder.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer folder.Remove(part)
-	_, err = file.Write(body)
-	if err == nil {
-		err = file.Sync()
-	}
-	if err := errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	if err := beforePublish(); err != nil {
-		return err
-	}
-	// Snapshots can be rewritten at the same sequence; logs are immutable.
-	if replace {
-		if err := folder.Rename(part, target); err != nil {
-			return err
-		}
-	} else if err := folder.Link(part, target); err != nil {
-		if !errors.Is(err, fs.ErrExist) {
-			return err
-		}
-		existing, err := folder.Get(target, int64(len(body)))
+	verify := func(source io.Reader) error {
+		existing, err := io.ReadAll(io.LimitReader(source, int64(len(body))+1))
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(existing, body) {
 			return fmt.Errorf("different log already exists: %w", fs.ErrExist)
 		}
+		return nil
 	}
-	return folder.SyncDir(parent)
+	_, err := folder.publish(target, bytes.NewReader(body), replace, nil, verify, beforePublish)
+	return err
+}
+
+func (folder folderSyncFiles) PutStream(name string, source io.ReaderAt, size int64, verify func(io.Reader) error, beforePublish func() error) (bool, error) {
+	return folder.publish(name, io.NewSectionReader(source, 0, size), false, verify, verify, beforePublish)
+}
+
+func (folder folderSyncFiles) publish(target string, source io.Reader, replace bool, verifyStaged, verifyExisting func(io.Reader) error, beforePublish func() error) (bool, error) {
+	parent := path.Dir(target)
+	if err := folder.MkdirAll(parent, 0700); err != nil {
+		return false, err
+	}
+	part := parent + "/.lists-" + rand.Text() + ".part"
+	file, err := folder.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return false, err
+	}
+	defer folder.Remove(part)
+	_, err = io.Copy(file, source)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
+		return false, err
+	}
+	if verifyStaged != nil {
+		if err := folder.verifyFile(part, verifyStaged); err != nil {
+			return false, err
+		}
+	}
+	if err := beforePublish(); err != nil {
+		return false, err
+	}
+	// Snapshots can be rewritten at the same sequence; logs are immutable.
+	if replace {
+		if err := folder.Rename(part, target); err != nil {
+			return false, err
+		}
+	} else if err := folder.Link(part, target); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			return false, err
+		}
+		if err := folder.verifyFile(target, verifyExisting); err != nil {
+			return false, err
+		}
+		return false, folder.SyncDir(parent)
+	}
+	return true, folder.SyncDir(parent)
+}
+
+func (folder folderSyncFiles) verifyFile(name string, verify func(io.Reader) error) error {
+	file, err := folder.OpenRead(name)
+	if err != nil {
+		return err
+	}
+	return errors.Join(verify(file), file.Close())
 }
 
 func syncFolderDirectory(folder *os.Root, path string) error {
