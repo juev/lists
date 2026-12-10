@@ -193,6 +193,12 @@ jobs:
             docs/research/platform-native/contention-writer-swift.swift
           TMPDIR="$RUNNER_TEMP" python3 docs/research/platform-native/check-swift-contention.py \
             core/target/debug/examples/lists "$RUNNER_TEMP/contention-swift"
+          cargo build --locked --manifest-path core/Cargo.toml --example lists-probe
+          swiftc -swift-version 5 -warnings-as-errors -o "$RUNNER_TEMP/lists-swift" \
+            apple/Shared/LogicalClock.swift apple/Shared/NativeStore.swift \
+            docs/research/platform-native/read-lists-swift.swift
+          TMPDIR="$RUNNER_TEMP" python3 docs/research/platform-native/check-lists-swift.py \
+            core/target/debug/examples/lists-probe "$RUNNER_TEMP/lists-swift"
       # A build that compiles can still stop at launch, as 0.3.1 did (#239, #240).
       - name: Start the app
         run: ./scripts/check-launch.sh apple/build/Build/Products/Debug/Lists.app debug
