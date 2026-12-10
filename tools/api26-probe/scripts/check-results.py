@@ -15,7 +15,9 @@ The input is a bounded (<= 512 KiB) JSON document. It carries the facts a decisi
 * ``apk`` -- the checked, built and installed-on-guest digests;
 * ``install``, ``package`` -- the bounded install log and the observed package facts;
 * ``provenance`` + ``source_bytes`` -- the checkout/head/base attestation and the exact
-  bytes it names, so every declared digest is recomputed here;
+  bytes it names, so every declared digest is recomputed here. A Kotlin source the pinned
+  base does not track is a stated absence, not a digest of emptiness: there is no base
+  version to recompute and this file holds no Git objects to re-prove the tree with;
 * ``manifest`` + ``fixtures`` -- the generated fixture manifest and the fixture bytes, so
   the manifest is checked against the bytes rather than against a written-down hash;
 * ``markers`` -- the Activity lifecycle and build facts as structured fields;
@@ -335,12 +337,13 @@ def evaluate(doc):
         base_sha = row.get("base_sha256")
         blob_id = row.get("git_blob")
         size = row.get("bytes")
+        absent = row.get("base_absent")
+        if absent is not None and absent is not True:
+            fail(f"provenance: {name} base_absent is {absent!r}, not 1")
         if not isinstance(head_sha, str) or not HEX64.fullmatch(head_sha):
             fail(f"provenance: {name} head_sha256 is malformed")
         if not isinstance(copy_sha, str) or not HEX64.fullmatch(copy_sha):
             fail(f"provenance: {name} copy_sha256 is malformed")
-        if not isinstance(base_sha, str) or not HEX64.fullmatch(base_sha):
-            fail(f"provenance: {name} base_sha256 is malformed")
         if not isinstance(blob_id, str) or not HEX40.fullmatch(blob_id):
             fail(f"provenance: {name} git_blob is malformed")
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
@@ -349,8 +352,11 @@ def evaluate(doc):
                            f"provenance: source {name}")
         copy = source_blob(f"tools/api26-probe/app/src/main/java/org/evsyukov/lists/{name}",
                            f"provenance: compiled copy {name}")
-        base = source_blob(f"base:android/app/src/main/java/org/evsyukov/lists/{name}",
-                           f"provenance: base source {name}")
+        # An absent key is an absent base version, not a malformed blob: only bytes that were
+        # actually carried are decoded, so a stated absence reports its own reason below.
+        base_key = f"base:android/app/src/main/java/org/evsyukov/lists/{name}"
+        base = (source_blob(base_key, f"provenance: base source {name}")
+                if base_key in sources else None)
         if head is not None:
             if isinstance(head_sha, str) and sha256(head) != head_sha:
                 fail(f"provenance: the checkout's {name} differs from the receipt")
@@ -359,10 +365,34 @@ def evaluate(doc):
             if isinstance(blob_id, str) and git_blob_id(head) != blob_id:
                 fail(f"provenance: the checkout's {name} git blob is "
                      f"{git_blob_id(head)}, not the receipt's {blob_id}")
-        if base is None:
-            fail(f"provenance: the base {name} bytes are missing; cannot verify base_sha256")
-        elif isinstance(base_sha, str) and sha256(base) != base_sha:
-            fail(f"provenance: the base {name} differs from the receipt's base_sha256")
+        if absent is True:
+            # #509 adds this file, so the pinned base may not track it at all. The receipt
+            # records the `git ls-tree <base> -- <path>` answer taken at collection; this
+            # gate has no base objects and cannot re-prove a missing tree entry, so it
+            # checks the statement's consistency: the absence names the same base commit as
+            # the attestation, and it carries neither a base digest nor base bytes. It is
+            # never filled in from the head.
+            if base_sha is not None:
+                fail(f"provenance: {name} states a base absence and a base_sha256")
+            commit = row.get("base_commit")
+            if not isinstance(commit, str) or not HEX40.fullmatch(commit):
+                fail(f"provenance: {name} base absence names no base commit")
+            elif commit != fields.get("pr_base"):
+                fail(f"provenance: {name} base absence is recorded against {commit}, "
+                     f"not the attested base {fields.get('pr_base')}")
+            if base is not None:
+                fail(f"provenance: {name} states a base absence and carries base bytes")
+        else:
+            if not isinstance(base_sha, str) or not HEX64.fullmatch(base_sha):
+                fail(f"provenance: {name} base_sha256 is malformed")
+            if base is None:
+                fail(f"provenance: the base {name} bytes are missing; "
+                     "cannot verify base_sha256")
+            elif not base:
+                fail(f"provenance: the base {name} is empty; a declared base blob must "
+                     "be nonempty")
+            elif isinstance(base_sha, str) and sha256(base) != base_sha:
+                fail(f"provenance: the base {name} differs from the receipt's base_sha256")
         if copy is not None and isinstance(copy_sha, str) and sha256(copy) != copy_sha:
             fail(f"provenance: the compiled copy of {name} differs from the receipt")
         if isinstance(head_sha, str) and isinstance(copy_sha, str) and head_sha != copy_sha:
@@ -375,6 +405,11 @@ def evaluate(doc):
         head_sha = row.get("head_sha256")
         base_sha = row.get("base_sha256")
         blob_id = row.get("git_blob")
+        if "base_absent" in row:
+            # The core file predates the branch; an absence claim for it is not a fact this
+            # probe may attest, so it is refused instead of being read as a verified base.
+            fail("provenance: core/src/db.rs declares a base absence; the pinned base "
+                 "must track it")
         if not isinstance(head_sha, str) or not HEX64.fullmatch(head_sha):
             fail("provenance: core/src/db.rs head_sha256 is malformed")
         if not isinstance(base_sha, str) or not HEX64.fullmatch(base_sha):
@@ -392,6 +427,9 @@ def evaluate(doc):
         if base is None:
             fail("provenance: the base core/src/db.rs bytes are missing; "
                  "cannot verify base_sha256")
+        elif not base:
+            fail("provenance: the base core/src/db.rs is empty; a declared base blob must "
+                 "be nonempty")
         elif isinstance(base_sha, str) and sha256(base) != base_sha:
             fail("provenance: the base core/src/db.rs differs from the receipt's base_sha256")
 

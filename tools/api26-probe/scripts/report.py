@@ -100,6 +100,8 @@ SOURCE_PATHS = (
 )
 # The base version of each contract source, written by provenance.sh, so the gate can
 # recompute the promised base_sha256 and git blob from bounded bytes instead of trusting it.
+# A Kotlin source that the pinned base does not track has no base bytes at all: its
+# provenance row states the absence instead, so this list is a bound, not a quota.
 BASE_SOURCE_PATHS = (
     "android/app/src/main/java/org/evsyukov/lists/NativeStore.kt",
     "android/app/src/main/java/org/evsyukov/lists/LogicalClock.kt",
@@ -175,6 +177,20 @@ def parse_provenance(raw):
                            "base_sha256": contract.group(4),
                            "git_blob": contract.group(5),
                            "bytes": int(contract.group(6))}
+            continue
+        absent = re.match(
+            r"^(NativeStore\.kt|LogicalClock\.kt) "
+            r"head_sha256=([0-9a-f]{64}) copy_sha256=([0-9a-f]{64}) "
+            r"base_absent=1 base_commit=([0-9a-f]{40}) "
+            r"git_blob=([0-9a-f]{40}) bytes=(\d+)$", row)
+        if absent:
+            name = absent.group(1)
+            files[name] = {"head_sha256": absent.group(2),
+                           "copy_sha256": absent.group(3),
+                           "base_absent": True,
+                           "base_commit": absent.group(4),
+                           "git_blob": absent.group(5),
+                           "bytes": int(absent.group(6))}
             continue
         core = re.match(r"^core/src/db\.rs head_sha256=([0-9a-f]{64}) "
                         r"base_sha256=([0-9a-f]{64}) git_blob=([0-9a-f]{40})$", row)
@@ -257,7 +273,29 @@ def fixture_bundle(errors):
     return fixtures, violations
 
 
-def source_bundle(out, errors):
+def base_entry_state(path):
+    """Classify a base path so a failed stat is never read as the attested absence.
+
+    ``lstat_type`` folds "there is no such entry" and a failed stat into ``unavailable``.
+    Here only ``FileNotFoundError`` may realise the absence provenance.txt declares; every
+    other outcome is an existing entry or a stat error, and both contradict the absence.
+    """
+    try:
+        mode = Path(path).lstat().st_mode
+    except FileNotFoundError:
+        return "missing"
+    except OSError as exc:
+        return f"unreadable ({type(exc).__name__}: {exc})"
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISDIR(mode):
+        return "directory"
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    return "special"
+
+
+def source_bundle(out, errors, absent_base=()):
     sources = {}
     for rel in SOURCE_PATHS:
         path = Path(rel)
@@ -271,19 +309,33 @@ def source_bundle(out, errors):
             continue
         sources[rel] = blob(data)
     # The base bytes are what base_sha256 promises; without them the digest cannot be
-    # recomputed, so a missing base is a verdict failure rather than a silent waiver.
+    # recomputed, so a missing base is a verdict failure rather than a silent waiver. The one
+    # exception is a path that provenance.txt says the pinned base tree does not track, and
+    # only a name with no entry at all may realise that absence. An existing entry (empty or
+    # not), a non-regular entry or a failed stat/read is a contradiction, so it refuses the
+    # package instead of degrading to a note that disappears on replay.
+    contradictions = []
     for rel in BASE_SOURCE_PATHS:
         path = out / "base" / rel
-        kind = lstat_type(path)
-        if kind != "file":
-            errors.append(f"base source {rel} is a {kind}, not a regular file")
+        state = base_entry_state(path)
+        if state == "missing":
+            if rel not in absent_base:
+                errors.append(f"base source {rel} is missing")
+            continue
+        if rel in absent_base:
+            contradictions.append(
+                f"base source {rel} cannot stand in for the declared absence ({state}); "
+                f"refusing to package a contradicted absence")
+            continue
+        if state != "file":
+            errors.append(f"base source {rel} is not a regular file ({state})")
             continue
         data = read_bytes(path, INPUT_CAP + 1)
         if not data:
             errors.append(f"base source {rel} is missing or empty")
             continue
         sources[f"base:{rel}"] = blob(data)
-    return sources
+    return sources, contradictions
 
 
 def first_token(path):
@@ -297,7 +349,8 @@ def observed_version(path):
 
 
 def collect(out):
-    """Returns (document, integrity_problems). Missing facts are verdict failures."""
+    """Returns (document, verdict_problems, contradictions). Missing facts are verdict
+    failures; a contradicted base absence is a packaging refusal."""
     errors = []
 
     identity = {key: read_text(out / "runtime" / name, 65536).strip()
@@ -307,11 +360,21 @@ def collect(out):
     manifest_raw = read_bytes(manifest_path, INPUT_CAP + 1)
     manifest_blob = blob(manifest_raw) if manifest_raw else None
 
-    fixtures, violations = fixture_bundle(errors)
-    sources = source_bundle(out, errors)
-
     provenance_raw = read_bytes(out / "provenance.txt", 65536)
     fields, files = parse_provenance(provenance_raw)
+    # A Kotlin row that states the base does not carry the file is the only reason a base
+    # byte may be missing; the gate re-checks that statement against the bytes, so it cannot
+    # excuse a base version the row also digests.
+    absent_base = set()
+    for name, row in files.items():
+        if not (isinstance(row, dict) and row.get("base_absent") is True):
+            continue
+        for rel in BASE_SOURCE_PATHS:
+            if rel.rsplit("/", 1)[-1] == name:
+                absent_base.add(rel)
+
+    fixtures, violations = fixture_bundle(errors)
+    sources, contradictions = source_bundle(out, errors, absent_base)
 
     markers, done = markers_from_logcat(read_bytes(out / "runtime/logcat.txt", SCAN))
 
@@ -354,7 +417,7 @@ def collect(out):
         document["done"] = {"ok": False, "sha256": ""}
     if install_raw:
         document["install"] = blob(install_raw)
-    return document, errors
+    return document, errors, contradictions
 
 
 def serialize(document):
@@ -792,7 +855,7 @@ def main():
         print("integrity: INCOMPLETE")
         return 1
 
-    document, errors = collect(out)
+    document, errors, contradictions = collect(out)
     replay = serialize(document)
     if len(replay) > INPUT_CAP:
         print(f"FAIL replay-input.json is {len(replay)} bytes, over the {INPUT_CAP}-byte cap; "
@@ -802,6 +865,14 @@ def main():
     for problem in errors:
         # A missing fact is a verdict failure, but it must also be visible in the log.
         print(f"note: {problem}")
+    # A base absence that provenance.txt declares but the output directory contradicts, or
+    # one that cannot be inspected at all, is not a fact the gate can replay. Refuse to
+    # package instead of writing a document whose note only exists in this run's log.
+    for problem in contradictions:
+        print(f"FAIL {problem}")
+    if contradictions:
+        print("integrity: INCOMPLETE")
+        return 1
 
     try:
         receipts.mkdir(parents=True)

@@ -45,6 +45,13 @@ keep the run short and treat the pinned variables as the reviewed marker.
    into the probe module and records, for each file, the head hash, the copy hash (the
    bytes Gradle compiles), the base hash, the git blob and the size; the copy must equal
    the head. The base tree is fetched when the base branch moved after the branch was cut.
+   `git ls-tree` decides whether the pinned base tracks a file at all: #509 introduces the
+   two Kotlin sources, so a base without them is attested as `base_absent=1
+   base_commit=<pr_base>` instead of a hash of an empty file or of the head, while a base
+   that does track a file must yield its exact non-empty bytes (whose git blob id is the
+   tree entry's). A failed lookup, an unreadable object or a non-regular entry is an error,
+   never an absence. `core/src/db.rs` predates the branch, so its base version is always
+   required.
 2. `cargo run --example api26_fixtures` writes the fixtures with the core's own store code:
    A (checkpointed WAL store, header 2/2), B (A's main file plus a committed
    uncheckpointed WAL, no `-shm`), C (the same rows in a rollback journal, header 1/1) and
@@ -87,7 +94,13 @@ The document carries only the facts a decision needs:
 - `apk` — the checked, built and installed-on-guest digests, which must agree;
 - `install`, `package` — the bounded install log and the observed `pm path`/`versionName`;
 - `provenance` + `source_bytes` — the attestation and the exact source bytes it names, so
-  every declared head/copy/base digest is recomputed inside the gate;
+  every declared head/copy/base digest is recomputed inside the gate. A Kotlin row with no
+  base version states the absence with the base commit it was read from at collection and
+  carries no base digest and no base bytes; the collector accepts that absence only for a
+  path with no entry at all, so an existing (even empty), non-regular or unreadable entry
+  refuses the package instead of becoming a note that vanishes on replay. The gate enforces
+  the row's consistency, but it holds no Git objects, so the tree lookup itself can only be
+  trusted as a statement about the pinned commit made by `provenance.sh` in that checkout;
 - `manifest` + `fixtures` — the generated fixture manifest and the fixture bytes, so the
   manifest is checked against the actual bytes, not against a hash written into it;
 - `markers` — `onCreate`/`onStart`, `android_sdk_int`, `build_fingerprint`, `files_dir`
