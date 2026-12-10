@@ -40,10 +40,10 @@ rm -f "app/build/test-results/testDebugUnitTest/TEST-$cls.xml"
 ```
 
 Require all three methods of `NativeStoreListsTest` to execute with zero skips,
-errors and failures in the fresh XML. The Rust comparator is **opt-in**: it
-skips if `LISTS_RUST_LISTS_PROBE` is unset. The ordinary Android workflow builds
-a different `lists` example. A green ordinary job does not prove this
-comparison ran; this focused command needs a separate, authorized hosted run.
+errors and failures in the fresh XML. The Rust comparator skips if
+`LISTS_RUST_LISTS_PROBE` is unset. The Android CI job sets it in the focused
+unit-test step and checks both the lists and derived-upgrade suites in fresh
+XML; the debug APK step alone does not prove the comparison ran.
 
 The comparator invokes the existing `lists-probe fixture` and
 `lists-probe lists` (actual `Store::lists` JSON). It clones a *closed* seed
