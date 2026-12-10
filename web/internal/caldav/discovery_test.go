@@ -193,3 +193,14 @@ func TestListObjectsDoesNotTreatRefusedEntriesAsMissing(t *testing.T) {
 		t.Fatalf("incomplete listing was reported as success: %+v (%v)", got, err)
 	}
 }
+
+func TestListObjectsRequiresConfirmationOfTheCalendar(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusMultiStatus)
+		fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:"/>`)
+	}))
+	defer server.Close()
+	if got, err := ListObjects(t.Context(), server.URL, "", "", "/cal/"); err == nil || len(got) != 0 {
+		t.Fatalf("an empty multistatus was treated as an empty collection: %+v (%v)", got, err)
+	}
+}

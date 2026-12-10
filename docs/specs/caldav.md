@@ -36,10 +36,10 @@ Out of scope: shared calendars with different permissions, invitations, VEVENT, 
 
 - C13. An existing object is written with `If-Match`, a new one with `If-None-Match: *`. A refusal by the server means the object has changed: it is read again, merged, and the write is repeated.
 - C14. An object that has disappeared from the server sends its task to the Trash on the device. An edit made on the device before that stays in the task and is visible after restoring it.
-- C15. A list deleted on one device is deleted on the others too: the deletion is recorded in the state of the calendar (C1). The calendar itself is deleted from the server only when no objects are left in it; until then it stays for the sake of the objects of foreign clients, and no device shows it as a list.
+- C15. A list deleted on one device is deleted on the others too: the deletion is recorded in the state of the calendar (C1). The calendar stays while any objects remain, including objects of foreign clients, and no device shows it as a list. A client removes the collection only after confirming that it is empty and only if that version is still current. If the server cannot confirm both, the collection stays.
 - C16. A repeated sync without edits writes nothing to the server.
 - C23. An object is read whole if it is no larger than 32 MB. A larger object, and an object that does not parse as iCalendar, does not become a task and is not overwritten; the rest syncs as usual, and the sync status shows an error with the address of the object. While the ETag of the object stays the same, it is not read again, and the error stays after every run. An object that has changed and has been read is accepted as usual.
-- C24. A calendar that is gone from a known address means the list is deleted only if no calendar for the list has been found at another address. A calendar with the same list identifier in the last segment of its address is the same calendar after a move: the list, its settings and its tasks stay in place, and nothing is deleted from the server.
+- C24. When a known calendar address is missing from discovery, the client checks that the server reports `404` at that address before treating the calendar as gone. A calendar with the same list identifier in the last segment of its new address is the same calendar: the list, its settings and its tasks stay in place, and nothing is deleted from the server. If no calendar for that list is found at another address, the list is deleted.
 
 ### Which side to keep
 

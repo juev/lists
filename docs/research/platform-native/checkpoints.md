@@ -151,9 +151,29 @@ builds nor the default branch should switch to the replacement before parity.
   already recorded locally. A rejected SQLite write leaves both the
   schedule and history intact. Rust reads the Go result, and the HTTP
   log confirms that neither client rewrites it (C11, C13, C16, C27).
-- Calendar removal and relocation, retargeting a move after the
-  destination copy exists, incremental reports, and server integration
-  remain open.
+- `TestCalDAVCollectionRelocationWithRust` moves the calendar home.
+  Go and Rust keep the same list, its settings and its task without
+  writing to the server. Go declines the new home while the old one
+  still exists. `TestCalDAVMissingCollectionDoesNotComeBack` checks
+  that a confirmed disappearance hides the list and sends its task to
+  the Trash without recreating either object (C24).
+- `TestCalDAVDeletedCollectionKeepsForeignEventWithRust` checks that
+  Rust reads the list deletion from Go and leaves a foreign `VEVENT`
+  intact. Go also leaves a later foreign `VTODO` in place. Once both
+  objects are gone, Go removes the empty collection using `If-Match`.
+  A task restored after the deletion moves to Inbox even if a peer
+  reads the list deletion first. A foreign object that reuses its old
+  address is left alone (C15).
+- On Radicale 3.8.2, a listing can return an ETag for a newer version
+  than the membership it lists. The disposable Radicale run inserted
+  a `VEVENT` during that gap. Go checks the collection export against
+  the listing ETag and kept the event. It removed a confirmed empty
+  collection, and the next depth-zero probe returned `404`. The old
+  Rust client still deletes an empty collection without `If-Match`;
+  the read/write race remains when that client sends the deletion.
+- Relocating a calendar involved in a pending task move, changing that
+  move's destination after its copy exists, incremental reports, and
+  server integration remain open.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

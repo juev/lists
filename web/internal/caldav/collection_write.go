@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -39,6 +40,107 @@ func CreateCalendar(ctx context.Context, address, user, password, home, slug, na
 		return "", fmt.Errorf("CalDAV MKCALENDAR: HTTP %d", r.StatusCode)
 	}
 	return target.EscapedPath(), c.patchCalendarState(ctx, target, state)
+}
+
+// CollectionMissing reports only an explicit 404 on a depth-zero collection probe.
+func CollectionMissing(ctx context.Context, address, user, password, href string) (bool, error) {
+	c, err := openDAV(address, user, password)
+	if err != nil {
+		return false, err
+	}
+	target, err := directory(c.base, href)
+	if err != nil {
+		return false, err
+	}
+	const body = `<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>`
+	r, err := c.request(ctx, "PROPFIND", target, body, http.Header{
+		"Depth": {"0"}, "Content-Type": {"application/xml; charset=utf-8"},
+	})
+	if err != nil {
+		return false, err
+	}
+	defer r.Body.Close()
+	switch r.StatusCode {
+	case http.StatusNotFound:
+		return true, nil
+	case http.StatusMultiStatus:
+		return false, nil
+	default:
+		return false, fmt.Errorf("CalDAV collection check: HTTP %d", r.StatusCode)
+	}
+}
+
+// DeleteEmptyCalendar deletes only a confirmed empty version of a calendar.
+func DeleteEmptyCalendar(ctx context.Context, address, user, password, href string) (bool, error) {
+	c, err := openDAV(address, user, password)
+	if err != nil {
+		return false, err
+	}
+	target, err := directory(c.base, href)
+	if err != nil {
+		return false, err
+	}
+	rows, err := c.propfind(ctx, target, "1", `<d:resourcetype/><d:getetag/>`)
+	if err != nil || len(rows) != 1 {
+		return false, err
+	}
+	row := rows[0]
+	confirmed, err := directory(target, row.Href)
+	if err != nil || confirmed.EscapedPath() != target.EscapedPath() || row.Status != "" && !propOK(row.Status) {
+		return false, errors.New("CalDAV server did not confirm the collection listing")
+	}
+	var calendar bool
+	var etag string
+	for _, prop := range row.Props {
+		if !propOK(prop.Status) {
+			return false, nil
+		}
+		calendar = calendar || prop.Prop.Type.Calendar != nil
+		if tag := strings.TrimSpace(prop.Prop.ETag); tag != "" {
+			if etag != "" {
+				return false, nil
+			}
+			etag = tag
+		}
+	}
+	if !calendar || !StrongETag(etag) {
+		return false, nil
+	}
+	empty, err := c.confirmEmptyCalendar(ctx, target, etag)
+	if err != nil || !empty {
+		return false, err
+	}
+	deleted, err := c.deleteVersion(ctx, target, etag)
+	if errors.Is(err, ErrConflict) {
+		return false, nil
+	}
+	return deleted, err
+}
+
+func (c *davClient) confirmEmptyCalendar(ctx context.Context, target *url.URL, etag string) (bool, error) {
+	// Radicale 3.8.2 can compute the PROPFIND ETag after enumerating children.
+	// Its collection GET reads the export and ETag under the same lock.
+	r, err := c.request(ctx, http.MethodGet, target, "", http.Header{
+		"Accept": {"text/calendar"}, "Cache-Control": {"no-cache"},
+	})
+	if err != nil {
+		return false, err
+	}
+	defer r.Body.Close()
+	tags := r.Header.Values("ETag")
+	mediaType, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if r.StatusCode != http.StatusOK || len(tags) != 1 || tags[0] != etag || mediaErr != nil || mediaType != "text/calendar" {
+		return false, nil
+	}
+	body, err := readLimited(r.Body, maxObjectSize)
+	if errors.Is(err, errResponseTooLarge) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	calendar, err := ParseCalendar(string(body))
+	return err == nil && len(calendar.Children) == 0, nil
 }
 
 // UpdateCalendar writes standard and optional properties independently, so a server

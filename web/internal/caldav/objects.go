@@ -35,6 +35,7 @@ func ListObjects(ctx context.Context, address, user, password, href string) ([]O
 		return nil, err
 	}
 	var out []ObjectRef
+	var confirmed bool
 	for _, row := range rows {
 		if row.Status != "" && !propOK(row.Status) {
 			return nil, errors.New("CalDAV returned an incomplete object listing")
@@ -42,6 +43,14 @@ func ListObjects(ctx context.Context, address, user, password, href string) ([]O
 		target, err := reference(collection, row.Href)
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSuffix(target.Path, "/") == strings.TrimSuffix(collection.Path, "/") {
+			for _, prop := range row.Props {
+				if propOK(prop.Status) && (prop.Prop.Type.Collection != nil || prop.Prop.Type.Calendar != nil) {
+					confirmed = true
+				}
+			}
+			continue
 		}
 		name, inside := strings.CutPrefix(target.Path, collection.Path)
 		if !inside || name == "" || strings.Contains(name, "/") {
@@ -64,6 +73,9 @@ func ListObjects(ctx context.Context, address, user, password, href string) ([]O
 		if !folder {
 			out = append(out, ObjectRef{Href: target.EscapedPath(), ETag: etag})
 		}
+	}
+	if !confirmed {
+		return nil, errors.New("CalDAV did not confirm the listed calendar")
 	}
 	return out, nil
 }

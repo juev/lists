@@ -34,21 +34,8 @@ func (s calDAVExchange) run() (registerSyncReport, error) {
 	if err != nil {
 		return registerSyncReport{}, err
 	}
-	s.moveScope = fmt.Sprintf("%s%x:", calDAVMovePrefix, sha256.Sum256([]byte(normalizeCalDAVAddress(s.address)+"\x00"+s.user+"\x00"+home)))
+	s.moveScope = s.moveScopeAt(home)
 	calendars, report, err := s.syncCalendars(home, found)
-	if err != nil {
-		return report, err
-	}
-	seen := map[string]bool{}
-	for _, list := range slices.Sorted(maps.Keys(calendars)) {
-		pulled, err := s.pullCalendar(list, calendars[list], seen)
-		report.Pulled += pulled
-		if err != nil {
-			return report, err
-		}
-	}
-	pulled, err := s.markMissing(seen)
-	report.Pulled += pulled
 	if err != nil {
 		return report, err
 	}
@@ -69,7 +56,14 @@ func (s calDAVExchange) run() (registerSyncReport, error) {
 			report.Pushed++
 		}
 	}
-	return report, nil
+	removed, err := s.retireCalendars(calendars)
+	report.Pushed += removed
+	return report, err
+}
+
+func (s calDAVExchange) moveScopeAt(home string) string {
+	scope := normalizeCalDAVAddress(s.address) + "\x00" + s.user + "\x00" + home
+	return fmt.Sprintf("%s%x:", calDAVMovePrefix, sha256.Sum256([]byte(scope)))
 }
 
 func (s calDAVExchange) discoverCalendars() (string, []caldav.Calendar, error) {
@@ -89,12 +83,20 @@ func (s calDAVExchange) discoverCalendars() (string, []caldav.Calendar, error) {
 		return "", nil, err
 	}
 	if home != "" && foundHome != home {
-		return "", nil, errors.New("configured CalDAV calendar home changed")
-	}
-	if home == "" {
-		if _, err := s.db.ExecContext(s.ctx, `INSERT INTO meta(key,value) VALUES ('caldav_home',?)
-			ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value=''`, foundHome); err != nil {
+		gone, err := caldav.CollectionMissing(s.ctx, s.address, s.user, s.password, home)
+		if err != nil {
 			return "", nil, err
+		}
+		if !gone {
+			return "", nil, errors.New("the previous CalDAV calendar home still exists")
+		}
+		var pending bool
+		if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key GLOB ?)`,
+			s.moveScopeAt(home)+"*").Scan(&pending); err != nil {
+			return "", nil, err
+		}
+		if pending {
+			return "", nil, errors.New("CalDAV calendar home moved while a task move was pending")
 		}
 	}
 	return foundHome, found, nil
@@ -104,7 +106,7 @@ func normalizeCalDAVAddress(address string) string {
 	return strings.TrimRight(strings.TrimSpace(address), "/")
 }
 
-func (s calDAVExchange) pullCalendar(list, calendar string, seen map[string]bool) (int, error) {
+func (s calDAVExchange) pullCalendar(list, calendar string, retired bool, seen map[string]bool) (int, error) {
 	objects, err := caldav.ListObjects(s.ctx, s.address, s.user, s.password, calendar)
 	if err != nil {
 		return 0, err
@@ -144,6 +146,23 @@ func (s calDAVExchange) pullCalendar(list, calendar string, seen map[string]bool
 			}
 			continue
 		}
+		if retired {
+			var known bool
+			if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND list_id=?)
+				OR EXISTS(SELECT 1 FROM caldav_items WHERE href=? AND uid=?)`,
+				task.UID, list, object.Href, task.UID).Scan(&known); err != nil {
+				return pulled, err
+			}
+			if !known {
+				// A foreign task added to a retired calendar stays on the server.
+				// If it reused an href, discard the previous task's delete precondition.
+				if _, err := s.db.ExecContext(s.ctx, `UPDATE caldav_items SET uid='',etag='',raw='',synced=NULL,problem=NULL
+					WHERE href=? AND uid<>''`, object.Href); err != nil {
+					return pulled, err
+				}
+				continue
+			}
+		}
 		count, err := s.mergeObject(list, calendar, object.Href, etag, body, parsed, task)
 		pulled += count
 		if err != nil {
@@ -165,7 +184,7 @@ func (s calDAVExchange) rememberUnreadable(calendar, href, etag string, invalid 
 	return err
 }
 
-func (s calDAVExchange) markMissing(seen map[string]bool) (int, error) {
+func (s calDAVExchange) markMissing(seen map[string]bool, gone map[string]string, current map[string]caldav.Calendar) (int, error) {
 	tx, err := s.db.BeginTx(s.ctx, nil)
 	if err != nil {
 		return 0, err
@@ -209,6 +228,11 @@ func (s calDAVExchange) markMissing(seen map[string]bool) (int, error) {
 			count++
 		}
 	}
+	lists, err := s.forgetMissingCalendars(tx, gone, current)
+	count += lists
+	if err != nil {
+		return count, err
+	}
 	return count, tx.Commit()
 }
 
@@ -218,7 +242,22 @@ type calDAVTask struct {
 }
 
 func (s calDAVExchange) tasks() ([]calDAVTask, error) {
-	rows, err := s.db.QueryContext(s.ctx, `SELECT id,eff_list,eff_deleted OR purged FROM tasks ORDER BY id`)
+	// A peer can see a list deletion before its tasks have been removed or
+	// moved. Wait for those object changes instead of moving the tasks to Inbox
+	// or stamping a deletion that could overwrite a later restore.
+	rows, err := s.db.QueryContext(s.ctx, `WITH RECURSIVE held(id) AS (
+		SELECT t.id FROM tasks t JOIN lists l ON l.id=t.list_id
+		JOIN fields tombstone ON tombstone.kind='list' AND tombstone.id=l.id AND tombstone.field='deleted'
+		LEFT JOIN fields status ON status.kind='task' AND status.id=t.id AND status.field='deleted'
+		WHERE l.deleted=1 AND t.deleted=0 AND t.purged=0 AND t.eff_parent IS NULL
+		AND tombstone.stamp>coalesce(status.stamp,'')
+		AND EXISTS(SELECT 1 FROM caldav_items i JOIN caldav_calendars c ON c.href=i.calendar
+			WHERE i.uid=t.id AND c.list_id=l.id)
+		UNION
+		SELECT t.id FROM tasks t JOIN held h ON t.eff_parent=h.id
+	) SELECT id,eff_list,eff_deleted OR purged FROM tasks AS t
+	WHERE eff_deleted OR purged OR NOT EXISTS(SELECT 1 FROM held WHERE held.id=t.id)
+	ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}

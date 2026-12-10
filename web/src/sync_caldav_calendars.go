@@ -1,9 +1,13 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/hex"
 	"errors"
+	"maps"
+	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/juev/lists/web/internal/caldav"
@@ -20,6 +24,11 @@ func (s calDAVExchange) syncCalendars(home string, found []caldav.Calendar) (map
 	byList := make(map[string]caldav.Calendar, len(found))
 	var order []string
 	for _, calendar := range found {
+		child, inside := strings.CutPrefix(calendar.Href, home)
+		name, err := url.PathUnescape(strings.TrimSuffix(child, "/"))
+		if !inside || err != nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+			return nil, report, errors.New("CalDAV discovery returned a calendar outside its collection")
+		}
 		id := known[calendar.Href].id
 		if id == "" {
 			id = calDAVListID(calendar.Href)
@@ -30,19 +39,42 @@ func (s calDAVExchange) syncCalendars(home string, found []caldav.Calendar) (map
 		byList[id] = calendar
 		order = append(order, id)
 	}
-	for href, mapping := range known {
-		if byList[mapping.id].Href != href {
-			// C24 needs positive evidence about moved and missing collections.
-			return nil, report, errors.New("a known CalDAV calendar changed address or disappeared")
-		}
+	gone, err := s.confirmMissingCalendars(known, byList)
+	if err != nil {
+		return nil, report, err
 	}
+	if err := s.relocateCalendarItems(known, byList, gone); err != nil {
+		return nil, report, err
+	}
+
 	for _, id := range order {
 		calendar := byList[id]
 		applied, err := s.mergeCalendar(id, calendar, known[calendar.Href].sent)
+		report.Pulled += applied
 		if err != nil {
 			return nil, report, err
 		}
+	}
+	seen := map[string]bool{}
+	for _, id := range order {
+		var retired bool
+		if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM lists WHERE id=? AND deleted=1)`, id).Scan(&retired); err != nil {
+			return nil, report, err
+		}
+		applied, err := s.pullCalendar(id, byList[id].Href, retired, seen)
 		report.Pulled += applied
+		if err != nil {
+			return nil, report, err
+		}
+	}
+	pulled, err := s.markMissing(seen, gone, byList)
+	report.Pulled += pulled
+	if err != nil {
+		return nil, report, err
+	}
+	if _, err := s.db.ExecContext(s.ctx, `INSERT INTO meta(key,value) VALUES ('caldav_home',?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value`, home); err != nil {
+		return nil, report, err
 	}
 	lists, err := s.calendarListIDs()
 	if err != nil {
@@ -111,9 +143,8 @@ func (s calDAVExchange) publishCalendar(home, id string, remote caldav.Calendar,
 	if err != nil {
 		return "", false, err
 	}
-	if id != "inbox" && fields.flag("deleted") {
-		// Leave collection retirement to C15 reconciliation.
-		return remote.Href, false, nil
+	if remote.Href == "" && id != "inbox" && fields.flag("deleted") {
+		return "", false, nil
 	}
 	regs, err := calDAVRegisters(fields)
 	if err != nil {
@@ -161,6 +192,128 @@ func (s calDAVExchange) publishCalendar(home, id string, remote caldav.Calendar,
 			ON CONFLICT(href) DO UPDATE SET list_id=excluded.list_id,sent=excluded.sent`, href, id, state)
 	}
 	return href, wrote, err
+}
+
+func (s calDAVExchange) confirmMissingCalendars(known map[string]calDAVCalendarMapping, current map[string]caldav.Calendar) (map[string]string, error) {
+	gone := map[string]string{}
+	for _, href := range slices.Sorted(maps.Keys(known)) {
+		id := known[href].id
+		if current[id].Href == href {
+			continue
+		}
+		missing, err := caldav.CollectionMissing(s.ctx, s.address, s.user, s.password, href)
+		if err != nil {
+			return nil, err
+		}
+		if !missing {
+			return nil, errors.New("a known CalDAV calendar is absent from discovery but still exists")
+		}
+		var pending bool
+		if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key GLOB ? AND
+			(instr(json_extract(value,'$.Source'),?)=1 OR json_extract(value,'$.Calendar')=?))`,
+			s.moveScope+"*", href, href).Scan(&pending); err != nil {
+			return nil, err
+		}
+		if pending {
+			return nil, errors.New("CalDAV calendar disappeared while a task move was pending")
+		}
+		gone[href] = id
+	}
+	return gone, nil
+}
+
+func (s calDAVExchange) relocateCalendarItems(known map[string]calDAVCalendarMapping, current map[string]caldav.Calendar, gone map[string]string) error {
+	if len(gone) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(s.ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, old := range slices.Sorted(maps.Keys(gone)) {
+		id := gone[old]
+		href := current[id].Href
+		if href == "" {
+			continue
+		}
+		mapping, exists := known[href]
+		if !exists {
+			mapping = known[old]
+			known[href] = mapping
+		}
+		if _, err := tx.ExecContext(s.ctx, `INSERT INTO caldav_calendars(href,list_id,sent) VALUES(?,?,nullif(?,''))
+			ON CONFLICT(href) DO NOTHING`, href, id, mapping.sent); err != nil {
+			return err
+		}
+		// Preserve the previous body for C8/C9 and C23, but fetch a fresh
+		// version before reconciling or writing anything under the new href.
+		if _, err := tx.ExecContext(s.ctx, `UPDATE caldav_items AS i
+			SET href=? || substr(i.href,length(?)+1),calendar=?,etag='',synced=NULL
+			WHERE i.calendar=? AND instr(i.href,?)=1
+			AND NOT EXISTS(SELECT 1 FROM caldav_items WHERE href=? || substr(i.href,length(?)+1))`,
+			href, old, href, old, old, href, old); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s calDAVExchange) forgetMissingCalendars(tx *sql.Tx, gone map[string]string, current map[string]caldav.Calendar) (int, error) {
+	w := registerProjector{ctx: s.ctx, tx: tx}
+	changed := map[string]string{}
+	for _, href := range slices.Sorted(maps.Keys(gone)) {
+		id := gone[href]
+		if err := w.exec(`DELETE FROM caldav_calendars WHERE href=?`, href); err != nil {
+			return 0, err
+		}
+		if id == "inbox" || current[id].Href != "" {
+			continue
+		}
+		var live bool
+		if err := tx.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM lists WHERE id=? AND deleted=0)`, id).Scan(&live); err != nil {
+			return 0, err
+		}
+		if !live {
+			continue
+		}
+		if _, err := writeFieldTx(s.ctx, tx, "list", id, "deleted", "true", "", s.now); err != nil {
+			return 0, err
+		}
+		changed[id] = id
+	}
+	if len(changed) != 0 {
+		if err := w.tree(nil, changed); err != nil {
+			return 0, err
+		}
+	}
+	return len(changed), nil
+}
+
+func (s calDAVExchange) retireCalendars(calendars map[string]string) (int, error) {
+	var removed int
+	for _, id := range slices.Sorted(maps.Keys(calendars)) {
+		href := calendars[id]
+		var candidate bool
+		if err := s.db.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM lists WHERE id=? AND deleted=1)
+			AND NOT EXISTS(SELECT 1 FROM caldav_items WHERE calendar=?)`, id, href).Scan(&candidate); err != nil {
+			return removed, err
+		}
+		if !candidate {
+			continue
+		}
+		deleted, err := caldav.DeleteEmptyCalendar(s.ctx, s.address, s.user, s.password, href)
+		if err != nil {
+			return removed, err
+		}
+		if deleted {
+			removed++
+			if _, err := s.db.ExecContext(s.ctx, `DELETE FROM caldav_calendars WHERE href=? AND list_id=?`, href, id); err != nil {
+				return removed, err
+			}
+		}
+	}
+	return removed, nil
 }
 
 func (s calDAVExchange) mergeCalendar(id string, calendar caldav.Calendar, sent string) (int, error) {
