@@ -192,22 +192,12 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 			}
 		}
 	}
-	var schema, derived, device, last string
-	if err := tx.QueryRowContext(ctx, `SELECT
-		coalesce((SELECT value FROM meta WHERE key='schema_version'), ''),
-		coalesce((SELECT value FROM meta WHERE key='derived_version'), ''),
-		coalesce((SELECT value FROM meta WHERE key='device'), ''),
-		coalesce((SELECT max(stamp) FROM fields), '')`).Scan(&schema, &derived, &device, &last); err != nil {
+	clock, err := writeClock(ctx, tx)
+	if err != nil {
 		return edit, err
 	}
-	if schema != "2" || derived != "5" {
-		return edit, errors.New("unsupported data schema")
-	}
-	if !hlc.Valid("000000000000-0000-"+device) || (last != "" && !hlc.Valid(last)) {
-		return edit, errors.New("invalid stored clock")
-	}
 	edit.kind, edit.id, edit.field, edit.before = kind, id, field, "null"
-	err := tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind=? AND id=? AND field=?`, kind, id, field).Scan(&edit.before, &edit.previousStamp)
+	err = tx.QueryRowContext(ctx, `SELECT value,stamp FROM fields WHERE kind=? AND id=? AND field=?`, kind, id, field).Scan(&edit.before, &edit.previousStamp)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return taskEdit{}, err
 	}
@@ -247,14 +237,8 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 			return edit, errSubtaskField
 		}
 	}
-	clock := hlc.New(device, last)
-	stamp := clock.Tick(uint64(max(0, now.UnixMilli())))
-	if !hlc.Valid(stamp) {
-		return edit, errors.New("clock exceeds the stamp range")
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO fields(kind,id,field,value,stamp,dirty)
-		VALUES(?,?,?,?,?,1)
-		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, kind, id, field, value, stamp); err != nil {
+	stamp, err := writeRegister(ctx, tx, &clock, now, kind, id, field, value)
+	if err != nil {
 		return edit, err
 	}
 	if isTag {
@@ -275,6 +259,35 @@ func writeFieldTx(ctx context.Context, tx *sql.Tx, kind, id, field, value, expec
 	}
 	edit.written = stamp
 	return edit, nil
+}
+
+func writeClock(ctx context.Context, tx *sql.Tx) (hlc.Clock, error) {
+	var schema, derived, device, last string
+	if err := tx.QueryRowContext(ctx, `SELECT
+		coalesce((SELECT value FROM meta WHERE key='schema_version'), ''),
+		coalesce((SELECT value FROM meta WHERE key='derived_version'), ''),
+		coalesce((SELECT value FROM meta WHERE key='device'), ''),
+		coalesce((SELECT max(stamp) FROM fields), '')`).Scan(&schema, &derived, &device, &last); err != nil {
+		return hlc.Clock{}, err
+	}
+	if schema != "2" || derived != "5" {
+		return hlc.Clock{}, errors.New("unsupported data schema")
+	}
+	if !hlc.Valid("000000000000-0000-"+device) || (last != "" && !hlc.Valid(last)) {
+		return hlc.Clock{}, errors.New("invalid stored clock")
+	}
+	return hlc.New(device, last), nil
+}
+
+func writeRegister(ctx context.Context, tx *sql.Tx, clock *hlc.Clock, now time.Time, kind, id, field, value string) (string, error) {
+	stamp := clock.Tick(uint64(max(0, now.UnixMilli())))
+	if !hlc.Valid(stamp) {
+		return "", errors.New("clock exceeds the stamp range")
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO fields(kind,id,field,value,stamp,dirty)
+		VALUES(?,?,?,?,?,1)
+		ON CONFLICT(kind,id,field) DO UPDATE SET value=excluded.value, stamp=excluded.stamp, dirty=1`, kind, id, field, value, stamp)
+	return stamp, err
 }
 
 func projectField(ctx context.Context, tx *sql.Tx, kind, field, projection, id, value string) error {
