@@ -1,0 +1,115 @@
+name: Swift S7 research
+
+# On the same-repository draft #509, pin its full head and PR base SHAs in
+# SWIFT_S7_HEAD and SWIFT_S7_BASE, then add (or re-add) the swift-s7 label.
+# Like the API 26 probes, this can run before merge without dispatching normal CI.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  swift-s7:
+    name: Swift S7 on macOS
+    if: >-
+      github.repository == 'juev/lists' &&
+      github.event.label.name == 'swift-s7' &&
+      github.event.pull_request.number == 509 &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.sha == vars.SWIFT_S7_HEAD &&
+      github.event.pull_request.base.sha == vars.SWIFT_S7_BASE
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      REVIEWED_HEAD: ${{ vars.SWIFT_S7_HEAD }}
+      REVIEWED_PR_BASE: ${{ vars.SWIFT_S7_BASE }}
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - name: Check out the reviewed PR head with the pinned oracle history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record checkout and compiler inputs
+        id: setup
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD"
+          git log -1 --format='checkout=%H tree=%T'
+          printf 'PR base=%s\n' "$REVIEWED_PR_BASE"
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun swiftc --version
+          python3 --version
+          grep -Fx "channel = \"$RUSTUP_TOOLCHAIN\"" rust-toolchain.toml
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+
+      - name: S7a — compare the R165 title corpus
+        run: |
+          set -u
+          trap 'echo "S7a R165: setup or oracle validation error (exit 2; no comparison verdict)" >&2; exit 2' ERR
+          base=3f076b039b7144884400875e4ca0c72608b7513d
+          tree=99d26a6ecf522bb188faf5abd063a78ae23e32a4
+          test "$(git rev-parse --verify "$base^{tree}")" = "$tree"
+          printf 'R165 Rust source=%s tree=%s\n' "$base" "$tree"
+          # The reviewed adapter is an example; the library and locked dependencies must match the pin.
+          git diff --exit-code "$base" HEAD -- core ':(exclude)core/examples' rust-toolchain.toml
+          probe=docs/research/platform-native/collation/swift
+          out=$(mktemp -d "$RUNNER_TEMP/swift-s7a.XXXXXX")
+          trap 'rm -rf "$out"' EXIT
+          export TMPDIR="$out"
+          python3 -B "$probe/check.py" --self-test
+          cargo build --locked --manifest-path core/Cargo.toml --example list-title-oracle --target-dir "$out/target"
+          xcrun swiftc "$probe/candidate.swift" -o "$out/swift-title"
+          status=0
+          python3 -B "$probe/check.py" "$out/target/debug/examples/list-title-oracle" "$out/swift-title" || status=$?
+          printf 'S7a R165 checker exit: %s (0=corpus match, 1=mismatch, 2=error)\n' "$status" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: S7b — compare the R68 windows
+        # An R165 failure must not prevent an independent R68 verdict.
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          set -u
+          trap 'echo "S7b R68: setup or oracle validation error (exit 2; no comparison verdict)" >&2; exit 2' ERR
+          base=6c0803c6c0ccc77a4d35298e9299bbc8d464cb41
+          tree=8281c698a5eb93d64e9fb3b0e34b57d41064f1a3
+          test "$(git rev-parse --verify "$base^{tree}")" = "$tree"
+          printf 'R68 Rust oracle=%s tree=%s\n' "$base" "$tree"
+          probe="$PWD/docs/research/platform-native/r68/swift"
+          out=$(mktemp -d "$RUNNER_TEMP/swift-s7b.XXXXXX")
+          trap 'rm -rf "$out"' EXIT
+          export TMPDIR="$out"
+          python3 -B "$probe/check.py" --self-test
+          mkdir "$out/oracle"
+          git archive "$base" core rust-toolchain.toml | tar -x -C "$out/oracle"
+          xcrun swiftc "$probe/window.swift" -o "$out/swift-window"
+          (
+            cd "$out/oracle"
+            grep -Fx "channel = \"$RUSTUP_TOOLCHAIN\"" rust-toolchain.toml
+            rustc --version
+            cp "$probe/oracle.rs" core/src/r68_window_oracle.rs
+            printf '\n#[cfg(test)]\n#[path = "r68_window_oracle.rs"]\nmod r68_window_oracle;\n' >> core/src/store.rs
+            opts=(--locked --manifest-path core/Cargo.toml --target-dir "$out/target")
+            cargo test "${opts[@]}" --lib \
+              store::tests::r68_day_boundaries_use_the_first_midnight_or_advance_past_a_skipped_hour \
+              -- --exact | tee "$out/rust-boundary-test.log"
+            grep -F '1 passed; 0 failed; 0 ignored' "$out/rust-boundary-test.log"
+            cargo test "${opts[@]}" --test store r68_ | tee "$out/rust-store-tests.log"
+            grep -F '9 passed; 0 failed; 0 ignored' "$out/rust-store-tests.log"
+            cargo test "${opts[@]}" --lib --no-run --message-format=json > "$out/cargo.jsonl"
+          )
+          status=0
+          python3 -B "$probe/check.py" --cargo-messages "$out/cargo.jsonl" --swift "$out/swift-window" || status=$?
+          printf 'S7b R68 checker exit: %s (0=corpus match, 1=mismatch, 2=error)\n' "$status" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
