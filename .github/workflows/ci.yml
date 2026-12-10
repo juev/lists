@@ -48,6 +48,11 @@ jobs:
             LISTS_RUST_WEB="$PWD/web/target/debug/lists-web" go test -count=1 ./...
           go vet ./...
           go build -trimpath -o "$RUNNER_TEMP/lists-web-go" ./web/src
+      - name: Smoke-test Go export downloads in Google Chrome
+        timeout-minutes: 2
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: node scripts/check-go-export-browser.mjs "$RUNNER_TEMP/lists-web-go" "$PWD/core/target/debug/examples/lists"
       - name: Check the web token state
         run: node web/src/token_state_check.mjs
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
