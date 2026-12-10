@@ -101,6 +101,16 @@ func serveWeb(ctx context.Context, listener net.Listener, dir string, auth webAu
 		ReadTimeout: serverReadTimeout, WriteTimeout: serverWriteTimeout, IdleTimeout: serverIdleTimeout}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
+	notifyCtx, stopNotify := context.WithCancel(ctx)
+	notifyDone := make(chan struct{})
+	go func() {
+		defer close(notifyDone)
+		push.run(notifyCtx, db)
+	}()
+	defer func() {
+		stopNotify()
+		<-notifyDone
+	}()
 	fmt.Printf("lists-web: http://%s\n", listener.Addr())
 	err = srv.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {

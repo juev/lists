@@ -43,7 +43,13 @@ builds nor the default branch should switch to the replacement before parity.
 - `TestWebPushTestRouteSignsEncryptsAndRetiresGoneSubscription` verifies the
   Go test-notification route. A local TLS receiver checks the VAPID signature,
   audience and contact, then decrypts the message. A `410` removes the
-  subscription on disk. Scheduled delivery remains a separate check.
+  subscription on disk.
+- `TestScheduledWebPushWindowMatchesRust` checks a scheduled window against
+  the Rust planner: all-day and timed tasks, explicit reminder precedence, a
+  summary, deduplicated leads and the exclusive start. A controlled worker
+  tick uses Santiago's IANA offset instead of a stale browser offset and
+  sends the same reminder once across adjacent windows. No hosted push
+  provider or browser received that message.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

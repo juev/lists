@@ -50,6 +50,7 @@ type pushRegistry struct {
 	subject  string
 	mu       sync.Mutex
 	browsers []pushBrowser
+	lastTick time.Time // Only the notification worker reads or writes this cursor.
 }
 
 func openPushRegistry(root *os.Root) (*pushRegistry, error) {

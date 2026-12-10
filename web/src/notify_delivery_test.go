@@ -124,16 +124,22 @@ func TestWebPushTestRouteSignsEncryptsAndRetiresGoneSubscription(t *testing.T) {
 }
 
 func pushTestPayload(receiver *ecdh.PrivateKey, auth, body []byte) bool {
+	var payload map[string]string
+	return json.Unmarshal(decryptPushTestPayload(receiver, auth, body), &payload) == nil &&
+		payload["kind"] == "test" && payload["key"] == "test"
+}
+
+func decryptPushTestPayload(receiver *ecdh.PrivateKey, auth, body []byte) []byte {
 	if len(body) < 86 || body[20] != 65 {
-		return false
+		return nil
 	}
 	point, err := ecdh.P256().NewPublicKey(body[21:86])
 	if err != nil {
-		return false
+		return nil
 	}
 	shared, err := receiver.ECDH(point)
 	if err != nil {
-		return false
+		return nil
 	}
 	info := "WebPush: info\x00" + string(receiver.PublicKey().Bytes()) + string(point.Bytes())
 	ikm, _ := hkdf.Key(sha256.New, shared, auth, info, 32)
@@ -143,7 +149,8 @@ func pushTestPayload(receiver *ecdh.PrivateKey, auth, body []byte) bool {
 	gcm, _ := cipher.NewGCM(block)
 	plain, err := gcm.Open(nil, nonce, body[86:], nil)
 	plain = bytes.TrimRight(plain, "\x00")
-	var payload map[string]string
-	return err == nil && len(plain) > 0 && plain[len(plain)-1] == 2 &&
-		json.Unmarshal(plain[:len(plain)-1], &payload) == nil && payload["kind"] == "test" && payload["key"] == "test"
+	if err != nil || len(plain) == 0 || plain[len(plain)-1] != 2 {
+		return nil
+	}
+	return plain[:len(plain)-1]
 }
