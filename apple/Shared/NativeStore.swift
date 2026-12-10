@@ -167,7 +167,7 @@ struct NativeStore {
             let hidden = Self.isTrue(try Self.setting(db, "inbox_hidden"))
             let choice = Self.newTaskList(try Self.setting(db, "new_task_list"))
             let wanted: String? = choice == "last" ? lastUsed : .some(choice)
-            if let wanted, (try Self.listFits(db, wanted, hidden: hidden)) {
+            if let wanted, try Self.listFits(db, wanted, hidden: hidden) {
                 return wanted
             }
             if !hidden { return "inbox" }
@@ -305,6 +305,8 @@ struct NativeStore {
                 index += 1
                 skipWhitespace()
                 guard index == bytes.count else { return nil }
+                // Keep the UTF-8 decoder for the parser's already validated bytes.
+                // swiftlint:disable:next optional_data_string_conversion
                 return String(decoding: out, as: UTF8.self)
             }
             if byte == 0x5C {
