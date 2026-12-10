@@ -13,6 +13,21 @@ colors, Unicode names, a reordered list and counts that leave out done, deleted,
 project and child rows. The same database is then read by the standalone Swift
 ``NativeStore.lists`` and the two projections must be equal field for field.
 
+The third claim is the single-task projection:
+``NativeStore.task(id:)`` against ``Store.task(id:)``. A separate disposable
+fixture holds all 23 fields of ``TaskItem``: a project whose due and start reach
+its children, children whose own start is before and after the project's start,
+a project with a start but no due whose undated child must stay undated, a
+project under a project (which must not pass dates on), a child whose raw list
+register differs from its effective list, an unknown parent, a soft-deleted
+task, children of a deleted and of a purged project, sorted tags, an attachment
+count that leaves out a removed attachment, a completed task, repeat records
+with a live and a broken undo, and a purged and a missing id that must be
+refused. Non-zero integers read as true, an unknown priority falls back to
+none, malformed repeat text reads as no rule, and every malformed storage class
+is a refusal. serde's repeat shape is checked on copies with defaults, explicit
+nulls, integer bounds, unknown fields and duplicate or invalid values.
+
 Both sides are compared as parsed JSON, not as text: a ``bool`` is not the
 integer ``1``, an integer is not the real ``1.0``, the key order of an object is
 immaterial and the row order of the projection is kept. The same strict rule
@@ -75,6 +90,15 @@ SWIFT_TIMEOUT = 30
 # ``lists``/``tasks`` for the projection, and a native mutator writes
 # ``fields``. Every other table is outside the snapshot.
 SNAPSHOT_TABLES = ("meta", "fields", "lists", "tasks")
+# The single-task read also counts ``task_tags`` and ``attachments`` rows.
+TASK_SNAPSHOT_TABLES = SNAPSHOT_TABLES + ("task_tags", "attachments")
+
+TASK_KEYS = {
+    "id", "list_id", "parent_id", "parent_title", "title", "notes", "start", "due",
+    "priority", "tags", "repeat", "remind", "done", "wont", "deleted", "is_log",
+    "is_project", "subtasks_total", "subtasks_done", "attachments", "effective_due",
+    "effective_start", "undoable",
+}
 
 # name, sort, show_done, default_priority, default_due_today, archived,
 # open_count, color, icon -- in the order ``Store.lists`` returns them.
@@ -221,21 +245,21 @@ def prepare(source, destination, mutate):
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
-def expect_refusal(native, file, message, *mode):
+def expect_refusal(native, file, message, *mode, tables=SNAPSHOT_TABLES):
     # A read-only open of a WAL store cannot rely on creating the shared-memory
     # index beside it: macOS answers "unable to open database file" and the read
     # never reaches the schema check. This connection therefore stays open while
     # the reader runs: it owns the -wal/-shm pair, and every byte and row check
     # below still sees the same store the reader opened.
     with closing(sqlite3.connect(str(file))) as db:
-        before = snapshot(db)
+        before = snapshot(db, tables)
         before_main = digest(file)
         before_side = sidecar_state(file)
         refused = run([str(native), str(file), *mode], SWIFT_TIMEOUT)
         after_main = digest(file)
         after_side = sidecar_state(file)
         db.rollback()  # end the read snapshot so the rows are read again
-        after = snapshot(db)
+        after = snapshot(db, tables)
     assert refused.returncode == 1, (refused.returncode, refused.stderr)
     assert message in refused.stderr, refused.stderr
     assert refused.stdout == "", f"a refused read printed a partial row: {refused.stdout!r}"
@@ -346,6 +370,369 @@ def selection_refusal(source, folder, rust, native, name, mutate, message):
         assert sidecar(target, "-shm") is not None, "the keeper connection has no -shm"
         swift_read(native, target)
     expect_refusal(native, target, message, "selection", "-")
+
+
+def rust_task(rust, folder, *ids):
+    """The core's own ``Store.task`` for each id, one JSON object per line."""
+    return run([str(rust), str(folder), "task", *ids], RUST_TIMEOUT)
+
+
+def task_row(rust, folder, task_id):
+    result = rust_task(rust, folder, task_id)
+    assert result.returncode == 0, result.stderr
+    found = rows(result.stdout)
+    assert len(found) == 1, found
+    return found[0]
+
+
+def task_claim(native, rust, root):
+    """The single-task read: ``NativeStore.task`` against ``Store.task``."""
+    assert len(TASK_KEYS) == 23, TASK_KEYS
+    folder = root / "tasks"
+    built = run([str(rust), str(folder), "tasks-fixture"], RUST_TIMEOUT)
+    assert built.returncode == 0, built.stderr
+    index = json.loads(built.stdout)
+    labels = [
+        "work", "archive", "p", "inherit", "early_start", "late_start", "own_due",
+        "early_due", "promoted", "nested", "nested_child", "done_child", "wont_child", "deleted_child",
+        "purged_child", "ordinary", "ordinary_child", "p2", "c0", "dpp", "dpc",
+        "sp", "scc", "scs", "full", "done",
+        "trashed", "orphan", "probe", "repeat_source", "repeat_log",
+        "broken_undo_source", "broken_undo_log",
+    ]
+    assert set(index) == set(labels), (set(labels) - set(index), set(index) - set(labels))
+    assert all(type(index[label]) is str and index[label] for label in labels)
+    assert len(set(index[label] for label in labels)) == len(labels), "fixture ids are not unique"
+
+    readable = [
+        "p", "inherit", "early_start", "late_start", "own_due", "early_due",
+        "promoted", "nested", "nested_child", "done_child", "wont_child", "deleted_child",
+        "ordinary", "ordinary_child", "c0", "dpp", "dpc",
+        "sp", "scc", "scs", "full", "done", "trashed", "orphan", "probe",
+        "repeat_source", "repeat_log", "broken_undo_source", "broken_undo_log",
+    ]
+    ids = [index[label] for label in readable]
+    oracle_run = rust_task(rust, folder, *ids)
+    assert oracle_run.returncode == 0, oracle_run.stderr
+    oracle = rows(oracle_run.stdout)
+    assert len(oracle) == len(ids), (len(oracle), len(ids))
+    by = dict(zip(readable, oracle))
+
+    # Every row is all 23 fields with the JSON types the core uses: booleans
+    # are not 0/1, counts are not booleans, and an absent value is null.
+    for label, row in by.items():
+        assert set(row) == TASK_KEYS, (label, set(row) ^ TASK_KEYS)
+        for key in ("wont", "deleted", "is_log", "is_project", "undoable"):
+            assert type(row[key]) is bool, (label, key, row[key])
+        for key in ("priority", "subtasks_total", "subtasks_done", "attachments"):
+            assert type(row[key]) is int, (label, key, row[key])
+        assert type(row["priority"]) is int and 0 <= row["priority"] <= 3, (label, row["priority"])
+        assert type(row["tags"]) is list and all(type(tag) is str for tag in row["tags"]), label
+        for key in ("id", "list_id", "title", "notes"):
+            assert type(row[key]) is str, (label, key, row[key])
+        for key in ("parent_id", "parent_title", "start", "due", "remind", "done",
+                    "effective_due", "effective_start"):
+            assert row[key] is None or type(row[key]) is str, (label, key, row[key])
+        assert row["repeat"] is None or type(row["repeat"]) is dict, (label, row["repeat"])
+
+    # The cases the fixture must really hold, beyond agreeing with Swift.
+    wanted = [
+        ("p", {"is_project": True, "parent_id": None, "list_id": index["work"],
+               "subtasks_total": 8, "subtasks_done": 1, "deleted": False}),
+        ("inherit", {"parent_id": index["p"], "start": None, "due": None,
+                     "effective_due": "2026-03-10", "effective_start": "2026-03-01"}),
+        ("early_start", {"start": "2026-02-20", "effective_due": "2026-03-10",
+                         "effective_start": "2026-03-01"}),
+        ("late_start", {"start": "2026-03-05", "effective_due": "2026-03-10",
+                        "effective_start": "2026-03-05"}),
+        ("own_due", {"due": "2026-04-01", "effective_due": "2026-04-01",
+                     "effective_start": "2026-03-01"}),
+        ("early_due", {"due": "2026-02-01", "effective_due": "2026-02-01",
+                       "effective_start": "2026-03-01"}),
+        ("promoted", {"parent_id": index["p"], "list_id": index["work"],
+                      "effective_due": "2026-03-10", "effective_start": "2026-03-01"}),
+        ("nested", {"parent_id": index["p"], "is_project": True, "due": "2026-11-11",
+                    "effective_due": "2026-11-11", "effective_start": "2026-11-01"}),
+        ("nested_child", {"parent_id": index["nested"], "list_id": index["work"],
+                          "due": None, "start": None, "effective_due": None,
+                          "effective_start": None}),
+        ("done_child", {"wont": False}),
+        ("wont_child", {"wont": True}),
+        ("deleted_child", {"deleted": True, "parent_id": index["p"]}),
+        ("ordinary", {"is_project": False, "parent_id": None,
+                      "due": "2026-05-10", "start": "2026-05-01"}),
+        ("ordinary_child", {"parent_id": index["ordinary"], "due": None, "start": None,
+                            "effective_due": None, "effective_start": None}),
+        ("c0", {"parent_id": index["p2"], "list_id": index["archive"],
+                "deleted": False, "effective_due": "2026-09-09",
+                "effective_start": "2026-09-01"}),
+        ("dpp", {"deleted": True, "is_project": True, "effective_due": "2026-10-10",
+                 "effective_start": "2026-10-01"}),
+        ("dpc", {"parent_id": index["dpp"], "deleted": False, "due": None,
+                 "effective_due": "2026-10-10", "effective_start": "2026-10-01"}),
+        ("sp", {"is_project": True, "effective_due": None, "effective_start": "2026-06-01"}),
+        ("scc", {"start": None, "due": None, "effective_due": None, "effective_start": None}),
+        ("scs", {"start": "2026-05-01", "effective_due": None,
+                 "effective_start": "2026-06-01"}),
+        ("full", {"priority": 3, "tags": ["alpha", "zeta", "ωmega"], "attachments": 2,
+                  "subtasks_total": 0, "subtasks_done": 0, "is_log": False,
+                  "is_project": False, "deleted": False, "undoable": False,
+                  "notes": "line one\nстрока два"}),
+        ("done", {"wont": False, "is_log": False, "undoable": False, "repeat": None}),
+        ("trashed", {"deleted": True}),
+        ("orphan", {"parent_id": None, "parent_title": None, "list_id": index["work"]}),
+        ("probe", {"repeat": None}),
+        ("repeat_source", {"done": None, "is_log": False, "undoable": False}),
+        ("repeat_log", {"is_log": True, "undoable": True, "repeat": None, "parent_id": None}),
+        ("broken_undo_source", {"done": None, "is_log": False, "undoable": False}),
+        ("broken_undo_log", {"is_log": True, "undoable": False, "repeat": None}),
+    ]
+    for label, want in wanted:
+        assert_same({key: by[label][key] for key in want}, want, f"the oracle row {label} is off")
+    assert by["done"]["done"] is not None and type(by["done"]["done"]) is str
+    assert by["repeat_log"]["done"] is not None and type(by["repeat_log"]["done"]) is str
+    assert by["broken_undo_log"]["done"] is not None
+    source = folder / "lists.sqlite"
+    with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as db:
+        # If only the purged predicate is removed, this child enters both counts.
+        assert db.execute(
+            "SELECT eff_parent, deleted, purged, wont, done IS NOT NULL FROM tasks WHERE id = ?",
+            (index["purged_child"],),
+        ).fetchone() == (index["p"], 0, 1, 0, 1)
+        # The live source matches next_due, but its non-null start alone differs.
+        assert db.execute(
+            "SELECT o.id, o.purged, o.done, o.due, o.start, "
+            "json_extract(f.value, '$.next_due'), json_extract(f.value, '$.next_start') "
+            "FROM tasks l JOIN tasks o ON o.id = l.log_of "
+            "JOIN fields f ON f.kind = 'task' AND f.id = l.id AND f.field = 'undo' WHERE l.id = ?",
+            (index["broken_undo_log"],),
+        ).fetchone() == (index["broken_undo_source"], 0, None, "2027-08-04", "2027-08-03",
+                         "2027-08-04", "2027-08-02")
+    assert_same(
+        by["full"]["repeat"],
+        {"freq": "monthly", "interval": 2, "weekdays": [1, 7], "monthday": 15,
+         "nth": -1, "nth_weekday": 3, "from_done": True, "count": 4,
+         "until": "2026-12-31"},
+        "the full repeat rule is not the serde shape",
+    )
+    assert_same(
+        by["repeat_source"]["repeat"],
+        {"freq": "weekly", "interval": 2, "weekdays": [1, 3], "from_done": False,
+         "count": 2, "until": "2026-12-31"},
+        "the moved repeat rule is not the serde shape",
+    )
+
+    # serde's own reading of the stored repeat text, on copies of the fixture:
+    # defaults, explicit nulls, integer bounds, unknown fields and malformed
+    # values, with the Rust oracle and Swift compared on the same store.
+    daily = {"freq": "daily", "interval": 1, "from_done": False}
+
+    # 160 containers, enough to cross serde_json's ordinary nesting limit;
+    # IgnoredAny uses its own stack. Only the leaf varies in each malformed case.
+    def with_ignored(leaf):
+        return '{"freq":"daily","extra":' + '{"items":[' * 80 + leaf + ']}' * 80 + ',"interval":1}'
+
+    ignored_leaf = r'{"x":"\uD800","x":-1.5e+9999,"more":[true,false,null,{},[]]}'
+    repeat_cases = [
+        ("absent", None, None),
+        ("bad-json", "not json", None),
+        ("json-null", "null", None),
+        ("required-only", '{"freq":"daily","interval":1}',
+         {"freq": "daily", "interval": 1, "from_done": False}),
+        ("sequence-defaults", '["daily",1]', daily),
+        ("sequence-too-short", '["daily"]', None),
+        ("sequence-explicit-defaults", '["daily",1,[],null,null,null,false,null,null]', daily),
+        ("sequence-too-long", '["daily",1,[],null,null,null,false,null,null,null]', None),
+        ("sequence-trailing-comma", '["daily",1,]', None),
+        ("sequence-null-weekdays", '["daily",1,null]', None),
+        ("sequence-null-from-done", '["daily",1,[],null,null,null,null]', None),
+        ("sequence-full", '["monthly",2,[1,7],15,-1,3,true,4,"2026-12-31"]', by["full"]["repeat"]),
+        ("tagged-frequency", '{"freq":{"daily":null},"interval":1}', daily),
+        ("tagged-in-sequence", '[{"daily":null},1]', daily),
+        ("tagged-wrong-payload", '{"freq":{"daily":{}},"interval":1}', None),
+        ("tagged-extra-member", '{"freq":{"daily":null,"weekly":null},"interval":1}', None),
+        ("tagged-empty", '{"freq":{},"interval":1}', None),
+        ("null-defaults",
+         '{"freq":"daily","interval":1,"monthday":null,"nth":null,"nth_weekday":null,'
+         '"count":null,"until":null,"from_done":false}',
+         {"freq": "daily", "interval": 1, "from_done": False}),
+        ("empty-weekdays", '{"freq":"weekly","interval":2,"weekdays":[]}',
+         {"freq": "weekly", "interval": 2, "from_done": False}),
+        ("weekdays-null", '{"freq":"weekly","interval":2,"weekdays":null}', None),
+        ("from-done-null", '{"freq":"daily","interval":1,"from_done":null}', None),
+        ("weekdays-values", '{"freq":"weekly","interval":1,"weekdays":[7,1,4294967295,0]}',
+         {"freq": "weekly", "interval": 1, "weekdays": [7, 1, 4294967295, 0],
+          "from_done": False}),
+        ("bounds",
+         '{"freq":"monthly","interval":4294967295,"monthday":4294967295,'
+         '"nth":-2147483648,"nth_weekday":4294967295,"count":4294967295,'
+         '"until":"2026-12-31","from_done":true}',
+         {"freq": "monthly", "interval": 4294967295, "monthday": 4294967295,
+          "nth": -2147483648, "nth_weekday": 4294967295, "count": 4294967295,
+          "until": "2026-12-31", "from_done": True}),
+        ("interval-overflow", '{"freq":"daily","interval":4294967296}', None),
+        ("interval-zero", '{"freq":"daily","interval":0}', dict(daily, interval=0)),
+        ("interval-negative", '{"freq":"daily","interval":-1}', None),
+        ("interval-negative-zero", '{"freq":"daily","interval":-0}', None),
+        ("interval-real", '{"freq":"daily","interval":1.0}', None),
+        ("interval-exponent", '{"freq":"daily","interval":1e0}', None),
+        ("nth-underflow", '{"freq":"daily","interval":1,"nth":-2147483649}', None),
+        ("nth-negative-zero", '{"freq":"daily","interval":1,"nth":-0}', None),
+        ("unknown-freq", '{"freq":"hourly","interval":1}', None),
+        ("missing-freq", '{"interval":1}', None),
+        ("missing-interval", '{"freq":"daily"}', None),
+        ("unknown-field", '{"freq":"daily","interval":1,"extra":{"nested":[true,null,1.5]}}',
+         {"freq": "daily", "interval": 1, "from_done": False}),
+        ("deep-ignored-simple", with_ignored('{"x":[true,false,null,{},[]]}'), daily),
+        ("deep-ignored", with_ignored(ignored_leaf), daily),
+        ("deep-ignored-trailing-comma", with_ignored(ignored_leaf[:-1] + ',}'), None),
+        ("deep-ignored-bad-escape", with_ignored(ignored_leaf.replace('D800', 'D80Q')), None),
+        ("deep-ignored-bad-number", with_ignored(ignored_leaf.replace('e+9999', 'e+')), None),
+        ("known-string-surrogate-pair", r'{"freq":"daily","interval":1,"until":"\uD83D\uDE00"}',
+         dict(daily, until="😀")),
+        ("known-string-lone-surrogate", r'{"freq":"daily","interval":1,"until":"\uD800"}', None),
+        ("top-key-lone-surrogate", r'{"freq":"daily","interval":1,"\uD800":null}', None),
+        ("escaped-key-and-frequency", r'{"fr\u0065q":{"d\u0061ily":null},"interval":1}', daily),
+        ("duplicate-ignored", '{"freq":"daily","extra":1,"extra":2,"interval":1}', daily),
+        ("duplicate-freq", '{"freq":"daily","freq":"weekly","interval":1}', None),
+        ("duplicate-escaped-optional", r'{"freq":"daily","interval":1,"count":null,"co\u0075nt":1}', None),
+        ("trailing-value", '{"freq":"daily","interval":1} null', None),
+        ("array", "[1]", None),
+    ]
+    for name, value, expected_repeat in repeat_cases:
+        target = root / "tasks-repeat" / name / "lists.sqlite"
+        prepare(
+            source,
+            target,
+            lambda db, value=value: db.execute(
+                "UPDATE tasks SET repeat = ? WHERE id = ?", (value, index["probe"])
+            ),
+        )
+        oracle_row = task_row(rust, target.parent, index["probe"])
+        assert_same(oracle_row["repeat"], expected_repeat, f"{name}: the oracle's repeat is off")
+        with closing(sqlite3.connect(str(target))) as keeper:
+            keeper.execute("SELECT count(*) FROM tasks").fetchone()
+            found, _, _ = swift_read_checked(native, target, "task", index["probe"])
+        assert_same(found, [oracle_row], f"{name}: Swift and Rust disagree on a stored repeat")
+
+    # Storage classes the core never writes are refusals, not coercions; the
+    # Rust oracle refuses the same copy before the reader under test runs.
+    storage_cases = [
+        ("title-blob", "UPDATE tasks SET title = X'41' WHERE id = ?", ("full",), "full",
+         "invalid text column"),
+        ("title-utf8", "UPDATE tasks SET title = CAST(X'FFFE' AS TEXT) WHERE id = ?", ("full",),
+         "full", "invalid UTF-8 text column"),
+        ("priority-text", "UPDATE tasks SET priority = 'one' WHERE id = ?", ("full",), "full",
+         "invalid integer column"),
+        ("priority-real", "UPDATE tasks SET priority = 1.5 WHERE id = ?", ("full",), "full",
+         "invalid integer column"),
+        ("deleted-real", "UPDATE tasks SET deleted = 1.5 WHERE id = ?", ("done",), "done",
+         "invalid integer column"),
+        ("start-blob", "UPDATE tasks SET start = X'41' WHERE id = ?", ("full",), "full",
+         "invalid text column"),
+        ("repeat-blob", "UPDATE tasks SET repeat = X'7B7D' WHERE id = ?", ("full",), "full",
+         "invalid text column"),
+        ("repeat-utf8", "UPDATE tasks SET repeat = CAST(X'FFFE' AS TEXT) WHERE id = ?",
+         ("full",), "full", "invalid UTF-8 text column"),
+        ("parent-title-blob", "UPDATE tasks SET title = X'41' WHERE id = ?", ("p",), "inherit",
+         "invalid text column"),
+        ("effective-due-blob", "UPDATE tasks SET due = X'41' WHERE id = ?", ("inherit",),
+         "inherit", "invalid text column"),
+    ]
+    for name, sql, id_labels, read_label, message in storage_cases:
+        target = root / "tasks-bad" / name / "lists.sqlite"
+        params = tuple(index[label] for label in id_labels)
+        prepare(source, target, lambda db, sql=sql, params=params: db.execute(sql, params))
+        core = rust_task(rust, target.parent, index[read_label])
+        assert core.returncode != 0, f"{name}: the core accepted malformed storage"
+        expect_refusal(native, target, message, "task", index[read_label],
+                       tables=TASK_SNAPSHOT_TABLES)
+
+    # The full parity read, on a keeper connection so the read-only WAL open has
+    # its shared-memory index: rows, types, main file and WAL must be unchanged.
+    with closing(sqlite3.connect(str(source))) as keeper:
+        keeper.execute("SELECT count(*) FROM tasks").fetchone()
+        assert sidecar(source, "-shm") is not None, "the keeper connection has no -shm"
+        before = snapshot(keeper, TASK_SNAPSHOT_TABLES)
+        found, before_read, after_read = swift_read_checked(native, source, "task", *ids)
+        keeper.rollback()
+        after = snapshot(keeper, TASK_SNAPSHOT_TABLES)
+    assert_same(found, oracle, "Swift and Rust disagree on the single-task projection")
+    assert_same(after, before, "the task read changed logical data")
+
+    # A purged row and an id the store does not hold are refusals, not empty
+    # rows: `get_task` filters on `purged`, not on the effective deletion.
+    missing = "00000000-0000-4000-8000-000000000000"
+    assert missing not in index.values(), "the fixture holds the sentinel id"
+    for name, task_id in (("purged", index["p2"]), ("missing", missing)):
+        core = rust_task(rust, source.parent, task_id)
+        assert core.returncode != 0, f"the core returned a {name} task"
+        assert core.stdout == "", f"the core printed a partial row for a {name} task"
+        expect_refusal(native, source, "task not found", "task", task_id,
+                       tables=TASK_SNAPSHOT_TABLES)
+
+    # Changes kept only in the WAL must be visible to the reader, and the same
+    # non-zero/fallback rules hold for this read as for the list rows.
+    guard = sqlite3.connect(str(source), isolation_level=None)
+    try:
+        assert guard.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        guard.execute("PRAGMA wal_autocheckpoint=0")
+        busy, _, _ = guard.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        assert busy == 0, f"the task fixture WAL could not be checkpointed: {busy}"
+        baseline = snapshot(guard, TASK_SNAPSHOT_TABLES)
+        baseline_main = digest(source)
+
+        guard.execute("UPDATE tasks SET title = ? WHERE id = ?", ("WAL task", index["full"]))
+        assert digest(source) == baseline_main, "a WAL write reached the main file"
+        found, _, _ = swift_read_checked(native, source, "task", index["full"])
+        assert_same(found, [dict(by["full"], title="WAL task")],
+                    "the WAL-only title is not visible")
+        guard.execute("UPDATE tasks SET title = ? WHERE id = ?",
+                      (by["full"]["title"], index["full"]))
+
+        guard.execute("UPDATE tasks SET priority = 99 WHERE id = ?", (index["full"],))
+        found, _, _ = swift_read_checked(native, source, "task", index["full"])
+        assert_same(found, [dict(by["full"], priority=0)], "an unknown priority did not fall back")
+        guard.execute("UPDATE tasks SET priority = ? WHERE id = ?",
+                      (by["full"]["priority"], index["full"]))
+
+        guard.execute("UPDATE tasks SET wont = 7 WHERE id = ?", (index["done"],))
+        found, _, _ = swift_read_checked(native, source, "task", index["done"])
+        assert_same(found, [dict(by["done"], wont=True)], "a non-zero integer did not read as true")
+        guard.execute("UPDATE tasks SET wont = 0 WHERE id = ?", (index["done"],))
+
+        guard.execute("UPDATE tasks SET deleted = 7 WHERE id = ?", (index["done"],))
+        found, _, _ = swift_read_checked(native, source, "task", index["done"])
+        assert_same(found, [dict(by["done"], deleted=True)],
+                    "a non-zero deleted flag did not read as true")
+        guard.execute("UPDATE tasks SET deleted = 0 WHERE id = ?", (index["done"],))
+
+        original_repeat = guard.execute(
+            "SELECT repeat FROM tasks WHERE id = ?", (index["repeat_source"],)
+        ).fetchone()[0]
+        guard.execute("UPDATE tasks SET repeat = 'not json' WHERE id = ?", (index["repeat_source"],))
+        found, _, _ = swift_read_checked(native, source, "task", index["repeat_source"])
+        assert_same(found, [dict(by["repeat_source"], repeat=None)],
+                    "malformed repeat text did not read as no rule")
+        guard.execute("UPDATE tasks SET repeat = ? WHERE id = ?",
+                      (original_repeat, index["repeat_source"]))
+
+        assert_same(snapshot(guard, TASK_SNAPSHOT_TABLES), baseline,
+                    "the targeted task checks did not restore the data")
+        assert digest(source) == baseline_main, "a WAL write reached the main file"
+    finally:
+        guard.close()
+
+    # The last row is malformed; a reader that printed rows as it read them
+    # would have written the valid first row before failing.
+    target = root / "tasks-partial" / "lists.sqlite"
+    prepare(
+        source,
+        target,
+        lambda db: db.execute("UPDATE tasks SET title = X'41' WHERE id = ?", (index["full"],)),
+    )
+    expect_refusal(native, target, "invalid text column", "task", index["own_due"],
+                   index["full"], tables=TASK_SNAPSHOT_TABLES)
 
 
 def open_mode_control(native, source, folder):
@@ -849,6 +1236,9 @@ def main():
 
         open_mode_control(native, file, root / "controls")
 
+        # The single-task projection and its Rust `Store.task` oracle.
+        task_claim(native, rust, root)
+
         # An unsupported schema or derived version is refused before any row is
         # read, and the file is left as it was.
         for name, key in [("bad-schema", "schema_version"), ("bad-derived", "derived_version")]:
@@ -921,7 +1311,15 @@ def main():
         "was checked for unchanged logical data and main/WAL bytes; the projection's logical "
         "data (meta, fields, lists, tasks with storage classes) and main/WAL bytes unchanged; "
         "unsupported schema/derived version and malformed storage/UTF-8 refused without "
-        "mutation or partial output; no database created"
+        "mutation or partial output; no database created; the single task read equals "
+        "Rust Store.task on all 23 typed fields for visible, trashed, deleted/purged "
+        "parent, project and non-project dates (R125 start directions and the start-only "
+        "project gate), sorted tags, attachment/subtask counts, repeat/log/undoable "
+        "differences, unknown priority fallback, non-zero booleans and malformed repeat "
+        "text; serde repeat defaults, explicit nulls, u32/i32 bounds, unknown fields and "
+        "invalid/duplicate values match the oracle; purged and missing ids are refused, "
+        "malformed storage classes are refused with unchanged rows/main/WAL and no partial "
+        "output; the task read reports unchanged logical data and main/WAL bytes"
     )
 
 

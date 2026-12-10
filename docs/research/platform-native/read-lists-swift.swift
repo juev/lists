@@ -1,9 +1,10 @@
 import Foundation
 import SQLite3
 
-/// A standalone reader for the read-only list projection and the two shared
-/// settings of the list picker. It prints one JSON object per line, in the order
-/// `Store.lists` returns them, or one line per `last used` the checker asks for,
+/// A standalone reader for the read-only list projection, one task as
+/// `Store.task` shows it, and the two shared settings of the list picker. It
+/// prints one JSON object per line, in the order `Store.lists` returns them, or
+/// one line per `last used` the checker asks for, or one line per asked task id,
 /// so that it can be compared with the Rust core. It is not part of any product
 /// target.
 @main
@@ -16,6 +17,19 @@ struct ReadListsNative {
             if arguments.count >= 3 {
                 if arguments[2] == "open-mode" {
                     try openMode(store)
+                    return
+                }
+                if arguments[2] == "task" {
+                    guard arguments.count >= 4 else { usage() }
+                    var lines: [String] = []
+                    for id in arguments[3...] {
+                        let task = try store.task(id: String(id))
+                        let data = try JSONSerialization.data(withJSONObject: taskJSON(task), options: [.sortedKeys])
+                        lines.append(String(decoding: data, as: UTF8.self))
+                    }
+                    // Printed only after every asked row was read: a refusal
+                    // must not leave a partial projection on stdout.
+                    for line in lines { print(line) }
                     return
                 }
                 guard arguments[2] == "selection" else { usage() }
@@ -60,6 +74,63 @@ struct ReadListsNative {
         }
     }
 
+    /// The 23 fields of `TaskItem` with explicit nulls, so the checker sees the
+    /// same JSON types the core's `Store.task` returns.
+    private static func taskJSON(_ task: NativeStore.TaskItem) -> [String: Any] {
+        var row: [String: Any] = [
+            "id": task.id,
+            "list_id": task.listId,
+            "parent_id": jsonValue(task.parentId),
+            "parent_title": jsonValue(task.parentTitle),
+            "title": task.title,
+            "notes": task.notes,
+            "start": jsonValue(task.start),
+            "due": jsonValue(task.due),
+            "priority": task.priority.rawValue,
+            "tags": task.tags,
+            "remind": jsonValue(task.remind),
+            "done": jsonValue(task.done),
+            "wont": task.wont,
+            "deleted": task.deleted,
+            "is_log": task.isLog,
+            "is_project": task.isProject,
+            "subtasks_total": Int(task.subtasksTotal),
+            "subtasks_done": Int(task.subtasksDone),
+            "attachments": Int(task.attachments),
+            "effective_due": jsonValue(task.effectiveDue),
+            "effective_start": jsonValue(task.effectiveStart),
+            "undoable": task.undoable
+        ]
+        if let rule = task.repeatRule {
+            row["repeat"] = repeatJSON(rule)
+        } else {
+            row["repeat"] = NSNull()
+        }
+        return row
+    }
+
+    /// serde's own shape: absent optional fields are omitted, an empty weekday
+    /// list is omitted, and `from_done` is always written.
+    private static func repeatJSON(_ rule: NativeStore.Repeat) -> [String: Any] {
+        var row: [String: Any] = [
+            "freq": rule.freq.rawValue,
+            "interval": Int(rule.interval),
+            "from_done": rule.fromDone
+        ]
+        if !rule.weekdays.isEmpty { row["weekdays"] = rule.weekdays.map { Int($0) } }
+        if let monthday = rule.monthday { row["monthday"] = Int(monthday) }
+        if let nth = rule.nth { row["nth"] = Int(nth) }
+        if let nthWeekday = rule.nthWeekday { row["nth_weekday"] = Int(nthWeekday) }
+        if let count = rule.count { row["count"] = Int(count) }
+        if let until = rule.until { row["until"] = until }
+        return row
+    }
+
+    private static func jsonValue(_ value: String?) -> Any {
+        if let value { return value }
+        return NSNull()
+    }
+
     /// Test-only: prints the mode of the connection the reads use, and of a
     /// plain READWRITE connection to the same writable file as a control. The
     /// checker requires `read:read-only` and `control:read-write`; a silent
@@ -76,7 +147,7 @@ struct ReadListsNative {
     }
 
     private static func usage() -> Never {
-        FileHandle.standardError.write(Data("usage: read-lists-swift <lists.sqlite> [lists | selection [-|id ...] | open-mode]\n".utf8))
+        FileHandle.standardError.write(Data("usage: read-lists-swift <lists.sqlite> [lists | task <id>... | selection [-|id ...] | open-mode]\n".utf8))
         exit(2)
     }
 }

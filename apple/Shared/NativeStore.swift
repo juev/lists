@@ -151,6 +151,109 @@ struct NativeStore {
         }
     }
 
+    /// One task as the core's `Store.task` shows it: the same 23 fields, in the
+    /// same meaning, with the effective parent and list but the raw `deleted`
+    /// flag (the trash is not an effective deletion).
+    struct TaskItem: Equatable {
+        let id: String
+        let listId: String
+        let parentId: String?
+        let parentTitle: String?
+        let title: String
+        let notes: String
+        let start: String?
+        let due: String?
+        let priority: Priority
+        let tags: [String]
+        let repeatRule: Repeat?
+        let remind: String?
+        let done: String?
+        let wont: Bool
+        let deleted: Bool
+        let isLog: Bool
+        let isProject: Bool
+        let subtasksTotal: UInt32
+        let subtasksDone: UInt32
+        let attachments: UInt32
+        let effectiveDue: String?
+        let effectiveStart: String?
+        let undoable: Bool
+    }
+
+    /// The frequency of a `Repeat` (`Freq` in the core).
+    enum Freq: String {
+        case daily
+        case weekly
+        case monthly
+        case yearly
+    }
+
+    /// A recurrence rule (`Repeat` in the core). A stored value is read with
+    /// serde's rules: `freq` and `interval` are required, the other fields take
+    /// the core's defaults, and a value that does not parse is no rule at all.
+    struct Repeat: Equatable {
+        let freq: Freq
+        let interval: UInt32
+        let weekdays: [UInt32]
+        let monthday: UInt32?
+        let nth: Int32?
+        let nthWeekday: UInt32?
+        let fromDone: Bool
+        let count: UInt32?
+        let until: String?
+    }
+
+    /// The read-only projection of `Store.task` (`core/src/store.rs`): the
+    /// columns and expressions of `TASK_COLUMNS` in their order, with the same
+    /// strict storage classes. A row that is missing or purged is a refusal, as
+    /// `get_task` makes it; any malformed value fails the whole read.
+    func task(id: String) throws -> TaskItem {
+        try read { db in
+            try Self.statement(db, Self.taskQuery, [id]) { row -> TaskItem in
+                switch sqlite3_step(row) {
+                case SQLITE_ROW:
+                    let repeatRule = try Self.optionalText(row, 9).flatMap(Self.repeatRule)
+                    let tags = try Self.optionalText(row, 18).map { $0.components(separatedBy: "\u{1f}") } ?? []
+                    let priority = Priority.parse(try Self.integer(row, 8))
+                    guard let subtasksTotal = UInt32(exactly: try Self.integer(row, 15)),
+                          let subtasksDone = UInt32(exactly: try Self.integer(row, 16)),
+                          let attachments = UInt32(exactly: try Self.integer(row, 17)) else {
+                        throw Failure("task count out of range")
+                    }
+                    return TaskItem(
+                        id: try Self.text(row, 0),
+                        listId: try Self.text(row, 1),
+                        parentId: try Self.optionalText(row, 2),
+                        parentTitle: try Self.optionalText(row, 3),
+                        title: try Self.text(row, 4),
+                        notes: try Self.text(row, 5),
+                        start: try Self.optionalText(row, 6),
+                        due: try Self.optionalText(row, 7),
+                        priority: priority,
+                        tags: tags,
+                        repeatRule: repeatRule,
+                        remind: try Self.optionalText(row, 10),
+                        done: try Self.optionalText(row, 11),
+                        wont: try Self.boolean(row, 19),
+                        deleted: try Self.boolean(row, 12),
+                        isLog: try Self.boolean(row, 13),
+                        isProject: try Self.boolean(row, 14),
+                        subtasksTotal: subtasksTotal,
+                        subtasksDone: subtasksDone,
+                        attachments: attachments,
+                        effectiveDue: try Self.optionalText(row, 20),
+                        effectiveStart: try Self.optionalText(row, 21),
+                        undoable: try Self.boolean(row, 22)
+                    )
+                case SQLITE_DONE:
+                    throw Failure("task not found")
+                default:
+                    throw Self.failure(db)
+                }
+            }
+        }
+    }
+
     /// R121: Inbox is hidden; one setting for all devices. A value that is not
     /// the JSON literal `true` reads as shown, as the core reads it.
     func inboxHidden() throws -> Bool {
@@ -388,6 +491,34 @@ struct NativeStore {
         FROM lists l WHERE l.deleted = 0 ORDER BY l.id != 'inbox', l.pos, l.id
         """
 
+    /// The columns and the order of `Store.task` (`TASK_COLUMNS` in
+    /// `core/src/store.rs`), including the effective project dates (R125) and
+    /// the computed `undoable` flag (R128), for one id that is not purged.
+    private static let taskQuery = """
+        SELECT
+        t.id, t.eff_list, t.eff_parent,
+        (SELECT p.title FROM tasks p WHERE p.id = t.eff_parent),
+        t.title, t.notes, t.start, t.due, t.priority, t.repeat, t.remind, t.done, t.deleted,
+        t.log_of IS NOT NULL,
+        t.project,
+        (SELECT count(*) FROM tasks c WHERE c.eff_parent = t.id AND c.deleted = 0 AND c.purged = 0 AND c.wont = 0),
+        (SELECT count(*) FROM tasks c WHERE c.eff_parent = t.id AND c.deleted = 0 AND c.purged = 0 AND c.wont = 0 AND c.done IS NOT NULL),
+        (SELECT count(*) FROM attachments a WHERE a.task_id = t.id AND a.deleted = 0),
+        (SELECT group_concat(tag, char(31)) FROM (SELECT tag FROM task_tags WHERE task_id = t.id ORDER BY tag)),
+        t.wont,
+        coalesce(t.due, (SELECT p.due FROM tasks p WHERE p.id = t.eff_parent AND p.project = 1 AND p.eff_parent IS NULL)),
+        (CASE WHEN t.start IS NULL AND coalesce(t.due, (SELECT p.due FROM tasks p WHERE p.id = t.eff_parent AND p.project = 1 AND p.eff_parent IS NULL)) IS NULL
+            THEN NULL ELSE max(coalesce(t.start, (SELECT p.start FROM tasks p WHERE p.id = t.eff_parent AND p.project = 1 AND p.eff_parent IS NULL)),
+                coalesce((SELECT p.start FROM tasks p WHERE p.id = t.eff_parent AND p.project = 1 AND p.eff_parent IS NULL), t.start)) END),
+        CASE WHEN t.log_of IS NULL OR t.done IS NULL THEN 0 ELSE EXISTS (
+          SELECT 1 FROM fields f, tasks o
+          WHERE f.kind = 'task' AND f.id = t.id AND f.field = 'undo' AND o.id = t.log_of AND o.purged = 0 AND o.done IS NULL
+            AND CASE WHEN json_valid(f.value) AND json_type(f.value) = 'object'
+                THEN o.due IS json_extract(f.value, '$.next_due') AND o.start IS json_extract(f.value, '$.next_start')
+                ELSE 0 END) END
+        FROM tasks t WHERE t.id = ?1 AND t.purged = 0
+        """
+
     /// The same readable schema check the mutator makes: both versions as the
     /// native reader expects them, or a refusal that leaves the file alone.
     private static func checkReadableSchema(_ db: OpaquePointer) throws {
@@ -434,6 +565,310 @@ struct NativeStore {
     /// value true.
     private static func boolean(_ statement: OpaquePointer, _ index: Int32) throws -> Bool {
         try integer(statement, index) != 0
+    }
+
+    /// A nullable TEXT column with the same storage class and decoding rule as
+    /// `text`: NULL is absent, anything but TEXT is an error.
+    private static func optionalText(_ statement: OpaquePointer, _ index: Int32) throws -> String? {
+        if sqlite3_column_type(statement, index) == SQLITE_NULL { return nil }
+        return try text(statement, index)
+    }
+
+    /// `serde_json::from_str::<Repeat>` accepts a map or a positional sequence.
+    /// Invalid rule text is no rule, not a failure to read the task.
+    private static func repeatRule(_ raw: String) -> Repeat? {
+        var parser = RepeatParser(raw)
+        return parser.parse()
+    }
+
+    // Declaration order is the wire order of serde's positional struct.
+    private enum RepeatField: String, CaseIterable {
+        case freq, interval, weekdays, monthday, nth
+        case nthWeekday = "nth_weekday"
+        case fromDone = "from_done"
+        case count, until
+    }
+
+    private struct RepeatParser {
+        private let bytes: [UInt8]
+        private var index = 0
+        private var freq: Freq?
+        private var interval: UInt32?
+        private var weekdays: [UInt32] = []
+        private var monthday: UInt32?
+        private var nth: Int32?
+        private var nthWeekday: UInt32?
+        private var fromDone = false
+        private var count: UInt32?
+        private var until: String?
+
+        init(_ text: String) {
+            bytes = Array(text.utf8)
+        }
+
+        mutating func parse() -> Repeat? {
+            let parsed = take(0x7B) ? readMap() : readSequence()
+            guard parsed, let freq, let interval, token() == nil else { return nil }
+            return Repeat(
+                freq: freq, interval: interval, weekdays: weekdays, monthday: monthday,
+                nth: nth, nthWeekday: nthWeekday, fromDone: fromDone, count: count, until: until
+            )
+        }
+
+        private mutating func readMap() -> Bool {
+            var seen = Set<RepeatField>()
+            if take(0x7D) { return true }
+            repeat {
+                guard let key = readString(), take(0x3A) else { return false }
+                if let field = RepeatField(rawValue: key) {
+                    guard seen.insert(field).inserted, read(field) else { return false }
+                } else if !skipValue() {
+                    return false
+                }
+            } while take(0x2C)
+            return take(0x7D)
+        }
+
+        private mutating func readSequence() -> Bool {
+            guard take(0x5B) else { return false }
+            for field in RepeatField.allCases {
+                guard read(field) else { return false }
+                if take(0x5D) { return true }
+                guard take(0x2C) else { return false }
+            }
+            return false
+        }
+
+        private mutating func read(_ field: RepeatField) -> Bool {
+            switch field {
+            case .freq:
+                freq = readFrequency()
+                return freq != nil
+            case .interval:
+                interval = readInteger()
+                return interval != nil
+            case .weekdays:
+                guard take(0x5B) else { return false }
+                if take(0x5D) { return true }
+                repeat {
+                    guard let day: UInt32 = readInteger() else { return false }
+                    weekdays.append(day)
+                } while take(0x2C)
+                return take(0x5D)
+            case .monthday:
+                if literal("null") { return true }
+                monthday = readInteger()
+                return monthday != nil
+            case .nth:
+                if literal("null") { return true }
+                nth = readInteger()
+                return nth != nil
+            case .nthWeekday:
+                if literal("null") { return true }
+                nthWeekday = readInteger()
+                return nthWeekday != nil
+            case .fromDone:
+                fromDone = literal("true")
+                return fromDone || literal("false")
+            case .count:
+                if literal("null") { return true }
+                count = readInteger()
+                return count != nil
+            case .until:
+                if literal("null") { return true }
+                until = readString()
+                return until != nil
+            }
+        }
+
+        private mutating func readFrequency() -> Freq? {
+            let tagged = take(0x7B)
+            guard let name = readString(), let freq = Freq(rawValue: name) else { return nil }
+            if tagged {
+                guard take(0x3A), literal("null"), take(0x7D) else { return nil }
+            }
+            return freq
+        }
+
+        // Like serde's IgnoredAny, keep only the open containers, not their values.
+        private mutating func skipValue() -> Bool {
+            var closers: [UInt8] = []
+            while let first = token() {
+                switch first {
+                case 0x5B:
+                    index += 1
+                    if !take(0x5D) {
+                        closers.append(0x5D)
+                        continue
+                    }
+                case 0x7B:
+                    index += 1
+                    if !take(0x7D) {
+                        guard skipKey() else { return false }
+                        closers.append(0x7D)
+                        continue
+                    }
+                case 0x22:
+                    guard readString(decode: false) != nil else { return false }
+                case 0x6E:
+                    guard literal("null") else { return false }
+                case 0x74:
+                    guard literal("true") else { return false }
+                case 0x66:
+                    guard literal("false") else { return false }
+                case 0x2D, 0x30...0x39:
+                    guard numberIsInteger() != nil else { return false }
+                default: return false
+                }
+
+                while let closer = closers.last, take(closer) {
+                    closers.removeLast()
+                }
+                guard let closer = closers.last else { return true }
+                guard take(0x2C) else { return false }
+                if closer == 0x7D, !skipKey() { return false }
+            }
+            return false
+        }
+
+        private mutating func skipKey() -> Bool {
+            readString(decode: false) != nil && take(0x3A)
+        }
+
+        private mutating func readString(decode: Bool = true) -> String? {
+            guard take(0x22) else { return nil }
+            var out: [UInt8] = []
+            while let current = byte {
+                index += 1
+                if current == 0x22 { return decode ? String(bytes: out, encoding: .utf8) : "" }
+                if current == 0x5C {
+                    guard let escape = byte else { return nil }
+                    index += 1
+                    if escape == 0x75 {
+                        guard let first = hex4() else { return nil }
+                        // Ignored strings validate hex escapes but not surrogate pairing.
+                        if decode {
+                            guard let scalar = readScalar(first) else { return nil }
+                            out.append(contentsOf: String(scalar).utf8)
+                        }
+                    } else {
+                        guard let escaped = escapedByte(escape) else { return nil }
+                        if decode { out.append(escaped) }
+                    }
+                } else {
+                    guard current >= 0x20 else { return nil }
+                    if decode { out.append(current) }
+                }
+            }
+            return nil
+        }
+
+        private mutating func readScalar(_ first: UInt32) -> UnicodeScalar? {
+            guard (0xD800...0xDBFF).contains(first) else { return UnicodeScalar(first) }
+            guard index + 1 < bytes.count, bytes[index] == 0x5C, bytes[index + 1] == 0x75 else { return nil }
+            index += 2
+            guard let second = hex4(), (0xDC00...0xDFFF).contains(second) else { return nil }
+            return UnicodeScalar(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00))
+        }
+
+        private func escapedByte(_ escape: UInt8) -> UInt8? {
+            switch escape {
+            case 0x22, 0x5C, 0x2F: return escape
+            case 0x62: return 0x08
+            case 0x66: return 0x0C
+            case 0x6E: return 0x0A
+            case 0x72: return 0x0D
+            case 0x74: return 0x09
+            default: return nil
+            }
+        }
+
+        private mutating func readInteger<T: FixedWidthInteger>() -> T? {
+            guard token() != nil else { return nil }
+            let start = index
+            guard numberIsInteger() == true, T.isSigned || bytes[start] != 0x2D,
+                  let raw = String(bytes: bytes[start..<index], encoding: .utf8), raw != "-0" else { return nil }
+            return T(raw, radix: 10)
+        }
+
+        // Scan JSON number syntax without converting an ignored number or exponent.
+        private mutating func numberIsInteger() -> Bool? {
+            if byte == 0x2D { index += 1 }
+            if byte == 0x30 {
+                index += 1
+                if isDigit { return nil }
+            } else if !readDigits() {
+                return nil
+            }
+            var integer = true
+            if byte == 0x2E {
+                integer = false
+                index += 1
+                guard readDigits() else { return nil }
+            }
+            if byte == 0x65 || byte == 0x45 {
+                integer = false
+                index += 1
+                if byte == 0x2B || byte == 0x2D { index += 1 }
+                guard readDigits() else { return nil }
+            }
+            return integer
+        }
+
+        private mutating func readDigits() -> Bool {
+            let start = index
+            while isDigit { index += 1 }
+            return start != index
+        }
+
+        private var isDigit: Bool {
+            guard let byte else { return false }
+            return (0x30...0x39).contains(byte)
+        }
+
+        private var byte: UInt8? {
+            index < bytes.count ? bytes[index] : nil
+        }
+
+        private mutating func token() -> UInt8? {
+            while let byte {
+                switch byte {
+                case 0x20, 0x09, 0x0A, 0x0D: index += 1
+                default: return byte
+                }
+            }
+            return nil
+        }
+
+        private mutating func take(_ expected: UInt8) -> Bool {
+            guard token() == expected else { return false }
+            index += 1
+            return true
+        }
+
+        private mutating func literal(_ word: String) -> Bool {
+            _ = token()
+            guard bytes[index...].starts(with: word.utf8) else { return false }
+            index += word.utf8.count
+            return true
+        }
+
+        private mutating func hex4() -> UInt32? {
+            var value: UInt32 = 0
+            for _ in 0..<4 {
+                guard let byte else { return nil }
+                let digit: UInt8
+                switch byte {
+                case 0x30...0x39: digit = byte - 0x30
+                case 0x41...0x46: digit = byte - 0x41 + 10
+                case 0x61...0x66: digit = byte - 0x61 + 10
+                default: return nil
+                }
+                index += 1
+                value = (value << 4) | UInt32(digit)
+            }
+            return value
+        }
     }
 
     private static func execute(_ db: OpaquePointer, _ sql: String, _ values: [String] = []) throws {
