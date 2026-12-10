@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -23,13 +25,17 @@ type calDAVExchange struct {
 	root                    *os.Root
 	address, user, password string
 	now                     time.Time
+	moveScope               string
 }
 
-// run continues an already initialized Rust CalDAV store. The caller serializes
-// runs for the same database. Only calendars mapped by Rust are writable here.
+// The caller serializes CalDAV runs for the same database.
 func (s calDAVExchange) run() (registerSyncReport, error) {
-	var report registerSyncReport
-	calendars, err := s.configuredCalendars()
+	home, found, err := s.discoverCalendars()
+	if err != nil {
+		return registerSyncReport{}, err
+	}
+	s.moveScope = fmt.Sprintf("%s%x:", calDAVMovePrefix, sha256.Sum256([]byte(normalizeCalDAVAddress(s.address)+"\x00"+s.user+"\x00"+home)))
+	calendars, report, err := s.syncCalendars(home, found)
 	if err != nil {
 		return report, err
 	}
@@ -66,53 +72,36 @@ func (s calDAVExchange) run() (registerSyncReport, error) {
 	return report, nil
 }
 
-func (s calDAVExchange) configuredCalendars() (map[string]string, error) {
+func (s calDAVExchange) discoverCalendars() (string, []caldav.Calendar, error) {
 	var config, home string
 	if err := s.db.QueryRowContext(s.ctx, `SELECT
 		coalesce((SELECT value FROM meta WHERE key='sync'),''),
 		coalesce((SELECT value FROM meta WHERE key='caldav_home'),'')`).Scan(&config, &home); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	var settings storedSyncConfig
-	normalize := func(address string) string { return strings.TrimRight(strings.TrimSpace(address), "/") }
 	if json.Unmarshal([]byte(config), &settings) != nil || settings.Kind != "caldav" ||
-		normalize(settings.URL) != normalize(s.address) || settings.User != s.user || home == "" {
-		return nil, errors.New("CalDAV exchange requires the collection already configured and synced by Rust")
+		normalizeCalDAVAddress(settings.URL) != normalizeCalDAVAddress(s.address) || settings.User != s.user {
+		return "", nil, errors.New("CalDAV exchange requires the configured address and user")
 	}
 	foundHome, found, err := caldav.Discover(s.ctx, s.address, s.user, s.password)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	if foundHome != home {
-		return nil, errors.New("configured CalDAV calendar home changed")
+	if home != "" && foundHome != home {
+		return "", nil, errors.New("configured CalDAV calendar home changed")
 	}
-	present := map[string]bool{}
-	for _, calendar := range found {
-		present[calendar.Href] = true
-	}
-	rows, err := s.db.QueryContext(s.ctx, `SELECT href,list_id FROM caldav_calendars ORDER BY href`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	calendars := map[string]string{}
-	for rows.Next() {
-		var href, list string
-		if err := rows.Scan(&href, &list); err != nil {
-			return nil, err
+	if home == "" {
+		if _, err := s.db.ExecContext(s.ctx, `INSERT INTO meta(key,value) VALUES ('caldav_home',?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value=''`, foundHome); err != nil {
+			return "", nil, err
 		}
-		if !present[href] || calendars[list] != "" {
-			return nil, errors.New("CalDAV calendar mapping changed")
-		}
-		calendars[list] = href
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(calendars) == 0 || len(present) != len(calendars) {
-		return nil, errors.New("CalDAV calendar mapping changed")
-	}
-	return calendars, nil
+	return foundHome, found, nil
+}
+
+func normalizeCalDAVAddress(address string) string {
+	return strings.TrimRight(strings.TrimSpace(address), "/")
 }
 
 func (s calDAVExchange) pullCalendar(list, calendar string, seen map[string]bool) (int, error) {
@@ -209,7 +198,8 @@ func (s calDAVExchange) markMissing(seen map[string]bool) (int, error) {
 		}
 		var trash bool
 		if err := tx.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND deleted=0 AND purged=0)
-			AND NOT EXISTS(SELECT 1 FROM caldav_items WHERE uid=?)`, uid, uid).Scan(&trash); err != nil {
+			AND NOT EXISTS(SELECT 1 FROM caldav_items WHERE uid=?)
+			AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?)`, uid, uid, s.moveScope+uid).Scan(&trash); err != nil {
 			return 0, err
 		}
 		if trash {
@@ -255,8 +245,12 @@ func calDAVObjectName(uid string) string {
 		return uid + ".ics"
 	}
 	const namespaceOID = "\x6b\xa7\xb8\x12\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8"
-	id := sha1.Sum([]byte(namespaceOID + uid))
+	return calDAVNameUUID(namespaceOID, uid) + ".ics"
+}
+
+func calDAVNameUUID(namespace, value string) string {
+	id := sha1.Sum([]byte(namespace + value))
 	id[6] = id[6]&0x0f | 0x50
 	id[8] = id[8]&0x3f | 0x80
-	return formatTaskID(id[:16]) + ".ics"
+	return formatTaskID(id[:16])
 }

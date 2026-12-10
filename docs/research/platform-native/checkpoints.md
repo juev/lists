@@ -133,9 +133,20 @@ builds nor the default branch should switch to the replacement before parity.
 - The server request log shows no writes in the next run of either
   client. Removing a VTODO on the server sends the local task to the
   Trash and keeps its title (C14, C16).
-- The Go pass uses the calendar mappings already stored by Rust.
-  Calendar creation and moves, foreign completions of recurring tasks,
-  incremental reports, and running CalDAV from the Go server remain open.
+- `TestCalDAVCreateCalendarAndMoveWithRust` creates Inbox and a named
+  VTODO calendar from Go. A lost `MKCALENDAR` reply does not cause a
+  second creation. Go confirms the destination before deleting the
+  source by ETag. Retries after lost `PUT` and `DELETE` replies leave
+  one object under the new calendar, with the original UID, attachment,
+  foreign property, and a late edit to the source. Rust reads the moved
+  task, and the server request log shows no further writes (C1, C2,
+  C5, C7, C13, C16).
+- If an unrecognized property changes on the source after the destination
+  already exists, Go reports the difference and keeps both copies. The
+  test confirms that the move resumes when the copies agree.
+- Calendar removal and relocation, retargeting a move after the
+  destination copy exists, foreign completions of recurring tasks,
+  incremental reports, and server integration remain open.
 
 ## Reconciled checkpoint: `e6b669059166767794a9b37418f4e9189dcd8070`
 

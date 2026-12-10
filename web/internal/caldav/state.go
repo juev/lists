@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"io"
 	"strings"
 	"unicode/utf8"
@@ -16,6 +17,15 @@ type TaskRegisters map[string][2]json.RawMessage
 type TaskState struct {
 	Fields      TaskRegisters            `json:"f"`
 	Attachments map[string]TaskRegisters `json:"a,omitempty"`
+}
+
+func EncodeListState(fields TaskRegisters) (string, error) {
+	data, err := jsonv2.Marshal(fields, jsonv2.Deterministic(true))
+	return base64.StdEncoding.EncodeToString(data), err
+}
+
+func DecodeListState(value string) TaskRegisters {
+	return decodeTaskRegisters(decodeStateBase64(value))
 }
 
 func decodeStateBase64(value string) []byte {

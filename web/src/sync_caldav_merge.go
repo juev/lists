@@ -51,10 +51,7 @@ func (s calDAVExchange) mergeObject(list, calendar, href, etag, body string, par
 		if err != nil {
 			return 0, err
 		}
-		reference = projectedFields{value: make(map[string]json.RawMessage, len(remote.State.Fields))}
-		for name, pair := range remote.State.Fields {
-			reference.value[name] = pair[0]
-		}
+		reference = calDAVReference(remote.State.Fields)
 	}
 	edits, err := s.foreignEdits(w, list, reference, remote, known)
 	if err != nil {
@@ -83,6 +80,14 @@ func (s calDAVExchange) mergeObject(list, calendar, href, etag, body string, par
 		return 0, err
 	}
 	return changed + len(edits), nil
+}
+
+func calDAVReference(regs caldav.TaskRegisters) projectedFields {
+	fields := projectedFields{value: make(map[string]json.RawMessage, len(regs))}
+	for name, pair := range regs {
+		fields.value[name] = pair[0]
+	}
+	return fields
 }
 
 func (s calDAVExchange) saveObject(w registerProjector, calendar, href, uid, etag, body string) error {

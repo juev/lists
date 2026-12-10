@@ -115,11 +115,7 @@ func TestCalDAVExchangeWithRust(t *testing.T) {
 		t.Fatalf("Go second sync did not settle to a no-op: %+v, %v", report, err)
 	}
 	rust(rustDir, "sync")
-	for line := range strings.SplitSeq(string(folderTestRead(t, requests)), "\n") {
-		if line != "" && !strings.HasPrefix(line, "PROPFIND ") && !strings.HasPrefix(line, "GET ") && !strings.HasPrefix(line, "REPORT ") {
-			t.Fatalf("no-edit CalDAV sync wrote to the server: %s", line)
-		}
-	}
+	assertCalDAVReadOnly(t, requests)
 	t.Log("Go and Rust made no HTTP writes after the ETag retry and convergence")
 
 	tx, err := db.BeginTx(t.Context(), nil)
@@ -160,5 +156,14 @@ func TestCalDAVExchangeWithRust(t *testing.T) {
 	}
 	if got := syncMergeText(t, db, `SELECT title || ':' || deleted FROM tasks WHERE id=?`, task.ID); got != "Создано в Go:1" {
 		t.Fatalf("deleting the remote VTODO did not leave the task in Trash: %q", got)
+	}
+}
+
+func assertCalDAVReadOnly(t *testing.T, requests string) {
+	t.Helper()
+	for line := range strings.SplitSeq(string(folderTestRead(t, requests)), "\n") {
+		if line != "" && !strings.HasPrefix(line, "PROPFIND ") && !strings.HasPrefix(line, "GET ") && !strings.HasPrefix(line, "REPORT ") {
+			t.Fatalf("no-edit CalDAV sync wrote to the server: %s", line)
+		}
 	}
 }

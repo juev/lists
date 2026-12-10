@@ -14,88 +14,121 @@ import (
 	"github.com/juev/lists/web/internal/store"
 )
 
+type calDAVObject struct {
+	href, calendar, etag, raw string
+	problem                   bool
+}
+
 func (s calDAVExchange) pushTask(task calDAVTask, calendar string) (bool, error) {
-	var href, oldCalendar, etag, raw string
-	var problem bool
-	err := s.db.QueryRowContext(s.ctx, `SELECT href,calendar,etag,raw,problem IS NOT NULL FROM caldav_items WHERE uid=?
-		ORDER BY calendar=? DESC,href LIMIT 1`, task.id, calendar).Scan(&href, &oldCalendar, &etag, &raw, &problem)
+	move, err := s.pendingMove(task.id)
+	if err != nil {
+		return false, err
+	}
+	if move != nil {
+		return s.finishMove(task, calendar, *move)
+	}
+	var object calDAVObject
+	err = s.db.QueryRowContext(s.ctx, `SELECT href,calendar,etag,raw,problem IS NOT NULL FROM caldav_items WHERE uid=?
+		ORDER BY calendar=? DESC,href LIMIT 1`, task.id, calendar).Scan(&object.href, &object.calendar, &object.etag, &object.raw, &object.problem)
 	if errors.Is(err, sql.ErrNoRows) {
 		if task.gone {
 			return false, nil
 		}
-		href = calendar + calDAVObjectName(task.id)
+		object = calDAVObject{href: calendar + calDAVObjectName(task.id), calendar: calendar}
 	} else if err != nil {
 		return false, err
-	} else if problem || (!task.gone && oldCalendar != calendar) {
-		// Keep unreadable objects and tasks moved to another calendar in place.
+	} else if object.problem {
 		return false, nil
 	}
 	if task.gone {
-		deleted, err := caldav.DeleteObject(s.ctx, s.address, s.user, s.password, href, etag)
+		deleted, err := caldav.DeleteObject(s.ctx, s.address, s.user, s.password, object.href, object.etag)
 		if err == nil {
-			_, err = s.db.ExecContext(s.ctx, `DELETE FROM caldav_items WHERE href=? AND etag=?`, href, etag)
+			_, err = s.db.ExecContext(s.ctx, `DELETE FROM caldav_items WHERE href=? AND etag=?`, object.href, object.etag)
 		}
 		return deleted, err
 	}
+	if object.calendar != calendar {
+		return s.startMove(task, calendar, object)
+	}
+	return s.writeTask(task, object, nil)
+}
+
+// seed preserves properties and contents of the old VTODO when the target
+// of a move has not been created yet. Only an existing target can be a no-op.
+func (s calDAVExchange) writeTask(task calDAVTask, object calDAVObject, seed *caldav.Component) (bool, error) {
 	for attempt := range 2 {
 		var before *caldav.Component
-		if raw != "" {
-			before, err = caldav.ParseCalendar(raw)
+		if object.raw != "" {
+			parsed, err := caldav.ParseCalendar(object.raw)
 			if err != nil {
 				return false, err
 			}
+			before = parsed
 		}
-		next, err := s.renderTask(task.id, before)
+		base := before
+		if base == nil {
+			base = seed
+		}
+		next, err := s.renderTask(task, base)
 		if err != nil {
 			return false, err
 		}
 		if before != nil && caldav.Fingerprint(before) == caldav.Fingerprint(next) {
 			return false, nil
 		}
-		if before != nil && etag == "" {
+		if before != nil && object.etag == "" {
 			return false, errors.New("cannot update a CalDAV object without its version")
 		}
 		body, err := caldav.SerializeCalendar(next)
 		if err != nil {
 			return false, err
 		}
-		version, err := caldav.PutObject(s.ctx, s.address, s.user, s.password, href, etag, body)
+		version, err := caldav.PutObject(s.ctx, s.address, s.user, s.password, object.href, object.etag, body)
 		if err == nil {
 			tx, err := s.db.BeginTx(s.ctx, nil)
 			if err != nil {
 				return true, err
 			}
 			defer tx.Rollback()
-			return true, s.saveObject(registerProjector{ctx: s.ctx, tx: tx}, calendar, href, task.id, version, body)
+			return true, s.saveObject(registerProjector{ctx: s.ctx, tx: tx}, object.calendar, object.href, task.id, version, body)
 		}
 		if !errors.Is(err, caldav.ErrConflict) || attempt != 0 {
 			return false, err
 		}
-		raw, etag, err = caldav.GetObject(s.ctx, s.address, s.user, s.password, href)
+		object.raw, object.etag, err = caldav.GetObject(s.ctx, s.address, s.user, s.password, object.href)
 		if err != nil {
 			return false, err
 		}
-		fresh, err := caldav.ParseCalendar(raw)
-		if err != nil || etag == "" {
+		fresh, err := caldav.ParseCalendar(object.raw)
+		if err != nil || object.etag == "" {
 			return false, caldav.ErrConflict
 		}
 		remote := caldav.ReadTask(fresh, s.now.Location())
 		if remote == nil || remote.UID != task.id {
 			return false, caldav.ErrConflict
 		}
-		if _, err := s.mergeObject(task.list, calendar, href, etag, raw, fresh, remote); err != nil {
+		if _, err := s.mergeObject(task.list, object.calendar, object.href, object.etag, object.raw, fresh, remote); err != nil {
 			return false, err
 		}
 	}
 	return false, caldav.ErrConflict
 }
 
-func (s calDAVExchange) renderTask(id string, before *caldav.Component) (*caldav.Component, error) {
+func (s calDAVExchange) renderTask(task calDAVTask, before *caldav.Component) (*caldav.Component, error) {
 	tx, err := s.db.BeginTx(s.ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	id := task.id
+	var current string
+	var gone bool
+	if err := tx.QueryRowContext(s.ctx, `SELECT eff_list,eff_deleted OR purged FROM tasks WHERE id=?`, id).Scan(&current, &gone); err != nil {
+		return nil, err
+	}
+	if gone || current != task.list {
+		return nil, errors.New("task changed location during CalDAV write")
+	}
 	w := registerProjector{ctx: s.ctx, tx: tx}
 	fields, err := w.registers("task", id)
 	if err != nil {

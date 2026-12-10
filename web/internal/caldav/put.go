@@ -13,7 +13,7 @@ var ErrConflict = errors.New("CalDAV object version conflict")
 
 // DeleteObject requires the version of a listed object and rejects directory hrefs.
 func DeleteObject(ctx context.Context, address, user, password, href, etag string) (bool, error) {
-	if !strongETag(etag) {
+	if !StrongETag(etag) {
 		return false, errors.New("CalDAV delete requires one strong ETag")
 	}
 	c, err := openDAV(address, user, password)
@@ -56,7 +56,7 @@ func PutObject(ctx context.Context, address, user, password, href, etag, body st
 	headers := http.Header{"Content-Type": {"text/calendar; charset=utf-8"}}
 	if etag == "" {
 		headers.Set("If-None-Match", "*")
-	} else if !strongETag(etag) {
+	} else if !StrongETag(etag) {
 		return "", errors.New("CalDAV update requires one strong ETag")
 	} else {
 		headers.Set("If-Match", etag)
@@ -84,7 +84,8 @@ func PutObject(ctx context.Context, address, user, password, href, etag, body st
 	}
 }
 
-func strongETag(tag string) bool {
+// StrongETag reports whether tag can be used as an If-Match precondition.
+func StrongETag(tag string) bool {
 	if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
 		return false
 	}
