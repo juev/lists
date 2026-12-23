@@ -84,6 +84,18 @@ kotlin {
     }
 }
 
+// Unit and screenshot tests must execute on every CI run: a result restored from the build cache
+// or skipped as up-to-date would hide a failure. Local builds keep Gradle's defaults.
+if (providers.environmentVariable("CI").orNull == "true") {
+    tasks.withType<Test>().configureEach {
+        outputs.cacheIf { false }
+        outputs.upToDateWhen { false }
+        testLogging {
+            events("passed", "skipped", "failed")
+        }
+    }
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.09.00")
     implementation(composeBom)
