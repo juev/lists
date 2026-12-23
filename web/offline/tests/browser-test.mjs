@@ -564,6 +564,150 @@ async function testDesktopTouch(browser, origin) {
   console.log("PASS desktop sidebar visible without disclosure; touch targets 44px; add/complete works");
 }
 
+async function putRecord(page, storeName, record) {
+  await page.evaluate(async ({ storeName, record }) => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("lists-offline");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).put(record);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => reject(tx.error || new Error("put failed"));
+      tx.onabort = () => reject(tx.error || new Error("put aborted"));
+    });
+  }, { storeName, record });
+}
+
+async function testExport(browser, origin, requests) {
+  console.log("== W4: portable v1 export offline, fresh import, oversize warning ==");
+  const context = await browser.newContext({
+    viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2,
+  });
+  const page = await openPage(context, origin);
+  const fixture = validExport();
+  fixture.lists.find(item => item.id === "home").opaqueList = { kept: true };
+  fixture.lists.find(item => item.id === "home").defaultPriority = "future-priority";
+  fixture.filters[0].opaqueFilter = "kept";
+  fixture.tasks = [fixture.tasks[2], fixture.tasks[0], fixture.tasks[1]];
+  await openSidebar(page);
+  await upload(page, "w4-source.json", JSON.stringify(fixture), "Imported from w4-source.json");
+  assert.equal(await page.locator("#export-button").isVisible(), true);
+  assert.equal(await page.locator("#export-button").isDisabled(), false);
+  await assertTouchTargets(page, ["#export-button"]);
+  const help = await page.locator("#export-help").textContent();
+  assert.ok(help.includes("attachment bytes"), "export help mentions attachment bytes");
+  assert.ok(help.includes("not a full device backup"), "export help distinguishes backup");
+  const deepExport = await page.evaluate(() => {
+    const count = 10000;
+    const tasks = Array.from({ length: count }, (_, i) => ({
+      id: String(i), parent: i ? String(i - 1) : null, title: "Task", list: "inbox",
+    })).reverse();
+    return buildExport({ tasks, lists: [], filters: [], order: [] }).tasks.map(row => row.id);
+  });
+  assert.deepEqual(deepExport, Array.from({ length: 10000 }, (_, i) => String(i)));
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector("#menu-button")?.getAttribute("aria-expanded") === "false");
+
+  await putRecord(page, "settings", { key: "davCredentials", value: { password: "secret-dav-token" } });
+  const beforeOffline = requests.length;
+  await context.setOffline(true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+
+  await openSidebar(page);
+  await page.locator('#views button[data-view="all"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "All");
+  await openEdit(page, "Buy paint");
+  await page.locator('.edit-form input[name="title"]').fill("Buy paint later");
+  await submitEdit(page);
+  await toggleTask(page, "Buy milk");
+  await waitToast(page, "Task completed");
+  const directSub = { ...fixture.tasks[0], title: "Choose final colour" };
+  await putRecord(page, "tasks", directSub);
+
+  await openSidebar(page);
+  await page.locator('[data-view="list:home"]').click();
+  await addTask(page, "Task with unsupported imported default");
+  await openSidebar(page);
+  const [download] = await Promise.all([
+    page.waitForEvent("download", { timeout: 10000 }),
+    page.locator("#export-button").click(),
+  ]);
+  await page.waitForFunction(() => (document.querySelector("#export-status")?.textContent || "").includes("Downloaded"));
+  assert.equal(requests.length, beforeOffline);
+  assert.match(download.suggestedFilename(), /^lists-export-\d{4}-\d{2}-\d{2}\.json$/);
+  const exportedText = await fsp.readFile(await download.path(), "utf8");
+  const exported = JSON.parse(exportedText);
+  assert.deepEqual(Object.keys(exported), ["format", "version", "exported", "lists", "tasks", "filters"]);
+  assert.equal(exported.format, "lists");
+  assert.equal(exported.version, 1);
+  assert.match(exported.exported, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+  assert.deepEqual(exported.lists, fixture.lists);
+  assert.deepEqual(exported.filters, fixture.filters);
+  assert.deepEqual(exported.tasks.slice(0, 3).map(item => item.id), ["t-inbox", "t-home", "t-sub"]);
+  assert.deepEqual(exported.tasks.slice(3).map(({ title, priority }) => [title, priority]),
+    [["Task with unsupported imported default", "none"]]);
+  const inboxTask = exported.tasks.find(item => item.id === "t-inbox");
+  assert.match(inboxTask.done, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+  assert.equal(inboxTask.wontDo, false);
+  const fixtureHome = fixture.tasks.find(item => item.id === "t-home");
+  const homeTask = exported.tasks.find(item => item.id === "t-home");
+  assert.deepEqual([homeTask.title, homeTask.notes, homeTask.repeat, homeTask.attachments],
+    ["Buy paint later", "white\r\ntwo cans", fixtureHome.repeat, fixtureHome.attachments]);
+  assert.deepEqual(Object.keys(homeTask.attachments[0]).sort(), ["extra", "mime", "name", "sha256", "size"]);
+  assert.equal(exported.tasks.find(item => item.id === "t-sub").title, "Choose final colour");
+  assert.equal(exportedText.includes("secret-dav-token"), false);
+  assert.equal(/"appearance"|"davCredentials"/.test(exportedText), false);
+  const exportStatus = await page.locator("#export-status").textContent();
+  assert.ok(exportStatus.includes("attachment bytes") && exportStatus.includes("not included"));
+  await context.close();
+  console.log("PASS mobile offline download reads latest IDB transaction, preserves records/order/metadata, omits credentials/settings, 0 server hits");
+
+  const freshContext = await browser.newContext();
+  const fresh = await openPage(freshContext, origin);
+  const beforeImport = requests.length;
+  await freshContext.setOffline(true);
+  await upload(fresh, "lists-export.json", exportedText, "Imported from lists-export.json");
+  assert.equal(requests.length, beforeImport);
+  const freshDb = await readDB(fresh);
+  assert.equal(freshDb.lists.length, exported.lists.length);
+  assert.equal(freshDb.tasks.length, exported.tasks.length);
+  assert.equal(freshDb.filters.length, exported.filters.length);
+  for (const item of exported.lists) assert.deepEqual(freshDb.lists.find(row => row.id === item.id), item);
+  for (const item of exported.tasks) assert.deepEqual(freshDb.tasks.find(row => row.id === item.id), item);
+  for (const item of exported.filters) assert.deepEqual(freshDb.filters.find(row => row.id === item.id), item);
+  await clickView(fresh, "all");
+  assert.deepEqual(await fresh.locator("#tasks .title-text").allTextContents(),
+    ["Buy milk", "Buy paint later", "Choose final colour", "Task with unsupported imported default"]);
+  assert.ok((await fresh.locator("#tasks").textContent()).includes("Attachments: 1 (metadata only)"));
+  await freshContext.close();
+  console.log("PASS exported copy imports into fresh offline context: modified task and original records/metadata intact, 0 server hits");
+
+  const bigContext = await browser.newContext();
+  const bigPage = await openPage(bigContext, origin);
+  const noteLength = 5 * 1024 * 1024;
+  const bigTask = task("t-big", { title: "Big note", notes: "x".repeat(noteLength) });
+  await putRecord(bigPage, "tasks", bigTask);
+  const [bigDownload] = await Promise.all([
+    bigPage.waitForEvent("download", { timeout: 10000 }),
+    bigPage.locator("#export-button").click(),
+  ]);
+  await bigPage.waitForFunction(() => (document.querySelector("#export-status")?.textContent || "").includes("5 MB"));
+  const bigBuffer = await fsp.readFile(await bigDownload.path());
+  assert.ok(bigBuffer.byteLength > 5 * 1024 * 1024);
+  const bigParsed = JSON.parse(bigBuffer.toString("utf8"));
+  assert.equal(bigParsed.tasks.find(item => item.id === "t-big").notes.length, noteLength);
+  const bigStatus = await bigPage.locator("#export-status").textContent();
+  assert.ok(bigStatus.includes("too large") && bigStatus.includes("cannot import"));
+  assert.equal(await bigPage.locator("#export-button").isDisabled(), false);
+  await bigContext.close();
+  console.log("PASS oversize copy downloads complete without truncation and warns it is too large for the 5 MB browser importer");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://localhost:${started.port}`;
@@ -578,6 +722,7 @@ async function main() {
     await testMobileFirst(browser, origin, started.requests);
     await testMobileLongListAndFocus(browser, origin);
     await testDesktopTouch(browser, origin);
+    await testExport(browser, origin, started.requests);
     const rootContext = await browser.newContext();
     const rootPage = await openPage(rootContext, origin, "/");
     assert.equal(await rootPage.evaluate(async () => (await navigator.serviceWorker.ready).scope), origin + "/");

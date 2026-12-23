@@ -127,6 +127,19 @@ header h1 {
   color: var(--muted);
   font-size: 13px;
 }
+.setting button {
+  width: 100%;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+.setting button:hover { background: var(--hover); }
 .setting select,
 .setting input[type=file] {
   width: 100%;

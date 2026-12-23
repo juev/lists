@@ -102,6 +102,7 @@ async function readAll() {
   const [lists, tasks, filters, settings, imports, order] = values;
   return { lists, tasks, filters, settings, imports, order };
 }
+const isPriority = value => ["none", "low", "medium", "high"].includes(value);
 async function saveSetting(key, value) {
   const db = await openDB();
   const tx = db.transaction("settings", "readwrite");
@@ -115,7 +116,7 @@ async function addTask(title, listId) {
     id: crypto.randomUUID ? crypto.randomUUID() : `task-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     list: list.id, parent: null, title, notes: "", start: null,
     due: list.defaultDueToday ? localDate() : null, remind: null,
-    priority: typeof list.defaultPriority === "string" ? list.defaultPriority : "none",
+    priority: isPriority(list.defaultPriority) ? list.defaultPriority : "none",
     tags: [], repeat: null, done: null, wontDo: false, project: false, attachments: [],
   };
   const db = await openDB();
@@ -422,7 +423,7 @@ function validateImport(root) {
     check(optionalString(item.parent) && typeof item.title === "string" && item.title.trim(),
       `${path} needs a nonempty title and a null or string parent.`);
     check(item.notes === undefined || typeof item.notes === "string", `${path}.notes must be a string.`);
-    check(item.priority === undefined || ["none", "low", "medium", "high"].includes(item.priority),
+    check(item.priority === undefined || isPriority(item.priority),
       `${path}.priority must be none, low, medium, or high.`);
     check(["start", "due", "remind", "done"].every(field => optionalDate(item[field])),
       `${path} has an invalid date field.`);
@@ -542,6 +543,92 @@ async function handleImport(file) {
   }
 }
 
+/* Portable version-1 JSON export: fresh readonly snapshot, stable order, raw records. */
+
+function orderValue(orderMap, key) {
+  return orderMap.has(key) ? orderMap.get(key) : Number.MAX_SAFE_INTEGER;
+}
+function orderedRows(rows, prefix, orderMap) {
+  return rows.slice().sort((a, b) =>
+    orderValue(orderMap, prefix + a.id) - orderValue(orderMap, prefix + b.id) ||
+    String(a.id).localeCompare(String(b.id)));
+}
+function orderedExportTasks(tasks, orderMap) {
+  const sorted = orderedRows(tasks, "task:", orderMap);
+  const byId = new Map(sorted.map(task => [task.id, task]));
+  const children = new Map();
+  const roots = [];
+  for (const task of sorted) {
+    const parent = task.parent;
+    if (typeof parent === "string" && parent !== task.id && byId.has(parent)) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(task);
+    } else roots.push(task);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const root of [...roots, ...sorted]) {
+    const pending = [root];
+    while (pending.length) {
+      const task = pending.pop();
+      if (seen.has(task.id)) continue;
+      seen.add(task.id);
+      out.push(task);
+      const descendants = children.get(task.id) || [];
+      for (let i = descendants.length - 1; i >= 0; i--) pending.push(descendants[i]);
+    }
+  }
+  return out;
+}
+function buildExport(data, now = new Date()) {
+  const orderMap = new Map(data.order.map(entry => [entry.key, entry.value]));
+  return {
+    format: "lists",
+    version: 1,
+    exported: localDateTime(now),
+    lists: orderedRows(data.lists, "list:", orderMap),
+    tasks: orderedExportTasks(data.tasks, orderMap),
+    filters: orderedRows(data.filters, "filter:", orderMap),
+  };
+}
+function formatSize(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+function downloadText(fileName, text) {
+  const blob = new Blob([text], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return blob.size;
+}
+async function handleExport() {
+  els.exportButton.disabled = true;
+  try {
+    const payload = buildExport(await readAll());
+    const text = `${JSON.stringify(payload, null, 2)}\n`;
+    const fileName = `lists-export-${localDate()}.json`;
+    const bytes = downloadText(fileName, text);
+    if (bytes > MAX_IMPORT_BYTES) {
+      els.exportStatus.className = "import-status error";
+      els.exportStatus.textContent = `Downloaded ${fileName} (${formatSize(bytes)}), but the copy is too large for the current browser importer (5 MB limit); this browser cannot import it. Keep the file as your data copy.`;
+    } else {
+      els.exportStatus.className = "import-status ok";
+      els.exportStatus.textContent = `Downloaded ${fileName} (${formatSize(bytes)}). This is a portable copy: attachment bytes, the trash, sync credentials and device settings are not included; it is not a full device backup.`;
+    }
+  } catch (err) {
+    els.exportStatus.className = "import-status error";
+    els.exportStatus.textContent = err.message || "Could not export local data.";
+  } finally {
+    els.exportButton.disabled = false;
+  }
+}
+
 /* Service worker and UI wiring */
 
 async function registerWorker() {
@@ -568,6 +655,7 @@ function bindUI() {
     views: $("views"), listsSection: $("lists-section"), lists: $("lists"),
     appearance: $("appearance"), importFile: $("import-file"),
     importStatus: $("import-status"), importMeta: $("import-meta"),
+    exportButton: $("export-button"), exportStatus: $("export-status"),
     viewTitle: $("view-title"), offlineStatus: $("offline-status"),
     tasks: $("tasks"), addForm: $("add-form"), newTask: $("new-task"), addButton: $("add-button"),
   });
@@ -622,6 +710,7 @@ function bindUI() {
     els.importFile.value = "";
     await handleImport(file);
   });
+  els.exportButton.addEventListener("click", handleExport);
 }
 
 async function init() {
@@ -642,7 +731,7 @@ async function init() {
   try {
     await openDB();
     await load();
-    for (const el of [els.newTask, els.addButton, els.appearance, els.importFile]) el.disabled = false;
+    for (const el of [els.newTask, els.addButton, els.appearance, els.importFile, els.exportButton]) el.disabled = false;
     document.documentElement.dataset.ready = "1";
     registerWorker();
   } catch (err) {

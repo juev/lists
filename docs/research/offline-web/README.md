@@ -13,6 +13,7 @@ Use IndexedDB for task data and settings; commit data and, once present, an outb
 - W1. Open and reopen offline after initial install. Browse tasks, add one, edit its title, mark it complete or reopen it, and retain data and settings across reload. No runtime request to a Lists API. Announce a write as successful only after its local transaction completes.
 - W2. Start from a version-1 Lists JSON export into an empty candidate, without altering the old app or replacing the candidate's existing tasks. Reject invalid or unsupported input without writes; no silent removal of fields or attachment metadata. Explicitly explain that a Lists JSON export does not contain attachment bytes or trash. This is an initial migration path, not full I11 re-import behavior or R155 parity.
 - W3. Mobile first: tasks and quick entry are available immediately, and lists, appearance, and import are reachable through a disclosure. At 320 CSS px and common phone widths, essential controls and long titles do not cause horizontal scroll. Primary touch targets are at least 44 × 44 CSS px. The disclosure works with touch and keyboard, and desktop keeps the sidebar. Verify the phone-width offline flow without treating emulation as a physical-device result.
+- W4. Download a version-1 Lists JSON copy from the browser, including when offline. Read the latest committed tasks, lists and filters, retain attachment metadata, and show that no attachment bytes are included. A fresh candidate must import the copy without losing supported data. This is a portable data export, not a full device backup.
 
 ### Try the candidate locally
 
@@ -20,7 +21,7 @@ From the repository root, run `python3 -m http.server 8765 --bind 127.0.0.1 --di
 
 The candidate does not read or convert the hosted server database: start with a JSON export from the old client. Do not remove the old database or attachments. No production route, native app, release build, or service is switched by this work.
 
-### Reproduce W1–W3 checks
+### Reproduce W1–W4 checks
 
 Use Node 26 and an installed Chrome/Chromium. Playwright is a test dependency only:
 
@@ -33,6 +34,8 @@ PLAYWRIGHT_PATH="$TEST_DIR/node_modules/playwright-core" CHROMIUM="$CHROME_PATH"
 Set `TEST_DIR` to a disposable directory and `CHROME_PATH` to the browser executable. In Chromium 158 the test exercised root and subpath launches, unrelated-cache isolation, offline reload and new-tab reopen with zero server hits, persisted appearance and task changes, and concurrent edits without discarding another field or the open draft. It also rejected 13 malformed or unsupported inputs without writes, preserved version-1 export fields and attachment metadata, and refused to import into a non-empty candidate. The positive migration input is a synthetic fixture shaped from the Rust exporter contract, not a user database or an attachment-byte migration.
 
 In Chromium touch emulation, the baseline failed because the sidebar occupied the first view at 320 CSS px. The mobile-first candidate passed at 320 and 390 CSS px with long task titles and imported list names, verified 44 × 44 primary hit areas and keyboard disclosure and focus return, and added, edited and completed tasks after an offline reopen without hitting the server. Tabbing through 40 task controls confirmed that quick entry no longer covers the focused control. The desktop sidebar remained available. No physical phone or mobile Safari result is claimed.
+
+The offline export then reimported into a fresh browser context with no HTTP requests, preserving the latest records and attachment metadata and excluding device settings. The suite exercises a 10,000-task parent chain without recursive overflow and ignores an unsupported imported default priority when creating a new task. Copies over the browser importer's 5 MB limit are downloaded in full with a warning.
 
 ## DAV feasibility and cutover gates
 

@@ -39,6 +39,11 @@
     </div>
     <h2 class="side-title">Data</h2>
     <div class="setting">
+      <button type="button" id="export-button" disabled>Download Lists JSON</button>
+      <p id="export-help" class="help">Downloads a version-1 Lists JSON copy from this browser, including offline. It keeps all stored list, task and filter fields and attachment metadata, but no attachment bytes, no trash, no sync credentials and no device settings: this is a portable data export, not a full device backup.</p>
+      <p id="export-status" class="import-status" role="status" aria-live="polite"></p>
+    </div>
+    <div class="setting">
       <label for="import-file">Import Lists JSON</label>
       <input id="import-file" type="file" accept=".json,application/json" disabled>
       <p id="import-help" class="help">Imports a version-1 Lists JSON export (up to 5 MB) into an empty candidate. The export does not contain attachment bytes or the trash; attachment metadata is kept, but files are not downloaded.</p>
