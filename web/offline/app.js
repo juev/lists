@@ -342,6 +342,7 @@ function setMenuOpen(open, { focusToggle = false } = {}) {
   menuOpen = Boolean(open) && mobileQuery.matches;
   if (els.sidebar) els.sidebar.classList.toggle("open", menuOpen);
   if (els.menuButton) els.menuButton.setAttribute("aria-expanded", menuOpen ? "true" : "false");
+  if (!menuOpen && mobileQuery.matches) $("caldav-panel").querySelector("details[open]")?.removeAttribute("open");
   if (focusToggle && mobileQuery.matches && els.menuButton) els.menuButton.focus();
 }
 function setView(view) {
@@ -666,7 +667,7 @@ function bindUI() {
       setMenuOpen(false, { focusToggle: true });
     }
   });
-  const onBreakpointChange = () => { if (!mobileQuery.matches && menuOpen) setMenuOpen(false); };
+  const onBreakpointChange = () => setMenuOpen(false);
   if (mobileQuery.addEventListener) mobileQuery.addEventListener("change", onBreakpointChange);
   else if (mobileQuery.addListener) mobileQuery.addListener(onBreakpointChange);
   els.views.addEventListener("click", event => {
@@ -733,6 +734,9 @@ async function init() {
     await load();
     for (const el of [els.newTask, els.addButton, els.appearance, els.importFile, els.exportButton]) el.disabled = false;
     document.documentElement.dataset.ready = "1";
+    const panel = $("caldav-panel");
+    import("./caldav-panel.mjs").then(({ mountCaldavPreview }) => mountCaldavPreview(panel))
+      .catch(() => { panel.textContent = "CalDAV preview unavailable."; });
     registerWorker();
   } catch (err) {
     els.tasks.replaceChildren(node("div", { class: "empty", text: err.message || "Could not open local storage." }));

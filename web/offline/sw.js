@@ -5,12 +5,14 @@
 const scopeUrl = new URL(self.registration.scope);
 const scopePath = scopeUrl.pathname;
 const CACHE_PREFIX = `lists-offline:${scopeUrl.origin}${scopePath}:`;
-const CACHE_NAME = `${CACHE_PREFIX}shell-v3`;
+const CACHE_NAME = `${CACHE_PREFIX}shell-v4`;
 const SHELL = [
   "./",
   "./index.html",
   "./app.css",
   "./app.js",
+  "./caldav-panel.mjs",
+  "./caldav.mjs",
   "./manifest.webmanifest",
 ].map(path => new URL(path, scopeUrl).href);
 const SHELL_BY_PATH = new Map(SHELL.map(href => [new URL(href).pathname, href]));

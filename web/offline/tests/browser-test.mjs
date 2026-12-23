@@ -19,7 +19,7 @@ const chromiumPath = [
 if (!chromiumPath) throw new Error("Chromium not found. Set CHROMIUM.");
 const mime = file => file.endsWith(".html") ? "text/html; charset=utf-8"
   : file.endsWith(".css") ? "text/css; charset=utf-8"
-    : file.endsWith(".js") ? "text/javascript; charset=utf-8"
+    : /\.m?js$/.test(file) ? "text/javascript; charset=utf-8"
       : file.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "application/octet-stream";
 
 async function startServer() {
@@ -507,6 +507,13 @@ async function testMobileFirst(browser, origin, requests) {
   await reopened.locator('#views button[data-view="completed"]').click();
   await reopened.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Completed");
   assert.equal(await reopened.locator(".task .title-text").textContent(), "Offline mobile edited");
+  await openSidebar(reopened);
+  await reopened.getByText("CalDAV preview", { exact: true }).tap();
+  await assertTouchTargets(reopened, [".caldav-summary", ".caldav-endpoint", ".caldav-password", ".caldav-discover"]);
+  await reopened.locator(".caldav-password").fill("fixture-only");
+  await reopened.locator("#menu-button").tap();
+  assert.equal(await reopened.locator(".caldav-panel").getAttribute("open"), null);
+  await reopened.waitForFunction(() => document.querySelector(".caldav-password").value === "");
   await reopened.close();
   assert.equal(requests.length, beforeOffline);
   await context.setOffline(false);
