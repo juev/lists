@@ -12,10 +12,10 @@ enum TaskTableMetrics {
     /// The height of a line of text, as a label and SwiftUI give it: the ascender and the descender rounded up each.
     static func lineHeight(_ font: NSFont) -> CGFloat { ceil(font.ascender) + ceil(-font.descender) + ceil(font.leading) }
 
-    /// R122: the height of the row of a task; `origin` is the second line of R72.
-    static func taskRow(origin: Bool, spacing: String) -> CGFloat {
+    /// R122: the height of the row of a task; `metadata` is the second line of R72 and R167.
+    static func taskRow(metadata: Bool, spacing: String) -> CGFloat {
         var content = lineHeight(AppFont.native(.body))
-        if origin { content += 2 + lineHeight(AppFont.native(.caption)) }
+        if metadata { content += 2 + lineHeight(AppFont.native(.caption)) }
         return content + 2 * (rowInset + RowSpacing.padding(spacing))
     }
 
@@ -140,7 +140,7 @@ final class TaskRowCell: NSTableCellView {
     private let folder = NSImageView()
     private let title = NSTextField(labelWithString: "")
     private let marks = NSStackView()
-    private let origin = NSTextField(labelWithString: "")
+    private let meta = NSTextField(labelWithString: "")
     private let dateIcon = NSImageView()
     private let date = NSTextField(labelWithString: "")
     private let chevron = NSButton()
@@ -154,7 +154,9 @@ final class TaskRowCell: NSTableCellView {
         bar.radius = 1.5
         title.lineBreakMode = .byTruncatingTail
         title.cell?.truncatesLastVisibleLine = true
-        origin.lineBreakMode = .byTruncatingTail
+        meta.lineBreakMode = .byTruncatingTail
+        meta.cell?.truncatesLastVisibleLine = true
+        meta.setAccessibilityRole(.staticText)
         marks.orientation = .horizontal
         marks.spacing = 6
         chevron.isBordered = false
@@ -162,7 +164,7 @@ final class TaskRowCell: NSTableCellView {
         chevron.target = self
         chevron.action = #selector(chevronClicked)
         chevron.setAccessibilityLabel(L("Expand"))
-        for view in [mark, bar, folder, title, marks, origin, dateIcon, date, chevron] as [NSView] { addSubview(view) }
+        for view in [mark, bar, folder, title, marks, meta, dateIcon, date, chevron] as [NSView] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -208,10 +210,25 @@ final class TaskRowCell: NSTableCellView {
             marks.addArrangedSubview(icon)
         }
 
-        // R72: where lists are mixed the row says under the title which list the task is in, in the colour of the list,
-        // and a task of a project says whose it is (R31).
-        origin.isHidden = rowOrigin == nil
-        origin.attributedStringValue = rowOrigin.map { Self.originText($0, font: caption) } ?? NSAttributedString()
+        // R72, R167: under the title the row says where its task lives in a view that mixes lists, in the colour
+        // of the list and with its project (R31), then the effective start and the day it was completed or closed.
+        let dates = RowMetadata.dates(start: task.effectiveStart, done: task.done, wont: task.wont)
+        let metadata = NSMutableAttributedString()
+        func append(_ field: NSAttributedString) {
+            if metadata.length > 0 {
+                metadata.append(NSAttributedString(string: " · ", attributes: [.font: caption, .foregroundColor: NSColor.tertiaryLabelColor]))
+            }
+            metadata.append(field)
+        }
+        for field in dates {
+            append(NSAttributedString(string: field, attributes: [.font: caption, .foregroundColor: NSColor.secondaryLabelColor]))
+        }
+        if let rowOrigin { append(Self.originText(rowOrigin, font: caption)) }
+        meta.isHidden = metadata.length == 0
+        meta.attributedStringValue = metadata
+        // R167: the line truncates at its width, while a screen reader gets all of it.
+        meta.setAccessibilityLabel(metadata.string)
+        meta.toolTip = meta.isHidden ? nil : metadata.string
 
         // R125: a due date taken from the project is muted, with the project's mark before it.
         let shownDate = Moment.rowDate(due: task.effectiveDue, open: task.done == nil, dayInHeading: dayInHeading)
@@ -263,9 +280,9 @@ final class TaskRowCell: NSTableCellView {
         // The title and the list under it stand as one block in the middle of the row; the mark, the project icon and
         // the date stand at the middle of the title line, so in a row of two lines they go with the title (#427).
         let titleHeight = TaskTableMetrics.lineHeight(AppFont.native(.body))
-        let originHeight = TaskTableMetrics.lineHeight(AppFont.native(.caption))
-        let twoLines = !origin.isHidden
-        let block = twoLines ? titleHeight + 2 + originHeight : titleHeight
+        let metaHeight = TaskTableMetrics.lineHeight(AppFont.native(.caption))
+        let twoLines = !meta.isHidden
+        let block = twoLines ? titleHeight + 2 + metaHeight : titleHeight
         let top = ((height + block) / 2).rounded()
         let titleY = top - titleHeight
         func onTitle(_ viewHeight: CGFloat) -> CGFloat { (titleY + (titleHeight - viewHeight) / 2).rounded() }
@@ -305,7 +322,7 @@ final class TaskRowCell: NSTableCellView {
         let titleWidth = min(title.fittingSize.width, max(room - (marksWidth > 0 ? marksWidth + gap : 0), 0))
         title.frame = NSRect(x: x, y: titleY, width: titleWidth, height: titleHeight)
         marks.frame = NSRect(x: x + titleWidth + gap, y: titleY, width: min(marksWidth, max(room - titleWidth - gap, 0)), height: titleHeight)
-        origin.frame = NSRect(x: x, y: titleY - 2 - originHeight, width: room, height: originHeight)
+        meta.frame = NSRect(x: x, y: titleY - 2 - metaHeight, width: max(bounds.width - inset - x, 0), height: metaHeight)
     }
 
     @objc private func chevronClicked() {

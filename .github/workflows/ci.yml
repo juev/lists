@@ -35,6 +35,8 @@ jobs:
         run: make lint
       - name: Test
         run: make test
+      - name: Test web task rows
+        run: node --test web/tests/row-metadata.mjs
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.20.2
@@ -106,6 +108,16 @@ jobs:
           key: robolectric-${{ runner.os }}-${{ hashFiles('android/app/build.gradle.kts') }}
       - name: Build the debug APK
         run: make android
+      - name: Upload Android screenshot differences
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-screenshot-differences
+          path: |
+            android/app/build/**/roborazzi/**/*_actual.png
+            android/app/build/**/roborazzi/**/*_compare.png
+            android/app/src/test/screenshots/**/*_actual.png
+            android/app/src/test/screenshots/**/*_compare.png
       # The release goes through R8, and a rule missing from proguard-rules.pro is a crash at run
       # time, not a build error. The APK is built as published, but for the x86_64 emulator and
       # signed with the debug key; the tag workflow builds the signed arm64 one.

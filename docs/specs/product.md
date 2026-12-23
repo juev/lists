@@ -13,6 +13,8 @@ Out of scope: shared lists, location reminders, "call/message" actions, duration
 
 ## Requirements
 
+- R167. Across macOS, Android and the web (#517), collapsed task rows show the effective start and, when present, the actual completion day (including repeat history) or a distinctly labelled closure day for “won’t do”. These dates use compact localized labels in the secondary metadata; the due date and its overdue treatment are unchanged. No placeholder or extra line is reserved for missing fields. Preserve existing list/project context outside the containing list and leave title-only subtasks unchanged.
+
 ### Lists
 
 - R1. A task belongs to one list. The "Inbox" list always exists; it cannot be deleted, but it can be hidden (R121); everything without a list goes there, except new tasks and import while "Inbox" is hidden (R40, R121).

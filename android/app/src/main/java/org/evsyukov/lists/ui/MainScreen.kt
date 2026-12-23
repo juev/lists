@@ -21,6 +21,8 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -993,6 +995,7 @@ fun TaskRow(
         val scope = state.effectiveScope
         val dayInHeading = scope == Scope.Upcoming || (scope == Scope.Today && task.effectiveDue?.let(::dayOf) == today())
         val date = rowDate(task.effectiveDue, open = !done, dayInHeading = dayInHeading)
+        val dates = rowMetadataDates(task.effectiveStart, task.done, task.wont)
         // The title gives way to the marks: it is what gets the ellipsis (R73).
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1013,7 +1016,8 @@ fun TaskRow(
             }
             // R159: under the title, the list of the task in its colour and the project of a task of a project (R72),
             // then the due date as a chip. Only a task of a project is a row with a parent: a subtask is never a row of a view (R12).
-            if (origin != null || date != null) RowMeta(origin, date, inherited = task.due == null)
+            // R167: the effective start and the completion or closure day join them, with no placeholder when missing.
+            if (origin != null || date != null || dates.isNotEmpty()) RowMeta(origin, dates, date, inherited = task.due == null)
         }
         if (selected != null) SelectCircle(selected)
         Box {
@@ -1024,10 +1028,18 @@ fun TaskRow(
     }
 }
 
-/** R159: the second line of a row: where the task lives and the chip of its due date. */
+/** R159: the second line of a row: where the task lives, the start and closing days (R167) and the chip of its due date. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RowMeta(origin: RowOrigin?, date: Pair<String, Boolean>?, inherited: Boolean) {
-    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun RowMeta(origin: RowOrigin?, dates: List<RowMetaEntry>, date: Pair<String, Boolean>?, inherited: Boolean) {
+    // The metadata wraps on a narrow screen instead of squeezing the title or pushing the due chip out,
+    // while the chip still follows the origin and dates as R159 puts it.
+    FlowRow(
+        Modifier.padding(top = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(Space.s),
+        verticalArrangement = Arrangement.spacedBy(Space.xxs),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
         if (origin != null) {
             Text(
                 buildAnnotatedString {
@@ -1036,7 +1048,15 @@ private fun RowMeta(origin: RowOrigin?, date: Pair<String, Boolean>?, inherited:
                     }
                     origin.project?.let { append(if (origin.list == null) it else " – $it") }
                 },
-                Modifier.weight(1f, fill = false).padding(end = Space.s),
+                style = MaterialTheme.typography.rowMeta,
+                color = MaterialTheme.colorScheme.outline,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        for (entry in dates) {
+            Text(
+                rowMetaLabel(entry.kind, entry.date),
                 style = MaterialTheme.typography.rowMeta,
                 color = MaterialTheme.colorScheme.outline,
                 maxLines = 1,

@@ -51,6 +51,33 @@ final class MomentTests: XCTestCase {
     }
 }
 
+/// R167: the compact dates in the secondary metadata line of a collapsed row.
+final class RowMetadataTests: XCTestCase {
+    private let today = "2026-10-17"
+
+    func testStartAndDoneAreShownWithShortLabels() {
+        XCTAssertEqual(
+            RowMetadata.dates(start: "2026-10-17T09:30", done: nil, wont: false, today: today),
+            ["Start: Today, 09:30"])
+        XCTAssertEqual(
+            RowMetadata.dates(start: nil, done: "2026-10-16T18:00", wont: false, today: today),
+            ["Completed: Yesterday"])
+    }
+
+    func testWontDoUsesTheDistinctClosureLabel() {
+        XCTAssertEqual(
+            RowMetadata.dates(start: "2026-10-17", done: "2026-10-16T18:00", wont: true, today: today),
+            ["Start: Today", "Closed: Yesterday"])
+    }
+
+    func testMissingFieldsLeaveNoPlaceholder() {
+        XCTAssertEqual(RowMetadata.dates(start: nil, done: nil, wont: false, today: today), [])
+        XCTAssertFalse(RowMetadata.hasDates(start: nil, done: nil))
+        XCTAssertFalse(RowMetadata.hasDates(start: "", done: ""))
+        XCTAssertTrue(RowMetadata.hasDates(start: nil, done: "2026-10-16T18:00"))
+    }
+}
+
 final class RepeatTests: XCTestCase {
     func testAPresetIsNamedByItsShape() {
         XCTAssertEqual(Repeat.every(.weekly, weekdays: [1, 2, 3, 4, 5]).presetName, "On weekdays")
