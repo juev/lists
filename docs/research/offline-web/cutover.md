@@ -1,0 +1,13 @@
+# Offline browser cutover checks (#521)
+
+**Decision: keep the shipping web client and its data in place.** `web/offline/` is a separate static candidate. No production route is changed by this work.
+
+| Gate | Evidence available | What still prevents replacement |
+| --- | --- | --- |
+| Offline behavior | Chromium tests cover root and subpath launch, scoped shell caching, offline reload, editing, settings, and a clean browser-to-browser portable JSON round trip. | Run acceptance on the target browsers and static host before routing users there. Emulation is not a physical-device result. |
+| Portable data | [Original Rust → offline browser → independent Rust](native-json-roundtrip.md) passed with synthetic data. The browser import matched the export in IndexedDB and browser edits/export made no network requests. The native re-import remapped IDs, trimmed outer note whitespace, and warned that attachment metadata was dropped. | Separately inventory and preserve attachment bytes, Trash, and device state that do not travel in JSON. Review identifier/order semantics. Do not describe a portable export as a backup. |
+| Attachments and hosted state | The shipping client has attachment and server functionality that the candidate does not provide. | Preserve the original data store and attachment bytes, prove a lossless transfer or an explicitly accepted retention path, and check each required hosted workflow against the candidate. |
+| DAV | Manual CalDAV from the real UI passed with loopback Radicale. The read-only WebDAV reader matches a native snapshot and tail. The [format-2 append experiment](webdav-append/README.md) verified a lost response, byte-exact recovery, and an original Rust client writing back. | A test-only append is not a product writer. Browser WebDAV still lacks a durable outbox and verified journal lifecycle, including sequence-zero snapshot recovery, attachments, and supported-provider acceptance. Unsupported encrypted vaults must keep failing closed. |
+| Switch and rollback | Keep shipping and candidate routes and their storage separate throughout a rehearsal. No production switch is part of the test. | Define which URL and browser origin keep the authoritative local database. Verify initial online load, its offline reopen, backup restore, and return to the old route without touching its data. If either side accepted edits during a trial, export/reconcile them before rollback: routing alone does not transfer data. |
+
+Android and macOS packaging, and a first launch directly from local files, are separate from this browser gate. Visual parity is deferred; this check concerns behavior and data, not restyling.
