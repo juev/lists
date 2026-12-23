@@ -1,3 +1,4 @@
+// Temporary Kotlin input change for the Gradle CI benchmark.
 package org.evsyukov.lists
 
 import android.annotation.SuppressLint
