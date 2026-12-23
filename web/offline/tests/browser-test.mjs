@@ -57,6 +57,8 @@ const READY = `document.documentElement.dataset.ready === "1" && !!navigator.ser
 const waitReady = page => page.waitForFunction(READY, null, { timeout: 15000 });
 const waitToast = (page, text) =>
   page.waitForFunction(t => document.querySelector("#toast")?.textContent === t, text, { timeout: 8000 });
+const waitToastContains = (page, text) =>
+  page.waitForFunction(t => (document.querySelector("#toast")?.textContent || "").includes(t), text, { timeout: 8000 });
 
 async function openPage(context, origin, base = "/offline/") {
   const page = await context.newPage();
@@ -595,11 +597,15 @@ async function testMobileFirst(browser, origin, requests) {
   assert.equal(await reopened.locator(".task .title-text").textContent(), "Offline mobile edited");
   await openSidebar(reopened);
   await reopened.getByText("CalDAV preview", { exact: true }).tap();
-  await assertTouchTargets(reopened, [".caldav-summary", ".caldav-endpoint", ".caldav-password", ".caldav-discover"]);
-  await reopened.locator(".caldav-password").fill("fixture-only");
+  await assertTouchTargets(reopened, [".caldav-summary", ".caldav-endpoint", ".caldav-password", ".caldav-discover"].map(selector => `#caldav-panel ${selector}`));
+  await reopened.locator("#caldav-panel .caldav-password").fill("fixture-only");
+  await reopened.getByText("WebDAV manual write", { exact: true }).tap();
+  await assertTouchTargets(reopened, [".webdav-summary", ".webdav-endpoint", ".webdav-password", ".webdav-inspect"]);
+  await reopened.locator(".webdav-password").fill("fixture-only");
   await reopened.locator("#menu-button").tap();
-  assert.equal(await reopened.locator(".caldav-panel").getAttribute("open"), null);
-  await reopened.waitForFunction(() => document.querySelector(".caldav-password").value === "");
+  assert.equal(await reopened.locator("#caldav-panel details").getAttribute("open"), null);
+  assert.equal(await reopened.locator("#webdav-panel details").getAttribute("open"), null);
+  await reopened.waitForFunction(() => [...document.querySelectorAll(".caldav-password")].every(field => field.value === ""));
   await reopened.close();
   assert.equal(requests.length, beforeOffline);
   await context.setOffline(false);
@@ -674,9 +680,54 @@ async function putRecord(page, storeName, record) {
   }, { storeName, record });
 }
 
-const V2_STORES = ["lists", "tasks", "filters", "settings", "imports", "order", "caldavBindings", "caldavTasks"];
+async function putRecords(page, recordsByStore) {
+  await page.evaluate(async stores => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("lists-offline");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const names = Object.keys(stores);
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(names, "readwrite");
+      for (const [name, rows] of Object.entries(stores)) {
+        const store = tx.objectStore(name);
+        for (let row of rows) {
+          if (name === "webdavBindings" && Array.isArray(row.vaultHeader)) {
+            row = { ...row, vaultHeader: new Uint8Array(row.vaultHeader) };
+          }
+          if (name === "webdavOutbox" && Array.isArray(row.bytes)) {
+            row = { ...row, bytes: new Uint8Array(row.bytes) };
+          }
+          store.put(row);
+        }
+      }
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => reject(tx.error || new Error("put failed"));
+      tx.onabort = () => reject(tx.error || new Error("put aborted"));
+    });
+  }, recordsByStore);
+}
+
+const DB_STORES = [
+  "lists", "tasks", "filters", "settings", "imports", "order",
+  "caldavBindings", "caldavTasks", "webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks",
+];
+const EXPECTED_STORES = [...DB_STORES].sort();
+const TASK_FIELDS = [
+  "attachments", "done", "due", "id", "list", "notes", "parent", "priority",
+  "project", "remind", "repeat", "start", "tags", "title", "wontDo",
+];
 async function readAllDB(page) {
   return page.evaluate(async names => {
+    const plain = value => {
+      if (value instanceof Uint8Array) return Array.from(value);
+      if (Array.isArray(value)) return value.map(plain);
+      if (value && typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
+      }
+      return value;
+    };
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("lists-offline");
       request.onsuccess = () => resolve(request.result);
@@ -690,8 +741,8 @@ async function readAllDB(page) {
       request.onerror = () => reject(request.error);
     })));
     db.close();
-    return { stores, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
-  }, V2_STORES);
+    return { stores, ...Object.fromEntries(names.map((name, index) => [name, values[index].map(plain)])) };
+  }, DB_STORES);
 }
 
 async function createV1Database(page, seed) {
@@ -715,8 +766,68 @@ async function createV1Database(page, seed) {
   }, seed);
 }
 
+async function createV2Database(page, seed) {
+  await page.evaluate(async seedData => {
+    const caldav = await import("/offline/caldav-store.mjs");
+    const request = indexedDB.open("lists-offline", 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      const tx = request.transaction;
+      for (const [name, keyPath] of Object.entries({
+        lists: "id", tasks: "id", filters: "id", settings: "key", imports: "id", order: "key",
+      })) {
+        db.createObjectStore(name, { keyPath });
+      }
+      caldav.createCaldavStores(db);
+      for (const [name, rows] of Object.entries(seedData)) {
+        for (const row of rows) tx.objectStore(name).put(row);
+      }
+    };
+    await new Promise((resolve, reject) => {
+      request.onsuccess = () => { request.result.close(); resolve(); };
+      request.onerror = () => reject(request.error || new Error("could not seed v2 database"));
+    });
+  }, seed);
+}
+
+function webdavBinding(options) {
+  const {
+    listId, device = "abcdef123456", vaultId = "vault-synthetic",
+    remoteListId = "remote-list-1", seq = 0, hlc = { ms: 0, counter: 0 },
+  } = options;
+  return {
+    listId,
+    endpoint: "https://dav.example/plain/",
+    vaultId,
+    vaultHeader: Array.from(new TextEncoder().encode(JSON.stringify({ format: 2, vault: vaultId }))),
+    remoteListId,
+    remoteList: { remoteId: remoteListId, name: "Remote list", registers: {} },
+    maxStamp: "000000000001-0000-abcdef123456",
+    device,
+    seq,
+    hlc,
+  };
+}
+function webdavSidecar(options) {
+  const {
+    taskId, listId, remoteId, remoteListId = "remote-list-1", title, notes = "",
+    eligible = true, reasons = [],
+  } = options;
+  return {
+    taskId,
+    listId,
+    remoteId,
+    remoteTask: {
+      remoteId, listRemoteId: remoteListId, title, notes, eligible, reasons, registers: {},
+    },
+  };
+}
+function decodeOutboxBatch(bytes) {
+  return Buffer.from(bytes).toString("utf8").trim().split("\n").map(line => JSON.parse(line));
+}
+
 const orderedById = rows => rows.slice().sort((a, b) =>
-  String(a.id ?? a.key).localeCompare(String(b.id ?? b.key)));
+  String(a.id ?? a.key ?? a.listId ?? a.taskId).localeCompare(String(b.id ?? b.key ?? b.listId ?? b.taskId)));
 
 async function testExport(browser, origin, requests) {
   console.log("== W4: portable v1 export offline, fresh import, oversize warning ==");
@@ -845,8 +956,8 @@ async function testExport(browser, origin, requests) {
   console.log("PASS oversize copy downloads complete without truncation and warns it is too large for the 5 MB browser importer");
 }
 
-async function testAppMigrationV1ToV2(browser, origin, requests) {
-  console.log("== W6: actual app migration from populated v1, seeding only on a new DB ==");
+async function testAppMigrationV1ToV3(browser, origin, requests) {
+  console.log("== W6: actual app migration from populated v1 to v3, seeding only on a new DB ==");
   const seeded = {
     lists: [
       list("inbox", {
@@ -888,12 +999,15 @@ async function testAppMigrationV1ToV2(browser, origin, requests) {
   await seedPage.close();
   const page = await openPage(context, origin);
   let db = await readAllDB(page);
-  assert.deepEqual(db.stores, ["caldavBindings", "caldavTasks", "filters", "imports", "lists", "order", "settings", "tasks"]);
+  assert.deepEqual(db.stores, EXPECTED_STORES);
   for (const name of Object.keys(seeded)) {
     assert.deepEqual(orderedById(db[name]), orderedById(seeded[name]), `preserved ${name}`);
   }
   assert.deepEqual(db.caldavBindings, []);
   assert.deepEqual(db.caldavTasks, []);
+  for (const name of ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"]) {
+    assert.deepEqual(db[name], [], `empty ${name}`);
+  }
   assert.equal(await page.locator("#appearance").inputValue(), "dark");
   await clickView(page, "all");
   assert.deepEqual(await page.locator("#tasks .title-text").allTextContents(), ["V1 inbox task", "V1 home task"]);
@@ -914,10 +1028,13 @@ async function testAppMigrationV1ToV2(browser, origin, requests) {
     ["V1 home task edited", "line1\r\nline2", "2026-10-08T12:00", ["old"]]);
   assert.deepEqual(db.caldavTasks, []);
   assert.deepEqual(db.caldavBindings, []);
+  for (const name of ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"]) {
+    assert.deepEqual(db[name], [], `unbound edit leaves ${name} empty`);
+  }
   assert.deepEqual(orderedById(db.order), orderedById(seeded.order));
   await context.setOffline(false);
   await context.close();
-  console.log("PASS populated v1 migrates to v2: rows/order/settings preserved, inbox not reseeded, offline edit stays unbound");
+  console.log("PASS populated v1 migrates to v3: rows/order/settings preserved, inbox not reseeded, offline edit stays unbound");
 
   const emptyContext = await browser.newContext();
   const emptySeed = await emptyContext.newPage();
@@ -926,18 +1043,23 @@ async function testAppMigrationV1ToV2(browser, origin, requests) {
   await emptySeed.close();
   const upgradedEmpty = await openPage(emptyContext, origin);
   const emptyDB = await readAllDB(upgradedEmpty);
-  assert.deepEqual(emptyDB.stores, ["caldavBindings", "caldavTasks", "filters", "imports", "lists", "order", "settings", "tasks"]);
-  assert.deepEqual([emptyDB.lists, emptyDB.tasks, emptyDB.order, emptyDB.caldavBindings, emptyDB.caldavTasks],
-    [[], [], [], [], []]);
+  assert.deepEqual(emptyDB.stores, EXPECTED_STORES);
+  assert.deepEqual([emptyDB.lists, emptyDB.tasks, emptyDB.order, emptyDB.caldavBindings, emptyDB.caldavTasks], [[], [], [], [], []]);
+  for (const name of ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"]) {
+    assert.deepEqual(emptyDB[name], [], `empty upgrade ${name}`);
+  }
   await emptyContext.close();
 
   const freshContext = await browser.newContext();
   const freshPage = await openPage(freshContext, origin);
   const freshDB = await readAllDB(freshPage);
-  assert.deepEqual(freshDB.stores, ["caldavBindings", "caldavTasks", "filters", "imports", "lists", "order", "settings", "tasks"]);
+  assert.deepEqual(freshDB.stores, EXPECTED_STORES);
   assert.deepEqual(freshDB.lists, [list("inbox")]);
   assert.deepEqual(freshDB.order, [{ key: "list:inbox", value: 0 }]);
   assert.deepEqual([freshDB.caldavBindings, freshDB.caldavTasks], [[], []]);
+  for (const name of ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"]) {
+    assert.deepEqual(freshDB[name], [], `fresh ${name}`);
+  }
   await freshContext.close();
   console.log("PASS v1 upgrade without inbox is not seeded; fresh database seeds default inbox/order once");
 }
@@ -1170,6 +1292,492 @@ async function testCaldavImportRejectionAndRollback(browser, origin, requests) {
   console.log("PASS bound add/edit/complete failures abort task/order/sidecar atomically and show the error");
 }
 
+async function testAppMigrationV2ToV3(browser, origin, requests) {
+  console.log("== WebDAV: actual app migration from populated v2 to v3, no reseed/loss ==");
+  const seeded = {
+    lists: [
+      list("inbox", {
+        name: "V2 inbox", color: "#112233", sort: "start", showDone: true,
+        defaultPriority: "high", defaultDueToday: true, custom: "kept",
+      }),
+      list("home", { name: "V2 home", color: "#445566" }),
+    ],
+    tasks: [
+      task("v2-inbox", { title: "V2 inbox task" }),
+      task("v2-home", {
+        list: "home", title: "V2 home task", notes: "line1\r\nline2",
+        done: "2026-10-08T12:00", priority: "high", tags: ["old"],
+      }),
+    ],
+    filters: [{ id: "f-v2", name: "V2 filter", spec: { due: { kind: "today" }, list_ids: ["home"] } }],
+    settings: [
+      { key: "appearance", value: "dark" },
+      { key: "davCredentials", value: { username: "v2-user", password: "v2-secret" } },
+    ],
+    imports: [{
+      id: "latest", sourceName: "v2.json", importedAt: "2026-10-02T10:00:00.000Z",
+      exported: "2026-10-02T09:00", format: "lists", version: 1,
+      counts: { lists: 1, inboxTasks: 1, tasks: 2, filters: 1, attachments: 0 },
+    }],
+    caldavBindings: [{ listId: "cal-v2", collection: "https://dav.example/cal/" }],
+    caldavTasks: [{
+      taskId: "cal-v2-task", listId: "cal-v2", uid: "uid-v2",
+      href: "https://dav.example/cal/uid-v2.ics", baseETag: "\"etag-v2\"",
+      baseFields: null, revision: 2, dirty: true, completion: null, attempt: null, conflict: null,
+    }],
+    order: [
+      { key: "list:inbox", value: 5 },
+      { key: "list:home", value: 2 },
+      { key: "task:v2-home", value: 7 },
+      { key: "task:v2-inbox", value: 3 },
+      { key: "filter:f-v2", value: 4 },
+    ],
+  };
+  const context = await browser.newContext();
+  const seedPage = await context.newPage();
+  await seedPage.goto(origin + "/blank", { waitUntil: "load" });
+  await createV2Database(seedPage, seeded);
+  await seedPage.close();
+  const page = await openPage(context, origin);
+  let db = await readAllDB(page);
+  assert.deepEqual(db.stores, EXPECTED_STORES);
+  for (const name of Object.keys(seeded)) {
+    assert.deepEqual(orderedById(db[name]), orderedById(seeded[name]), `preserved ${name}`);
+  }
+  for (const name of ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"]) {
+    assert.deepEqual(db[name], [], `empty ${name}`);
+  }
+  const meta = await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("lists-offline");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const result = {};
+    for (const name of ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"]) {
+      const store = db.transaction(name, "readonly").objectStore(name);
+      result[name] = {
+        keyPath: store.keyPath,
+        indexes: Object.fromEntries(Array.from(store.indexNames)
+          .map(index => [index, store.index(index).unique])),
+      };
+    }
+    db.close();
+    return result;
+  });
+  assert.deepEqual(meta, {
+    webdavBindings: { keyPath: "listId", indexes: { vaultList: true } },
+    webdavTasks: { keyPath: "taskId", indexes: { listId: false, listRemote: true } },
+    webdavOutbox: { keyPath: "path", indexes: { listId: false } },
+    webdavAcks: { keyPath: "path", indexes: { listId: false } },
+  });
+  assert.equal(await page.locator("#appearance").inputValue(), "dark");
+  await clickView(page, "all");
+  assert.deepEqual(await page.locator("#tasks .title-text").allTextContents(), ["V2 inbox task", "V2 home task"]);
+
+  const beforeOffline = requests.length;
+  await context.setOffline(true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+  db = await readAllDB(page);
+  assert.deepEqual(db.stores, EXPECTED_STORES);
+  for (const name of ["lists", "tasks", "filters", "settings", "imports", "order", "caldavBindings", "caldavTasks"]) {
+    assert.deepEqual(orderedById(db[name]), orderedById(seeded[name]), `offline preserved ${name}`);
+  }
+  await clickView(page, "all");
+  await openEdit(page, "V2 home task");
+  await page.locator('.edit-form input[name="title"]').fill("V2 home task edited");
+  await submitEdit(page);
+  db = await readAllDB(page);
+  const edited = db.tasks.find(row => row.id === "v2-home");
+  assert.deepEqual([edited.title, edited.notes, edited.done, edited.tags],
+    ["V2 home task edited", "line1\r\nline2", "2026-10-08T12:00", ["old"]]);
+  assert.deepEqual(db.caldavBindings, seeded.caldavBindings);
+  assert.deepEqual(db.caldavTasks, seeded.caldavTasks);
+  for (const name of ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"]) {
+    assert.deepEqual(db[name], [], `unbound edit leaves ${name} empty`);
+  }
+  assert.deepEqual(orderedById(db.order), orderedById(seeded.order));
+  await context.setOffline(false);
+  await context.close();
+  console.log("PASS populated v2 migrates to v3: rows/caldav/order preserved, inbox not reseeded, v3 stores/indexes created, offline edit stays unbound");
+}
+
+async function testWebdavAppOffline(browser, origin, requests) {
+  console.log("== WebDAV: actual app offline edits/outbox, boundaries, no extra fields, export ==");
+  const context = await browser.newContext();
+  const page = await openPage(context, origin);
+  const boundList = list("w-list", { name: "Remote List", showDone: true });
+  const boundTask = task("w-task", { list: "w-list", title: "Remote task", notes: "remote note" });
+  const doneTask = task("w-done", { list: "w-list", title: "Done remote", done: "2026-10-08T12:00" });
+  const strayTask = task("w-stray", { list: "w-list", title: "Stray task", notes: "local stray" });
+  const bindingSeed = webdavBinding({ listId: "w-list", device: "abcdef123456", remoteListId: "remote-list-1" });
+  await putRecords(page, {
+    lists: [boundList],
+    tasks: [boundTask, doneTask, strayTask],
+    order: [
+      { key: "list:w-list", value: 1 },
+      { key: "task:w-task", value: 1 },
+      { key: "task:w-done", value: 2 },
+      { key: "task:w-stray", value: 3 },
+    ],
+    settings: [
+      { key: "appearance", value: "light" },
+      { key: "davCredentials", value: { username: "webdav-user", password: "webdav-secret" } },
+    ],
+    webdavBindings: [bindingSeed],
+    webdavTasks: [
+      webdavSidecar({
+        taskId: "w-task", listId: "w-list", remoteId: "remote-task-1",
+        title: "Remote task", notes: "remote note",
+      }),
+      webdavSidecar({
+        taskId: "w-done", listId: "w-list", remoteId: "remote-task-2",
+        title: "Done remote",
+      }),
+    ],
+  });
+  const beforeOffline = requests.length;
+  await context.setOffline(true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+
+  await page.locator('[data-view="list:w-list"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Remote List");
+  assert.deepEqual(await page.locator("#tasks .title-text").allTextContents(),
+    ["Remote task", "Done remote", "Stray task"]);
+
+  await openEdit(page, "Remote task");
+  await page.locator('.edit-form input[name="title"]').fill("Edited remote title");
+  await page.locator('.edit-form textarea[name="notes"]').fill("white\ntwo cans");
+  await submitEdit(page);
+  let db = await readAllDB(page);
+  const editedTask = db.tasks.find(row => row.id === "w-task");
+  assert.deepEqual([editedTask.title, editedTask.notes], ["Edited remote title", "white\ntwo cans"]);
+  assert.deepEqual(Object.keys(editedTask).sort(), TASK_FIELDS, "bound edit adds no task fields");
+  let binding = db.webdavBindings.find(row => row.listId === "w-list");
+  assert.equal(binding.seq, 1);
+  assert.equal(binding.device, "abcdef123456");
+  assert.equal(binding.endpoint, "https://dav.example/plain/");
+  assert.equal(binding.vaultId, "vault-synthetic");
+  assert.deepEqual(binding.vaultHeader, bindingSeed.vaultHeader);
+  assert.equal(binding.remoteListId, "remote-list-1");
+  assert.equal(binding.hlc.counter, 1);
+  assert.ok(Number.isInteger(binding.hlc.ms) && binding.hlc.ms > 1);
+  assert.equal(db.webdavOutbox.length, 1);
+  const record = db.webdavOutbox[0];
+  assert.deepEqual(Object.keys(record).sort(), ["bytes", "count", "device", "listId", "path", "seq"]);
+  assert.equal(record.path, "lists/log/abcdef123456-0000000001.jsonl");
+  assert.equal(record.listId, "w-list");
+  assert.equal(record.device, "abcdef123456");
+  assert.equal(record.seq, 1);
+  assert.equal(record.count, 2);
+  const lines = decodeOutboxBatch(record.bytes);
+  assert.deepEqual(Object.keys(lines[0]), ["v", "device", "seq", "count"]);
+  assert.deepEqual(lines[0], { v: 2, device: "abcdef123456", seq: 1, count: 2 });
+  assert.deepEqual(lines.slice(1).map(({ k, i, f, v }) => ({ k, i, f, v })), [
+    { k: "task", i: "remote-task-1", f: "title", v: "Edited remote title" },
+    { k: "task", i: "remote-task-1", f: "notes", v: "white\ntwo cans" },
+  ]);
+  assert.match(lines[1].t, /^[0-9a-f]{12}-0000-abcdef123456$/);
+  assert.match(lines[2].t, /^[0-9a-f]{12}-0001-abcdef123456$/);
+  assert.deepEqual(db.webdavAcks, []);
+  assert.deepEqual(db.webdavTasks.find(row => row.taskId === "w-task"),
+    webdavSidecar({
+      taskId: "w-task", listId: "w-list", remoteId: "remote-task-1",
+      title: "Remote task", notes: "remote note",
+    }));
+
+  const persisted = {
+    task: editedTask, binding, outbox: db.webdavOutbox, sidecars: db.webdavTasks, acks: db.webdavAcks,
+  };
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+  db = await readAllDB(page);
+  assert.deepEqual(db.tasks.find(row => row.id === "w-task"), persisted.task);
+  assert.deepEqual(db.webdavBindings.find(row => row.listId === "w-list"), persisted.binding);
+  assert.deepEqual(db.webdavOutbox, persisted.outbox);
+  assert.deepEqual(db.webdavTasks, persisted.sidecars);
+  assert.deepEqual(db.webdavAcks, persisted.acks);
+
+  await page.locator('[data-view="list:w-list"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Remote List");
+  let beforeRefusal = await readAllDB(page);
+  await page.locator("#new-task").fill("Should not add");
+  await page.locator("#add-button").click();
+  await waitToastContains(page, "Tasks cannot be added to a WebDAV-bound list.");
+  assert.deepEqual(await readAllDB(page), beforeRefusal, "bound add writes nothing");
+
+  await toggleTask(page, "Edited remote title");
+  await waitToastContains(page, "WebDAV-bound tasks cannot be completed or reopened.");
+  assert.deepEqual(await readAllDB(page), beforeRefusal, "bound complete writes nothing");
+  await page.waitForFunction(() => document.querySelector("#tasks .task .check")?.disabled === false);
+
+  await toggleTask(page, "Done remote");
+  await waitToastContains(page, "WebDAV-bound tasks cannot be completed or reopened.");
+  assert.deepEqual(await readAllDB(page), beforeRefusal, "bound reopen writes nothing");
+  assert.equal((await readAllDB(page)).tasks.find(row => row.id === "w-done").done, "2026-10-08T12:00");
+
+  await openEdit(page, "Stray task");
+  await page.locator('.edit-form input[name="title"]').fill("Stray edited");
+  const strayMessage = await submitEditExpectError(page, /not an eligible WebDAV task/);
+  assert.match(strayMessage, /eligible/i);
+  assert.deepEqual(await readAllDB(page), beforeRefusal, "stray task without sidecar writes nothing");
+  await page.locator(".edit-form .link", { hasText: "Cancel" }).click();
+
+  await clickView(page, "inbox");
+  await addTask(page, "Local task");
+  await openEdit(page, "Local task");
+  await page.locator('.edit-form input[name="title"]').fill("Local edited");
+  await submitEdit(page);
+  await clickView(page, "all");
+  await toggleTask(page, "Local edited");
+  await waitToast(page, "Task completed");
+  await toggleTask(page, "Local edited");
+  await waitToast(page, "Task reopened");
+  db = await readAllDB(page);
+  const local = db.tasks.find(row => row.title === "Local edited");
+  assert.ok(local && local.list === "inbox" && local.done === null);
+  assert.deepEqual(Object.keys(local).sort(), TASK_FIELDS, "unbound task keeps baseline fields");
+  assert.deepEqual(db.webdavBindings.find(row => row.listId === "w-list"), persisted.binding);
+  assert.deepEqual(db.webdavOutbox, persisted.outbox);
+  assert.equal(db.webdavTasks.length, 2);
+  assert.deepEqual(db.webdavAcks, []);
+
+  const [download] = await Promise.all([
+    page.waitForEvent("download", { timeout: 10000 }),
+    page.locator("#export-button").click(),
+  ]);
+  await page.waitForFunction(() => (document.querySelector("#export-status")?.textContent || "").includes("Downloaded"));
+  const exportedText = await fsp.readFile(await download.path(), "utf8");
+  const exported = JSON.parse(exportedText);
+  assert.deepEqual(Object.keys(exported), ["format", "version", "exported", "lists", "tasks", "filters"]);
+  for (const row of exported.tasks) {
+    assert.deepEqual(Object.keys(row).sort(), TASK_FIELDS, `exported task ${row.id} leaks fields`);
+  }
+  for (const token of [
+    "webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks",
+    "webdav-secret", "vault-synthetic", "abcdef123456", "https://dav.example/plain/",
+    "remote-task-1", "remote-list-1", "lists/log/", "vaultHeader", "maxStamp",
+  ]) {
+    assert.equal(exportedText.includes(token), false, `export leaks ${token}`);
+  }
+  assert.equal(requests.length, beforeOffline);
+  await context.setOffline(false);
+  await context.close();
+  console.log("PASS offline WebDAV edit commits task/binding/outbox atomically, boundary refusals write nothing, unbound path and export stay clean");
+}
+
+async function testWebdavStaleUiAndRollback(browser, origin, requests) {
+  console.log("== WebDAV: stale UI boundaries and atomic task/binding/outbox rollback ==");
+  const context = await browser.newContext();
+  const page = await openPage(context, origin);
+  await putRecords(page, {
+    lists: [list("stale-list", { name: "Stale List" })],
+    tasks: [task("stale-task", { list: "stale-list", title: "Stale task", notes: "stale notes" })],
+    order: [
+      { key: "list:stale-list", value: 1 },
+      { key: "task:stale-task", value: 1 },
+    ],
+  });
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  await page.locator('[data-view="list:stale-list"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Stale List");
+  await putRecords(page, {
+    webdavBindings: [webdavBinding({ listId: "stale-list", device: "dddddddddddd", remoteListId: "remote-stale" })],
+    webdavTasks: [webdavSidecar({
+      taskId: "stale-task", listId: "stale-list", remoteId: "remote-stale-task",
+      remoteListId: "remote-stale", title: "Stale task", notes: "stale notes",
+    })],
+  });
+  const before = await readAllDB(page);
+  await page.locator("#new-task").fill("Should not add");
+  await page.locator("#add-button").click();
+  await waitToastContains(page, "Tasks cannot be added to a WebDAV-bound list.");
+  assert.deepEqual(await readAllDB(page), before, "stale UI add is blocked inside the transaction");
+  await toggleTask(page, "Stale task");
+  await waitToastContains(page, "WebDAV-bound tasks cannot be completed or reopened.");
+  assert.deepEqual(await readAllDB(page), before, "stale UI complete is blocked inside the transaction");
+
+  await openEdit(page, "Stale task");
+  await page.locator('.edit-form input[name="title"]').fill("Stale edited");
+  await submitEdit(page);
+  const staleDb = await readAllDB(page);
+  const staleTask = staleDb.tasks.find(row => row.id === "stale-task");
+  assert.equal(staleTask.title, "Stale edited");
+  assert.deepEqual(Object.keys(staleTask).sort(), TASK_FIELDS);
+  assert.equal(staleDb.webdavBindings.find(row => row.listId === "stale-list").seq, 1);
+  assert.equal(staleDb.webdavOutbox.length, 1);
+  assert.equal(staleDb.webdavOutbox[0].path, "lists/log/" + "d".repeat(12) + "-0000000001.jsonl");
+  const staleLines = decodeOutboxBatch(staleDb.webdavOutbox[0].bytes);
+  assert.deepEqual([staleLines[1].f, staleLines[1].v], ["title", "Stale edited"]);
+  await context.close();
+
+  const rollbackContext = await browser.newContext();
+  const rb = await openPage(rollbackContext, origin);
+  const existingOutbox = {
+    path: "lists/log/111122223333-0000000001.jsonl",
+    listId: "rb-list",
+    device: "111122223333",
+    seq: 1,
+    count: 0,
+    bytes: Array.from(new TextEncoder().encode('{"v":2,"device":"111122223333","seq":1,"count":0}\n')),
+  };
+  await putRecords(rb, {
+    lists: [list("rb-list", { name: "RB List", showDone: true })],
+    tasks: [
+      task("rb-task", { list: "rb-list", title: "Before rollback", notes: "" }),
+      task("rb-ineligible", { list: "rb-list", title: "Ineligible task", notes: "" }),
+    ],
+    order: [
+      { key: "list:rb-list", value: 1 },
+      { key: "task:rb-task", value: 1 },
+      { key: "task:rb-ineligible", value: 2 },
+    ],
+    webdavBindings: [webdavBinding({
+      listId: "rb-list", device: "111122223333", remoteListId: "remote-rb",
+    })],
+    webdavTasks: [
+      webdavSidecar({
+        taskId: "rb-task", listId: "rb-list", remoteId: "remote-rb-task",
+        remoteListId: "remote-rb", title: "Before rollback", notes: "",
+      }),
+      webdavSidecar({
+        taskId: "rb-ineligible", listId: "rb-list", remoteId: "remote-rb-bad",
+        remoteListId: "remote-rb", title: "Ineligible task", notes: "",
+        eligible: false, reasons: ["project"],
+      }),
+    ],
+    webdavOutbox: [existingOutbox],
+  });
+  const beforeOffline = requests.length;
+  await rollbackContext.setOffline(true);
+  await rb.reload({ waitUntil: "load" });
+  await waitReady(rb);
+  assert.equal(requests.length, beforeOffline);
+  await rb.locator('[data-view="list:rb-list"]').click();
+  await rb.waitForFunction(() => document.querySelector("#view-title")?.textContent === "RB List");
+  const beforeEdit = await readAllDB(rb);
+
+  await openEdit(rb, "Before rollback");
+  await rb.locator('.edit-form input[name="title"]').fill("Should rollback");
+  const outboxError = await submitEditExpectError(rb, /outbox path already exists|refusing overwrite/i);
+  assert.match(outboxError, /outbox/i);
+  assert.deepEqual(await readAllDB(rb), beforeEdit, "failed outbox add rolls back task and binding seq/clock");
+  assert.equal((await readAllDB(rb)).tasks.find(row => row.id === "rb-task").title, "Before rollback");
+  assert.equal((await readAllDB(rb)).webdavBindings.find(row => row.listId === "rb-list").seq, 0);
+  assert.equal((await readAllDB(rb)).webdavOutbox.length, 1);
+  await rb.locator(".edit-form .link", { hasText: "Cancel" }).click();
+
+  await openEdit(rb, "Ineligible task");
+  await rb.locator('.edit-form input[name="title"]').fill("Should not save");
+  const ineligibleError = await submitEditExpectError(rb, /not eligible/i);
+  assert.match(ineligibleError, /not eligible/i);
+  assert.deepEqual(await readAllDB(rb), beforeEdit, "ineligible sidecar refuses edit with 0 writes");
+  await rb.locator(".edit-form .link", { hasText: "Cancel" }).click();
+  await rollbackContext.setOffline(false);
+  await rollbackContext.close();
+  console.log("PASS stale UI boundaries checked in IDB; outbox collision and ineligible sidecar abort task/binding/outbox atomically");
+}
+
+async function testWebdavConcurrentTabs(browser, origin) {
+  console.log("== WebDAV: actual app concurrent tabs serialize seq/paths and keep both edits ==");
+  const context = await browser.newContext();
+  const a = await openPage(context, origin);
+  await putRecords(a, {
+    lists: [list("tab-list", { name: "Tab List", showDone: true })],
+    tasks: [task("tab-task", { list: "tab-list", title: "Tab task", notes: "start" })],
+    order: [
+      { key: "list:tab-list", value: 1 },
+      { key: "task:tab-task", value: 1 },
+    ],
+    webdavBindings: [webdavBinding({
+      listId: "tab-list", device: "aaaabbbbcccc", remoteListId: "remote-tab",
+    })],
+    webdavTasks: [webdavSidecar({
+      taskId: "tab-task", listId: "tab-list", remoteId: "remote-tab-task",
+      remoteListId: "remote-tab", title: "Tab task", notes: "start",
+    })],
+  });
+  await a.reload({ waitUntil: "load" });
+  await waitReady(a);
+  const b = await openPage(context, origin);
+  await context.setOffline(true);
+  for (const page of [a, b]) {
+    await page.locator('[data-view="list:tab-list"]').click();
+    await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Tab List");
+  }
+  await openEdit(a, "Tab task");
+  await a.locator('.edit-form input[name="title"]').fill("Title from tab A");
+  await openEdit(b, "Tab task");
+  await b.locator('.edit-form textarea[name="notes"]').fill("Notes from tab B");
+  const submit = page => page.locator(".edit-form").evaluate(form => form.requestSubmit());
+  await Promise.all([submit(a), submit(b)]);
+  await Promise.all([waitToast(a, "Task saved"), waitToast(b, "Task saved")]);
+
+  let db = await readAllDB(a);
+  const savedTask = db.tasks.find(row => row.id === "tab-task");
+  assert.deepEqual([savedTask.title, savedTask.notes], ["Title from tab A", "Notes from tab B"]);
+  assert.deepEqual(Object.keys(savedTask).sort(), TASK_FIELDS);
+  const binding = db.webdavBindings.find(row => row.listId === "tab-list");
+  assert.equal(binding.seq, 2);
+  assert.equal(db.webdavOutbox.length, 2);
+  const records = db.webdavOutbox.slice().sort((left, right) => left.seq - right.seq);
+  assert.deepEqual(records.map(record => record.seq), [1, 2]);
+  assert.deepEqual(records.map(record => record.path), [
+    "lists/log/aaaabbbbcccc-0000000001.jsonl",
+    "lists/log/aaaabbbbcccc-0000000002.jsonl",
+  ]);
+  const batches = records.map(record => decodeOutboxBatch(record.bytes));
+  for (let index = 0; index < batches.length; index += 1) {
+    const [header, change] = batches[index];
+    assert.deepEqual(header, { v: 2, device: "aaaabbbbcccc", seq: index + 1, count: 1 });
+    assert.equal(change.k, "task");
+    assert.equal(change.i, "remote-tab-task");
+    assert.match(change.t, /^[0-9a-f]{12}-[0-9a-f]{4}-aaaabbbbcccc$/);
+  }
+  assert.notEqual(batches[0][1].t, batches[1][1].t, "HLC preserves two distinct stamps");
+  const changed = Object.fromEntries(batches.map(batch => [batch[1].f, batch[1].v]));
+  assert.deepEqual(changed, { title: "Title from tab A", notes: "Notes from tab B" });
+  assert.deepEqual(db.webdavAcks, []);
+  assert.equal(db.webdavTasks.length, 1);
+  await a.reload({ waitUntil: "load" });
+  await waitReady(a);
+  db = await readAllDB(a);
+  assert.equal(db.webdavBindings.find(row => row.listId === "tab-list").seq, 2);
+  assert.equal(db.webdavOutbox.length, 2);
+  await context.setOffline(false);
+  await context.close();
+  console.log("PASS two tabs serialize seq 1/2 with distinct HLC stamps and preserve both title and notes edits");
+}
+
+async function testWebdavImportRejection(browser, origin) {
+  console.log("== WebDAV: import refuses a candidate with a WebDAV binding ==");
+  const context = await browser.newContext();
+  const page = await openPage(context, origin);
+  await putRecords(page, {
+    webdavBindings: [webdavBinding({ listId: "w-import-bound", device: "eeeeeeeeeeee" })],
+  });
+  const beforeReject = await readAllDB(page);
+  const fixture = baseExport();
+  fixture.lists.push(list("new-list"));
+  fixture.tasks = [task("new-task", { list: "new-list", title: "Should not import" })];
+  await upload(page, "with-webdav-binding.json", JSON.stringify(fixture), "requires an empty candidate");
+  assert.equal(await page.locator("#import-status").evaluate(el => el.classList.contains("error")), true);
+  const afterReject = await readAllDB(page);
+  assert.deepEqual(afterReject, beforeReject);
+  assert.equal(afterReject.tasks.length, 0);
+  assert.equal(afterReject.imports.length, 0);
+  assert.equal(afterReject.webdavBindings.length, 1);
+  assert.equal(afterReject.webdavBindings[0].listId, "w-import-bound");
+  await context.close();
+  console.log("PASS valid import rejected with 0 writes when a WebDAV binding exists");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://localhost:${started.port}`;
@@ -1186,9 +1794,14 @@ async function main() {
     await testMobileLongListAndFocus(browser, origin);
     await testDesktopTouch(browser, origin);
     await testExport(browser, origin, started.requests);
-    await testAppMigrationV1ToV2(browser, origin, started.requests);
+    await testAppMigrationV1ToV3(browser, origin, started.requests);
+    await testAppMigrationV2ToV3(browser, origin, started.requests);
     await testCaldavAppOffline(browser, origin, started.requests);
     await testCaldavImportRejectionAndRollback(browser, origin, started.requests);
+    await testWebdavAppOffline(browser, origin, started.requests);
+    await testWebdavStaleUiAndRollback(browser, origin, started.requests);
+    await testWebdavConcurrentTabs(browser, origin);
+    await testWebdavImportRejection(browser, origin, started.requests);
     const rootContext = await browser.newContext();
     const rootPage = await openPage(rootContext, origin, "/");
     assert.equal(await rootPage.evaluate(async () => (await navigator.serviceWorker.ready).scope), origin + "/");

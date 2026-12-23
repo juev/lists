@@ -1,7 +1,7 @@
 "use strict";
 
 const DB_NAME = "lists-offline";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const ALL_STORES = ["lists", "tasks", "filters", "settings", "imports", "order"];
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 
@@ -12,6 +12,7 @@ const state = {
 const els = {};
 let dbPromise = null;
 let caldavStore = null;
+let webdavStore = null;
 let channel = null;
 let fieldCounter = 0;
 let orderCounter = Math.floor(Math.random() * 1000);
@@ -71,8 +72,18 @@ async function loadCaldavStore() {
   caldavStore = module;
   return caldavStore;
 }
+async function loadWebdavStore() {
+  if (webdavStore) return webdavStore;
+  const module = await import("./webdav-store.mjs");
+  if (!Array.isArray(module.WEBDAV_STORES) || typeof module.createWebdavStores !== "function" ||
+    typeof module.recordWebdavEdit !== "function") {
+    throw new Error("WebDAV local bookkeeping is unavailable.");
+  }
+  webdavStore = module;
+  return webdavStore;
+}
 function taskTransactionStores() {
-  return ["tasks", "order", ...caldavStore.CALDAV_STORES];
+  return ["tasks", "order", ...caldavStore.CALDAV_STORES, ...webdavStore.WEBDAV_STORES];
 }
 
 function openDB() {
@@ -85,6 +96,8 @@ function openDB() {
         if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath });
       }
       caldavStore.createCaldavStores(db);
+      webdavStore.createWebdavStores(db);
+      // Seed only a brand-new database; v1/v2 rows are preserved on upgrade.
       if (event.oldVersion === 0) {
         const tx = req.transaction;
         tx.objectStore("lists").put(defaultInbox());
@@ -129,6 +142,31 @@ async function saveSetting(key, value) {
   tx.objectStore("settings").put({ key, value });
   await done;
 }
+const WEBDAV_ADD_BLOCKED = "Tasks cannot be added to a WebDAV-bound list. This manual write slice only edits title and notes of existing tasks.";
+const WEBDAV_COMPLETE_BLOCKED = "WebDAV-bound tasks cannot be completed or reopened. This manual write slice only edits title and notes.";
+const WEBDAV_FIELDS_BLOCKED = "WebDAV-bound tasks only support editing title and notes in this manual write slice.";
+const WEBDAV_SIDECAR_MISSING = "This task is not an eligible WebDAV task, so it cannot be edited here.";
+
+async function webdavBindingFor(tx, listId) {
+  if (typeof listId !== "string" || !listId) return null;
+  return (await requestPromise(tx.objectStore(webdavStore.WEBDAV_STORES[0]).get(listId))) || null;
+}
+async function webdavTaskFor(tx, taskId) {
+  if (typeof taskId !== "string" || !taskId) return null;
+  return (await requestPromise(tx.objectStore(webdavStore.WEBDAV_STORES[1]).get(taskId))) || null;
+}
+function changedTaskFields(current, next) {
+  const keys = new Set([...Object.keys(current), ...Object.keys(next)]);
+  return [...keys].filter(field => {
+    const before = current[field];
+    const after = next[field];
+    if (before === after) return false;
+    if (before && after && typeof before === "object" && typeof after === "object") {
+      try { return JSON.stringify(before) !== JSON.stringify(after); } catch { return true; }
+    }
+    return true;
+  });
+}
 async function addTask(title, listId) {
   const list = state.lists.find(entry => entry.id === listId) || defaultInbox();
   const task = {
@@ -142,6 +180,7 @@ async function addTask(title, listId) {
   const tx = db.transaction(taskTransactionStores(), "readwrite");
   const done = txDone(tx);
   try {
+    if (await webdavBindingFor(tx, list.id)) throw new Error(WEBDAV_ADD_BLOCKED);
     tx.objectStore("tasks").put(task);
     tx.objectStore("order").put({ key: `task:${task.id}`, value: Date.now() * 1000000 + (orderCounter++ % 1000000) });
     await caldavStore.recordCaldavEdit(tx, null, task);
@@ -176,8 +215,22 @@ async function updateTask(id, apply, options = {}) {
         current[field] !== expected[field] && updated[field] !== current[field]);
       if (conflicts.length) throw new TaskConflictError(conflicts);
     }
+    const bound = await webdavBindingFor(tx, current.list);
+    const nextBound = updated.list === current.list ? bound : await webdavBindingFor(tx, updated.list);
+    if (bound || nextBound) {
+      const changed = changedTaskFields(current, updated);
+      if (changed.some(field => field !== "title" && field !== "notes")) {
+        if (changed.includes("done") || changed.includes("wontDo")) throw new Error(WEBDAV_COMPLETE_BLOCKED);
+        throw new Error(WEBDAV_FIELDS_BLOCKED);
+      }
+      const sidecar = await webdavTaskFor(tx, id);
+      if (!sidecar || sidecar.taskId !== id || sidecar.listId !== current.list) {
+        throw new Error(WEBDAV_SIDECAR_MISSING);
+      }
+    }
     tx.objectStore("tasks").put(updated);
     await caldavStore.recordCaldavEdit(tx, current, updated);
+    await webdavStore.recordWebdavEdit(tx, current, updated);
     await done;
     return updated;
   } catch (err) {
@@ -392,7 +445,9 @@ function setMenuOpen(open, { focusToggle = false } = {}) {
   menuOpen = Boolean(open) && mobileQuery.matches;
   if (els.sidebar) els.sidebar.classList.toggle("open", menuOpen);
   if (els.menuButton) els.menuButton.setAttribute("aria-expanded", menuOpen ? "true" : "false");
-  if (!menuOpen && mobileQuery.matches) $("caldav-panel").querySelector("details[open]")?.removeAttribute("open");
+  if (!menuOpen && mobileQuery.matches) {
+    for (const panel of [$("caldav-panel"), $("webdav-panel")]) panel.querySelector("details[open]")?.removeAttribute("open");
+  }
   if (focusToggle && mobileQuery.matches && els.menuButton) els.menuButton.focus();
 }
 function setView(view) {
@@ -517,18 +572,19 @@ function validateImport(root) {
 
 async function importIntoEmpty(root, sourceName) {
   const db = await openDB();
-  const bindingStore = caldavStore.CALDAV_STORES[0];
-  const tx = db.transaction(["lists", "tasks", "filters", "imports", "order", bindingStore], "readwrite");
+  const syncStores = [...caldavStore.CALDAV_STORES, ...webdavStore.WEBDAV_STORES];
+  const tx = db.transaction(["lists", "tasks", "filters", "imports", "order", ...syncStores], "readwrite");
   const done = txDone(tx);
   const [listsStore, tasksStore, filtersStore, importsStore, orderStore] =
     ["lists", "tasks", "filters", "imports", "order"].map(name => tx.objectStore(name));
-  const bindingsStore = tx.objectStore(bindingStore);
+  const syncObjectStores = syncStores.map(name => tx.objectStore(name));
   try {
-    const [lists, tasks, filters, imports, bindings] = await Promise.all(
-      [listsStore, tasksStore, filtersStore, importsStore, bindingsStore].map(store => requestPromise(store.getAll())));
-    if (tasks.length || filters.length || imports.length || bindings.length || lists.some(list => list.id !== "inbox")) {
+    const [lists, tasks, filters, imports, ...syncRows] = await Promise.all(
+      [listsStore, tasksStore, filtersStore, importsStore, ...syncObjectStores].map(store => requestPromise(store.getAll())));
+    if (tasks.length || filters.length || imports.length || syncRows.some(rows => rows.length) ||
+      lists.some(list => list.id !== "inbox")) {
       await done;
-      throw new Error("Import requires an empty candidate: this app already has local tasks, imported data, or a CalDAV binding. Nothing was changed.");
+      throw new Error("Import requires an empty candidate: this app already has local tasks, imported data, or a CalDAV or WebDAV binding or pending sync data. Nothing was changed.");
     }
     const hasInbox = lists.some(list => list.id === "inbox");
     const fileInbox = root.lists.find(list => list.id === "inbox");
@@ -782,25 +838,29 @@ async function init() {
     } catch { channel = null; }
   }
   try {
-    await loadCaldavStore();
+    await Promise.all([loadCaldavStore(), loadWebdavStore()]);
     await openDB();
     await load();
     for (const el of [els.newTask, els.addButton, els.appearance, els.importFile, els.exportButton]) el.disabled = false;
     document.documentElement.dataset.ready = "1";
-    const panel = $("caldav-panel");
-    import("./caldav-panel.mjs").then(({ mountCaldavPreview }) => mountCaldavPreview(panel, {
-      onSync: async selection => {
-        const { syncCaldavList } = await import("./caldav-run.mjs");
-        try {
-          return await syncCaldavList(await openDB(), selection);
-        } finally {
-          notifyChanged();
-          if (state.editing) applyLoaded(await readAll());
-          else await load();
-        }
-      },
-    }))
-      .catch(() => { panel.textContent = "CalDAV preview unavailable."; });
+    const syncAndRefresh = async (sync, selection) => {
+      try {
+        return await sync(await openDB(), selection);
+      } finally {
+        notifyChanged();
+        if (state.editing) applyLoaded(await readAll());
+        else await load();
+      }
+    };
+    const caldavPanel = $("caldav-panel");
+    import("./caldav-panel.mjs").then(({ mountCaldavPreview }) => mountCaldavPreview(caldavPanel, {
+      onSync: async selection => syncAndRefresh((await import("./caldav-run.mjs")).syncCaldavList, selection),
+    })).catch(() => { caldavPanel.textContent = "CalDAV preview unavailable."; });
+    const webdavPanel = $("webdav-panel");
+    import("./webdav-panel.mjs").then(({ mountWebdavPanel }) => mountWebdavPanel(webdavPanel, {
+      onInspect: async selection => (await import("./webdav-run.mjs")).inspectWebdavVault(selection),
+      onSync: async selection => syncAndRefresh((await import("./webdav-run.mjs")).syncWebdavList, selection),
+    })).catch(() => { webdavPanel.textContent = "WebDAV unavailable."; });
     registerWorker();
   } catch (err) {
     els.tasks.replaceChildren(node("div", { class: "empty", text: err.message || "Could not open local storage." }));
