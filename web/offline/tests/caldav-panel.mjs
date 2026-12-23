@@ -76,16 +76,51 @@ import { mountCaldavPreview } from "/offline/caldav-panel.mjs";
 window.__panel = mountCaldavPreview(document.querySelector("#mount"));
 window.__mounted = true;
 </script>`;
+  const syncPageHtml = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/offline/app.css"><title>caldav panel sync</title><div id="mount" class="setting"></div><script type="module">
+import { mountCaldavPreview } from "/offline/caldav-panel.mjs";
+window.__syncCalls = [];
+window.__syncPending = [];
+window.__syncMode = "success";
+window.__syncOutcome = { counts: { completed: 2, partial: 1, conflict: 1, skip: 1, pending: 1, error: 1 } };
+window.__panel = mountCaldavPreview(document.querySelector("#mount"), {
+  onSync(payload) {
+    window.__syncCalls.push({
+      endpoint: payload.endpoint, collection: payload.collection, name: payload.name,
+      principal: payload.principal, username: payload.username, password: payload.password,
+      signalIsAbort: payload.signal instanceof AbortSignal,
+      signalAborted: payload.signal.aborted,
+      keys: Object.keys(payload).sort(),
+    });
+    const mode = window.__syncMode;
+    if (mode === "throw") throw Object.assign(new Error("callback boom"), { code: "network-or-cors" });
+    if (mode === "reject") return Promise.reject(new Error("async boom"));
+    if (mode === "invalid") return Promise.resolve({ message: "no counts" });
+    if (mode === "negative") return Promise.resolve({ completed: -1, partial: 0, conflict: 0, skip: 0, pending: 0, error: 0 });
+    if (mode === "manual") return new Promise((resolve, reject) => {
+      const entry = { resolve, reject, signal: payload.signal, aborted: false };
+      payload.signal.addEventListener("abort", () => { entry.aborted = true; }, { once: true });
+      window.__syncPending.push(entry);
+    });
+    return Promise.resolve(window.__syncOutcome);
+  },
+});
+window.__mounted = true;
+</script>`;
   const server = http.createServer(async (req, res) => {
     const pathname = new URL(req.url || "/", "http://localhost").pathname;
     requests.push(pathname);
     if (pathname === "/isolated") return send(res, 200, "text/html; charset=utf-8", pageHtml);
+    if (pathname === "/isolated-sync") return send(res, 200, "text/html; charset=utf-8", syncPageHtml);
     if (pathname === "/favicon.ico") return send(res, 204, "text/plain", "");
     if (pathname === "/offline/caldav-panel.mjs") {
       return send(res, 200, "text/javascript; charset=utf-8", await fsp.readFile(path.join(APP_ROOT, "caldav-panel.mjs")));
     }
     if (pathname === "/offline/caldav.mjs") {
       return send(res, 200, "text/javascript; charset=utf-8", await fsp.readFile(path.join(APP_ROOT, "caldav.mjs")));
+    }
+    if (pathname === "/offline/app.css") {
+      return send(res, 200, "text/css; charset=utf-8", await fsp.readFile(path.join(APP_ROOT, "app.css")));
     }
     return send(res, 404, "text/plain", "not found");
   });
@@ -177,6 +212,340 @@ function assertNoSecret(snapshot, label) {
     false, `${label}: secret leaked into storage`);
 }
 
+async function testManualSyncUi(browser, appOrigin, app, dav) {
+  console.log("== W6: optional manual sync confirmation UI ==");
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  const requestsBefore = app.requests.length;
+  await page.goto(`${appOrigin}/isolated-sync`, { waitUntil: "load" });
+  await page.waitForFunction(() => window.__mounted === true);
+  const requestsAfterLoad = app.requests.length;
+  assert.ok(requestsAfterLoad > requestsBefore);
+  await page.evaluate(async () => {
+    window.__marker = "kept";
+    await new Promise((resolve, reject) => {
+      const request = indexedDB.open("lists-offline", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("tasks", { keyPath: "id" });
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction("tasks", "readwrite");
+        tx.objectStore("tasks").put({ id: "local-task-1", title: "Local task unchanged", done: null });
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+    });
+  });
+  const baseline = await snapshotStorage(page);
+  assert.deepEqual(baseline.tasks, [{ id: "local-task-1", title: "Local task unchanged", done: null }]);
+  assertNoSecret(baseline, "sync baseline");
+
+  const details = page.locator("details.caldav-panel");
+  const summary = page.locator("details.caldav-panel > summary");
+  const endpoint = page.locator(".caldav-endpoint");
+  const username = page.locator(".caldav-username");
+  const password = page.locator(".caldav-password");
+  const discover = page.locator(".caldav-discover");
+  const preview = page.locator(".caldav-preview");
+  const reset = page.locator(".caldav-reset");
+  const calendar = page.locator(".caldav-calendar");
+  const status = page.locator(".caldav-status");
+  const errorLine = page.locator(".caldav-error").first();
+  const summaryLine = page.locator(".caldav-summary-line");
+  const list = page.locator(".caldav-preview-list");
+
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-target").count(), 0);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 0);
+
+  await summary.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("details.caldav-panel").open === true);
+  const touchSizes = await page.locator(".caldav-summary, .caldav-discover, .caldav-preview, .caldav-reset")
+    .evaluateAll((els) => els.map((el) => {
+      const rect = el.getBoundingClientRect();
+      return { className: el.className, width: rect.width, height: rect.height };
+    }));
+  for (const box of touchSizes) {
+    assert.ok(box.width >= 44 && box.height >= 44, `${box.className}: touch target ${box.width}x${box.height}`);
+  }
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 0);
+
+  await endpoint.fill(`${dav.origin}/dav/root/`);
+  await username.fill(USER);
+  await password.fill(PASSWORD);
+  const discoveryStart = dav.log.length;
+  await discover.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".caldav-status")?.textContent.startsWith("Found 3 VTODO"));
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 0);
+  assert.deepEqual(dav.log.slice(discoveryStart).filter((item) => item.method !== "OPTIONS")
+    .map((item) => [item.method, item.path, item.depth]), [
+    ["PROPFIND", "/dav/root/", "0"], ["PROPFIND", "/dav/principal/", "0"], ["PROPFIND", "/dav/home/", "1"],
+  ]);
+
+  await calendar.selectOption("/dav/home/tasks/");
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  const previewStart = dav.log.length;
+  await preview.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-status")?.textContent === "Preview loaded."
+    && document.querySelectorAll(".caldav-preview-list li").length === 100
+    && document.querySelector(".caldav-sync-confirm")?.disabled === false);
+  assert.deepEqual(dav.log.slice(previewStart).filter((item) => item.method !== "OPTIONS")
+    .map((item) => [item.method, item.path, item.depth]), [["REPORT", "/dav/home/tasks/", "1"]]);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 0, "preview must not call sync implicitly");
+  let syncConfirm = page.locator(".caldav-sync-confirm");
+  assert.equal(await syncConfirm.count(), 1);
+  assert.equal(await syncConfirm.isVisible(), true);
+  assert.equal(await syncConfirm.isEnabled(), true);
+  const targetText = await page.locator(".caldav-sync-target").textContent();
+  assert.equal(targetText, `Chosen target: Tasks <b>synthetic</b> (${dav.origin}/dav/home/tasks/); 105 previewed task(s).`);
+  assert.equal(await page.locator(".caldav-sync-target img, .caldav-sync-target b, .caldav-panel img, .caldav-panel b").count(), 0);
+  const confirmBox = await syncConfirm.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return { width: rect.width, height: rect.height };
+  });
+  assert.ok(confirmBox.width >= 44 && confirmBox.height >= 44, `sync confirm touch target ${confirmBox.width}x${confirmBox.height}`);
+
+  const changeLog = dav.log.length;
+  await calendar.selectOption("/dav/home/work/");
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-target").count(), 0);
+  assert.equal(await list.locator("li").count(), 0);
+  assert.equal(await summaryLine.textContent(), "");
+  assert.equal(dav.log.length, changeLog);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 0);
+  await calendar.selectOption("/dav/home/tasks/");
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 0);
+  await preview.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-status")?.textContent === "Preview loaded."
+    && document.querySelector(".caldav-sync-confirm")?.disabled === false);
+
+  await page.evaluate(() => {
+    window.__syncMode = "success";
+    window.__syncOutcome = { counts: { completed: 2, partial: 1, conflict: 1, skip: 1, pending: 1, error: 1 } };
+  });
+  const syncLog = dav.log.length;
+  syncConfirm = page.locator(".caldav-sync-confirm");
+  await syncConfirm.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".caldav-sync-result")?.textContent.includes("completed 2"));
+  const firstCall = await page.evaluate(() => window.__syncCalls[0]);
+  assert.deepEqual(firstCall.keys, ["collection", "endpoint", "name", "password", "principal", "signal", "username"]);
+  assert.deepEqual({
+    endpoint: firstCall.endpoint, collection: firstCall.collection, name: firstCall.name,
+    principal: firstCall.principal, username: firstCall.username, password: firstCall.password,
+  }, {
+    endpoint: `${dav.origin}/dav/root/`,
+    collection: `${dav.origin}/dav/home/tasks/`,
+    name: "Tasks <b>synthetic</b>",
+    principal: "/dav/principal/",
+    username: USER,
+    password: PASSWORD,
+  });
+  assert.equal(firstCall.signalIsAbort, true);
+  assert.equal(firstCall.signalAborted, false);
+  assert.equal(await page.locator(".caldav-sync-status").textContent(), "Manual sync finished.");
+  assert.equal(await page.locator(".caldav-sync-result").textContent(),
+    "completed 2; partial 1; conflict 1; skip 1; pending 1; error 1.");
+  assert.equal(await page.locator(".caldav-sync-error").textContent(), "");
+  assert.equal(await syncConfirm.isEnabled(), true);
+  assert.equal(await page.locator(".caldav-sync-target").textContent(), targetText);
+  assert.equal(dav.log.length, syncLog, "injected callback must not issue DAV requests from the UI");
+  assert.equal(app.requests.length, requestsAfterLoad);
+  assert.deepEqual(await snapshotStorage(page), baseline);
+  assertNoSecret(await snapshotStorage(page), "after manual sync");
+  assert.deepEqual(await context.cookies(), []);
+  assert.equal(new URL(page.url()).pathname, "/isolated-sync");
+  assert.equal(new URL(page.url()).search, "");
+  assert.equal(await page.evaluate(() => window.__marker), "kept");
+  console.log("PASS preview gates confirmation; target/count shown; exact discovery payload on keyboard confirm; counts distinguished");
+
+  await page.evaluate(() => {
+    window.__syncOutcome = { completed: 3, partial: 0, conflict: 0, skip: 0, pending: 0, error: 0 };
+  });
+  await syncConfirm.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-sync-result")?.textContent
+    === "completed 3; partial 0; conflict 0; skip 0; pending 0; error 0.");
+  const secondCalls = await page.evaluate(() => window.__syncCalls);
+  assert.equal(secondCalls.length, 2);
+  assert.deepEqual({
+    endpoint: secondCalls[1].endpoint, collection: secondCalls[1].collection, name: secondCalls[1].name,
+    principal: secondCalls[1].principal, username: secondCalls[1].username, password: secondCalls[1].password,
+  }, {
+    endpoint: `${dav.origin}/dav/root/`,
+    collection: `${dav.origin}/dav/home/tasks/`,
+    name: "Tasks <b>synthetic</b>",
+    principal: "/dav/principal/",
+    username: USER,
+    password: PASSWORD,
+  });
+  assert.equal(secondCalls[1].signalIsAbort, true);
+  assert.equal(await syncConfirm.isEnabled(), true);
+  assert.equal(dav.log.length, syncLog);
+  assert.deepEqual(await snapshotStorage(page), baseline);
+  console.log("PASS repeated manual sync for same target uses same callback and replaces counts");
+
+  await page.evaluate(() => { window.__syncMode = "invalid"; });
+  await syncConfirm.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-sync-error")?.textContent.includes("invalid result"));
+  assert.equal(await page.locator(".caldav-sync-result").textContent(), "");
+  assert.equal(await page.locator(".caldav-sync-status").textContent(), "");
+  assert.match(await page.locator(".caldav-sync-error").textContent(), /Manual sync failed: invalid result/);
+  assert.equal(await syncConfirm.isEnabled(), true);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 3);
+  assert.equal(await list.locator("li").count(), 100);
+
+  await page.evaluate(() => { window.__syncMode = "negative"; });
+  await syncConfirm.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-sync-error")?.textContent.includes("invalid result"));
+  assert.equal(await page.locator(".caldav-sync-result").textContent(), "");
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 4);
+
+  await page.evaluate(() => { window.__syncMode = "throw"; });
+  await syncConfirm.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".caldav-sync-error")?.textContent.includes("network or CORS"));
+  assert.match(await page.locator(".caldav-sync-error").textContent(), /Manual sync failed: network or CORS error/);
+  assert.equal(await page.locator(".caldav-sync-result").textContent(), "");
+  assert.equal(await page.locator(".caldav-sync-status").textContent(), "");
+  assert.equal(await syncConfirm.isEnabled(), true);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 5);
+
+  await page.evaluate(() => { window.__syncMode = "reject"; });
+  await syncConfirm.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-sync-error")?.textContent.includes("async boom"));
+  assert.match(await page.locator(".caldav-sync-error").textContent(), /Manual sync failed: async boom/);
+  assert.equal(await page.locator(".caldav-sync-result").textContent(), "");
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 6);
+  console.log("PASS invalid/negative results and callback failures show errors with no fabricated counts; retry stays enabled");
+
+  await page.evaluate(() => { window.__syncMode = "manual"; });
+  await syncConfirm.tap();
+  await page.waitForFunction(() => window.__syncPending.length === 1
+    && document.querySelector(".caldav-sync-status")?.textContent === "Running manual sync…");
+  assert.equal(await endpoint.isDisabled(), true);
+  assert.equal(await username.isDisabled(), true);
+  assert.equal(await password.isDisabled(), true);
+  assert.equal(await discover.isDisabled(), true);
+  assert.equal(await preview.isDisabled(), true);
+  assert.equal(await calendar.isDisabled(), true);
+  assert.equal(await syncConfirm.isDisabled(), true);
+  assert.equal(await reset.isEnabled(), true);
+  await summary.tap();
+  await page.waitForFunction(() => document.querySelector("details.caldav-panel").open === false
+    && document.querySelector(".caldav-password").value === "");
+  assert.equal(await page.evaluate(() => window.__syncPending[0].signal.aborted), true);
+  assert.equal(await page.evaluate(() => window.__syncPending[0].aborted), true);
+  await page.evaluate(() => window.__syncPending[0].resolve({
+    counts: { completed: 9, partial: 0, conflict: 0, skip: 0, pending: 0, error: 0 },
+  }));
+  await sleep(60);
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-result").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-error").count(), 0);
+  assert.equal(await list.locator("li").count(), 0);
+  assert.equal(await summaryLine.textContent(), "");
+  assert.equal(await status.textContent(), "");
+  assert.equal(await errorLine.textContent(), "");
+  await summary.tap();
+  await page.waitForFunction(() => document.querySelector("details.caldav-panel").open === true);
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-result").count(), 0);
+  assert.equal(await calendar.isDisabled(), true);
+  assert.equal(await password.inputValue(), "");
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 7);
+  assert.equal(dav.log.length, syncLog);
+  console.log("PASS close aborts pending sync signal, clears confirmation, ignores late resolution");
+
+  await password.fill(PASSWORD);
+  const rediscoverStart = dav.log.length;
+  await discover.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-status")?.textContent.startsWith("Found 3 VTODO"));
+  await calendar.selectOption("/dav/home/tasks/");
+  await preview.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-status")?.textContent === "Preview loaded."
+    && document.querySelector(".caldav-sync-confirm")?.disabled === false);
+  syncConfirm = page.locator(".caldav-sync-confirm");
+  await syncConfirm.tap();
+  await page.waitForFunction(() => window.__syncPending.length === 2
+    && document.querySelector(".caldav-sync-status")?.textContent === "Running manual sync…");
+  await reset.tap();
+  assert.deepEqual([await endpoint.inputValue(), await username.inputValue(), await password.inputValue()], ["", "", ""]);
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.evaluate(() => window.__syncPending[1].signal.aborted), true);
+  assert.equal(await page.evaluate(() => window.__syncPending[1].aborted), true);
+  await page.evaluate(() => window.__syncPending[1].resolve({
+    counts: { completed: 5, partial: 0, conflict: 0, skip: 0, pending: 0, error: 0 },
+  }));
+  await sleep(60);
+  assert.equal(await page.locator(".caldav-sync-result").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-error").count(), 0);
+  assert.equal(await list.locator("li").count(), 0);
+  assert.equal(await summaryLine.textContent(), "");
+  assert.equal(await status.textContent(), "");
+  assert.equal(await errorLine.textContent(), "");
+  assert.equal(await calendar.isDisabled(), true);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 8);
+  const resetNoWrites = dav.log.slice(rediscoverStart).filter((item) => item.method !== "OPTIONS");
+  assert.equal(resetNoWrites.some((item) => item.method !== "PROPFIND" && item.method !== "REPORT"), false);
+  assert.deepEqual(await snapshotStorage(page), baseline);
+  console.log("PASS reset aborts pending sync, clears fields/confirmation, ignores late resolution");
+
+  await endpoint.fill(`${dav.origin}/dav/root/`);
+  await username.fill(USER);
+  await password.fill(PASSWORD);
+  await discover.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-status")?.textContent.startsWith("Found 3 VTODO"));
+  await calendar.selectOption("/dav/home/tasks/");
+  await preview.tap();
+  await page.waitForFunction(() => document.querySelector(".caldav-status")?.textContent === "Preview loaded."
+    && document.querySelector(".caldav-sync-confirm")?.disabled === false);
+  syncConfirm = page.locator(".caldav-sync-confirm");
+  await syncConfirm.tap();
+  await page.waitForFunction(() => window.__syncPending.length === 3
+    && document.querySelector(".caldav-sync-status")?.textContent === "Running manual sync…");
+  await page.evaluate(() => {
+    const select = document.querySelector(".caldav-calendar");
+    select.disabled = false;
+    select.value = "/dav/home/work/";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-target").count(), 0);
+  assert.equal(await list.locator("li").count(), 0);
+  assert.equal(await summaryLine.textContent(), "");
+  assert.equal(await status.textContent(), "");
+  assert.equal(await errorLine.textContent(), "");
+  assert.equal(await page.locator(".caldav-calendar").inputValue(), "/dav/home/work/");
+  assert.equal(await page.evaluate(() => window.__syncPending[2].signal.aborted), true);
+  assert.equal(await page.evaluate(() => window.__syncPending[2].aborted), true);
+  await page.evaluate(() => window.__syncPending[2].resolve({
+    counts: { completed: 7, partial: 0, conflict: 0, skip: 0, pending: 0, error: 0 },
+  }));
+  await sleep(60);
+  assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-result").count(), 0);
+  assert.equal(await page.locator(".caldav-sync-error").count(), 0);
+  assert.equal(await page.evaluate(() => window.__syncCalls.length), 9);
+  assert.deepEqual(await snapshotStorage(page), baseline);
+  assertNoSecret(await snapshotStorage(page), "after sync cancellation");
+  assert.equal(dav.log.some((item) => !["OPTIONS", "PROPFIND", "REPORT"].includes(item.method)), false);
+  assert.equal(app.requests.length, requestsAfterLoad);
+  assert.deepEqual(await context.cookies(), []);
+  assert.equal(await page.evaluate(() => window.__marker), "kept");
+  assert.equal(new URL(page.url()).pathname, "/isolated-sync");
+  assert.deepEqual(pageErrors, []);
+  await context.close();
+  console.log("PASS calendar change aborts pending sync and clears confirmation; no network/storage writes");
+}
+
 async function main() {
   const app = await startAppServer();
   const appOrigin = `http://localhost:${app.port}`;
@@ -245,6 +614,8 @@ async function main() {
     assert.equal(await preview.isDisabled(), true);
     assert.equal(await calendar.isDisabled(), true);
     assert.equal(await discover.isEnabled(), true);
+    assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+    assert.equal(await page.locator(".caldav-sync-target").count(), 0);
     await summary.click();
     await page.waitForFunction(() => document.querySelector("details.caldav-panel").open === true);
     assert.equal(await details.isVisible(), true);
@@ -326,6 +697,8 @@ async function main() {
     assert.ok(firstItem.endsWith("— NEEDS-ACTION"));
     assert.ok((await list.locator("li").last().textContent()).includes("Task 100 <b>literal</b>"));
     assert.equal(await page.locator(".caldav-panel img, .caldav-panel b").count(), 0);
+    assert.equal(await page.locator(".caldav-sync-confirm").count(), 0);
+    assert.equal(await page.locator(".caldav-sync-target").count(), 0);
     assert.equal(await page.evaluate(() => window.__pwned), undefined);
     assert.equal(new URL(page.url()).pathname, "/isolated");
     assert.equal(new URL(page.url()).search, "");
@@ -407,6 +780,7 @@ async function main() {
     assert.deepEqual(pageErrors, []);
     console.log("PASS stale preview ignored after close, auth ephemeral across close, no app/network writes");
     await context.close();
+    await testManualSyncUi(browser, appOrigin, app, exact);
     console.log("ALL CHECKS PASSED");
   } finally {
     await browser.close();
