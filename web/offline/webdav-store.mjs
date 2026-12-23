@@ -4,17 +4,21 @@
 // Version-3 stores (createWebdavStores is idempotent, call from onupgradeneeded):
 //   webdavBindings, keyPath listId:
 //     {listId, endpoint, vaultId, vaultHeader: Uint8Array, remoteListId,
-//      remoteList, maxStamp, device, seq, hlc: {ms, counter}}
+//      remoteList, maxStamp, device, seq, hlc: {ms, counter}, account}
 //     One explicitly selected native list is bound to a dedicated fresh local
 //     list. `device` is a stable independent lower-case 12-hex id; `seq` is the
 //     last allocated log sequence (0 before the first edit); `hlc` is the last
 //     native hybrid-clock state after observing stored/remote max stamps.
+//     `account` is the exact normalized account identity string passed by the
+//     caller (empty string for no credentials; never a password).
 //   webdavTasks, keyPath taskId:
-//     {taskId, listId, remoteId, remoteTask}
+//     {taskId, listId, remoteId, remoteTask, inactive?}
 //     Sidecar for one existing eligible task copied at bind time. `remoteTask`
 //     is the eligible projection entry from webdav-map.mjs used as the proof of
 //     eligibility by the edit hook. New local tasks have no sidecar and never
-//     emit a remote register.
+//     emit a remote register. A runner marks moved/purged/missing sidecars with
+//     `inactive: true` while keeping the last valid `remoteTask` baseline; the
+//     edit hook refuses inactive tasks before writing task, seq or outbox rows.
 //   webdavOutbox, keyPath path:
 //     {path, listId, device, seq, count, bytes: Uint8Array}
 //     Immutable packed format-2 log batch. Bytes are exact UTF-8 JSONL and are
@@ -171,6 +175,24 @@ function newHexDevice() {
   }
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function accountValue(input) {
+  if (typeof input !== "string") {
+    fail("invalid-account", "WebDAV account identity must be a string.");
+  }
+  if (input.length > 256 || input !== input.trim() || CONTROL_RE.test(input)) {
+    fail("invalid-account", "WebDAV account identity must be a normalized single-line string.");
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i.test(input) || input.includes(":")) {
+    fail("invalid-account", "WebDAV account identity must not contain credentials.");
+  }
+  try {
+    wellFormed(input, "account");
+  } catch {
+    fail("invalid-account", "WebDAV account identity contains invalid Unicode.");
+  }
+  return input;
 }
 
 function checkedDevice(value) {
@@ -352,11 +374,15 @@ export function createWebdavStores(db) {
 
 // Explicitly bind one projected native list to a fresh dedicated local list.
 // Refuses duplicate vault/list bindings and unsupported/credentialed options.
+// `options.account` is the exact normalized account identity string supplied by
+// the caller (empty string for no credentials; passwords are never accepted or
+// stored) and is committed atomically with the list, tasks and sidecars.
 export async function createWebdavBinding(db, options) {
-  assertOptions(options, new Set(["projection", "endpoint", "vaultHeader", "name", "device"]), "binding");
+  assertOptions(options, new Set(["projection", "endpoint", "vaultHeader", "name", "device", "account"]), "binding");
   const projection = validateProjection(options.projection);
   const endpoint = canonicalEndpoint(options.endpoint);
   const vault = vaultHeaderValue(options.vaultHeader);
+  const account = options.account === undefined ? undefined : accountValue(options.account);
   const remoteListId = projection.list.remoteId;
   let name = typeof projection.list.name === "string" && projection.list.name.trim()
     ? projection.list.name.trim() : "WebDAV list";
@@ -418,6 +444,7 @@ export async function createWebdavBinding(db, options) {
       seq: 0,
       hlc: { ms: clock.ms, counter: clock.counter },
     };
+    if (account !== undefined) binding.account = account;
 
     await request(lists.put(list));
     await request(tx.objectStore("order").put({ key: `list:${listId}`, value: Date.now() * 1000000 }));
@@ -479,6 +506,12 @@ export async function recordWebdavEdit(tx, previous, next, options = {}) {
   if (!sidecar || sidecar.listId !== listId || sidecar.taskId !== taskId) return null;
   if (typeof sidecar.remoteId !== "string" || !sidecar.remoteId) {
     fail("malformed-sidecar", "WebDAV task sidecar has no remote id.");
+  }
+  if (sidecar.inactive === true) {
+    fail("inactive-task", "WebDAV task is inactive in the bound list and cannot be edited.", {
+      taskId,
+      remoteId: sidecar.remoteId,
+    });
   }
 
   const changes = {};

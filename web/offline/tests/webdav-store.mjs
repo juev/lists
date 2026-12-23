@@ -1002,6 +1002,318 @@ async function testAckSnapshotsBytes(browser, origin) {
   console.log("PASS ack uses a pre-await byte snapshot; late mutation neither breaks a valid ack nor forges a mismatch");
 }
 
+async function testInactiveSidecarAbortsEdit(browser, origin) {
+  console.log("== inactive bound sidecar aborts edit before task/seq/outbox writes; reactivation reuses seq 1");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const result = await page.evaluate(async () => {
+    const { store, openV3, read, all, put, txDone, request, projectionFor, bindingView,
+      HOME, TARGET, STORES } = window.__ws;
+    const db = await openV3("webdav-inactive");
+    const created = await store.createWebdavBinding(db, {
+      projection: projectionFor(HOME),
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: window.__ws.vaultText,
+    });
+    const listId = created.list.id;
+    const sidecar = (await all(db, "webdavTasks")).find((item) => item.remoteId === TARGET);
+    // Runner marks moved/purged/missing sidecars inactive while keeping the
+    // last valid eligible remoteTask baseline.
+    const inactiveSidecar = { ...sidecar, inactive: true };
+    await put(db, "webdavTasks", inactiveSidecar);
+    const taskView = (task) => ({
+      id: task.id, list: task.list, title: task.title,
+      notes: typeof task.notes === "string" ? task.notes : null,
+    });
+    const state = async () => ({
+      binding: bindingView(await read(db, "webdavBindings", listId)),
+      tasks: (await all(db, "tasks")).map(taskView),
+      sidecars: await all(db, "webdavTasks"),
+      outbox: (await all(db, "webdavOutbox")).map((record) => ({
+        path: record.path, seq: record.seq, count: record.count, byteLength: record.bytes.byteLength,
+      })),
+      acks: await all(db, "webdavAcks"),
+      order: await all(db, "order"),
+    });
+    async function rawEdit(taskId, patch, options) {
+      const tx = db.transaction(STORES, "readwrite");
+      const done = txDone(tx);
+      try {
+        const previous = await request(tx.objectStore("tasks").get(taskId));
+        const next = { ...previous, ...patch };
+        tx.objectStore("tasks").put(next);
+        const record = await store.recordWebdavEdit(tx, previous, next, options);
+        await done;
+        return record;
+      } catch (error) {
+        try { tx.abort(); } catch { /* settled */ }
+        await done.catch(() => {});
+        throw error;
+      }
+    }
+    const now = 0x01b000000600;
+    const before = await state();
+    let inactiveError = null;
+    try {
+      await rawEdit(sidecar.taskId, { title: "Inactive title", notes: "Inactive note" }, { now });
+    } catch (error) {
+      inactiveError = { code: error.code || error.name };
+    }
+    const afterInactive = await state();
+    const baselineEligible = afterInactive.sidecars.find((item) => item.taskId === sidecar.taskId)?.remoteTask?.eligible;
+
+    // Reactivated sidecar may edit again and still allocates seq 1 with no HLC tick consumed.
+    const reactivated = { ...inactiveSidecar, inactive: false };
+    await put(db, "webdavTasks", reactivated);
+    const record = await rawEdit(sidecar.taskId, { title: "Active again" }, { now });
+    const afterActive = await state();
+    db.close();
+    return {
+      listId, device: created.binding.device, taskId: sidecar.taskId, now,
+      before, inactiveError, afterInactive, baselineEligible,
+      record: {
+        path: record.path, seq: record.seq, count: record.count,
+        bytes: Array.from(record.bytes),
+      },
+      afterActive,
+    };
+  });
+  assert.equal(result.before.sidecars.find((item) => item.taskId === result.taskId).inactive, true);
+  assert.equal(result.before.sidecars.find((item) => item.taskId === result.taskId).remoteTask.eligible, true);
+  assert.ok(result.inactiveError, "inactive sidecar edit must be rejected");
+  assert.equal(result.inactiveError.code, "inactive-task");
+  assert.deepEqual(result.afterInactive, result.before,
+    "inactive edit rolls back task, clock, seq, outbox, ack, sidecar and order rows");
+  assert.equal(result.baselineEligible, true, "inactive sidecar keeps its last valid baseline");
+  assert.equal(result.record.seq, 1, "rejected inactive edit consumes no sequence");
+  assert.equal(result.record.path, `lists/log/${result.device}-0000000001.jsonl`);
+  const stamp = `${result.now.toString(16).padStart(12, "0")}-0000-${result.device}`;
+  assert.equal(result.record.count, 1);
+  assert.equal(Buffer.from(result.record.bytes).toString("utf8"), expectedBatch(result.device, 1, [
+    { id: TARGET, field: "title", value: "Active again", stamp },
+  ]), "reactivated edit reuses seq 1 and the unconsumed HLC tick");
+  assert.equal(result.afterActive.binding.seq, 1);
+  assert.deepEqual(result.afterActive.binding.hlc, { ms: result.now, counter: 0 });
+  assert.equal(result.afterActive.outbox.length, 1);
+  assert.equal(result.afterActive.outbox[0].path, result.record.path);
+  assert.equal(result.afterActive.tasks.find((task) => task.id === result.taskId).title, "Active again");
+  await context.close();
+  console.log("PASS inactive sidecar aborts atomically before task/seq/outbox writes; reactivation reuses seq 1");
+}
+
+async function testAccountIdentityAtomic(browser, origin) {
+  console.log("== account identity persists atomically with list/sidecars; invalid options leave no partial rows");
+  const ACCOUNT = "Probe.User+tag@example.com";
+  const SECRET = "webdav-account-secret-411";
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const created = await page.evaluate(async ({ ACCOUNT, SECRET }) => {
+    const { store, openV3, read, all, projectionFor, bindingView, HOME, TARGET } = window.__ws;
+    const db = await openV3("webdav-account");
+    const emptyState = async () => ({
+      bindings: await all(db, "webdavBindings"),
+      lists: await all(db, "lists"),
+      tasks: await all(db, "tasks"),
+      sidecars: await all(db, "webdavTasks"),
+      outbox: await all(db, "webdavOutbox"),
+      acks: await all(db, "webdavAcks"),
+      order: await all(db, "order"),
+    });
+    const beforeInvalid = await emptyState();
+    const invalidErrors = {};
+    const attempt = async (label, extra) => {
+      try {
+        await store.createWebdavBinding(db, {
+          projection: projectionFor(HOME),
+          endpoint: "https://dav.example/dav/",
+          vaultHeader: window.__ws.vaultText,
+          ...extra,
+        });
+        invalidErrors[label] = null;
+      } catch (error) {
+        invalidErrors[label] = error.code || error.name;
+      }
+    };
+    await attempt("number", { account: 123 });
+    await attempt("null", { account: null });
+    await attempt("spaces", { account: " probe " });
+    await attempt("control", { account: "pro\nbe" });
+    await attempt("colonCredential", { account: "probe:secret" });
+    await attempt("passwordOption", { account: "probe", password: SECRET });
+    const afterInvalid = await emptyState();
+
+    const result = await store.createWebdavBinding(db, {
+      projection: projectionFor(HOME),
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: window.__ws.vaultText,
+      account: ACCOUNT,
+    });
+    const binding = bindingView(result.binding);
+    const rows = {
+      lists: await all(db, "lists"),
+      tasks: await all(db, "tasks"),
+      sidecars: await all(db, "webdavTasks"),
+      outbox: await all(db, "webdavOutbox"),
+      order: await all(db, "order"),
+    };
+    const beforeDuplicate = {
+      bindings: (await all(db, "webdavBindings")).map(bindingView),
+      lists: await all(db, "lists"),
+      tasks: await all(db, "tasks"),
+      sidecars: await all(db, "webdavTasks"),
+      order: await all(db, "order"),
+    };
+    let duplicateError = null;
+    try {
+      await store.createWebdavBinding(db, {
+        projection: projectionFor(HOME),
+        endpoint: "https://dav.example/dav/",
+        vaultHeader: window.__ws.vaultText,
+        account: "other-account",
+      });
+    } catch (error) {
+      duplicateError = error.code || error.name;
+    }
+    const afterDuplicate = {
+      bindings: (await all(db, "webdavBindings")).map(bindingView),
+      lists: await all(db, "lists"),
+      tasks: await all(db, "tasks"),
+      sidecars: await all(db, "webdavTasks"),
+      order: await all(db, "order"),
+    };
+
+    const emptyDb = await openV3("webdav-account-empty");
+    const emptyResult = await store.createWebdavBinding(emptyDb, {
+      projection: projectionFor(HOME),
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: window.__ws.vaultText,
+      account: "",
+    });
+    const emptyBinding = bindingView(emptyResult.binding);
+    emptyDb.close();
+    db.close();
+    return {
+      beforeInvalid, afterInvalid, invalidErrors,
+      listId: result.list.id, account: result.binding.account,
+      binding, bindingKeys: Object.keys(result.binding).sort(),
+      tasks: result.tasks.length, sidecars: result.sidecars.length,
+      counts: {
+        lists: rows.lists.length, tasks: rows.tasks.length, sidecars: rows.sidecars.length,
+        outbox: rows.outbox.length, order: rows.order.length,
+      },
+      listIds: rows.lists.map((row) => row.id),
+      taskListIds: rows.tasks.map((row) => row.list),
+      sidecarListIds: rows.sidecars.map((row) => row.listId),
+      taskIds: rows.tasks.map((row) => row.id).sort(),
+      sidecarTaskIds: rows.sidecars.map((row) => row.taskId).sort(),
+      secretInBinding: JSON.stringify(binding).includes(SECRET),
+      secretInRows: JSON.stringify({ lists: rows.lists, tasks: rows.tasks, sidecars: rows.sidecars }).includes(SECRET),
+      duplicateError, beforeDuplicate, afterDuplicate,
+      emptyBindingAccount: emptyResult.binding.account,
+      emptyHasAccount: Object.prototype.hasOwnProperty.call(emptyResult.binding, "account"),
+      emptyBindingKeys: Object.keys(emptyResult.binding).sort(),
+      emptyBinding,
+      HOME, TARGET, SECRET,
+    };
+  }, { ACCOUNT, SECRET });
+
+  assert.deepEqual(created.invalidErrors, {
+    number: "invalid-account",
+    null: "invalid-account",
+    spaces: "invalid-account",
+    control: "invalid-account",
+    colonCredential: "invalid-account",
+    passwordOption: "unsupported-option",
+  });
+  assert.deepEqual(created.afterInvalid, created.beforeInvalid,
+    "invalid account or password options create no binding/list/task/sidecar/order rows");
+  assert.equal(created.account, ACCOUNT, "account identity is persisted exactly");
+  assert.ok(created.bindingKeys.includes("account"));
+  assert.ok(!created.bindingKeys.includes("password"));
+  assert.ok(!created.bindingKeys.some((key) => /pass|secret|token|credential/i.test(key)));
+  assert.equal(created.secretInBinding, false);
+  assert.equal(created.secretInRows, false);
+  assert.equal(created.tasks, 5);
+  assert.equal(created.sidecars, 5);
+  assert.deepEqual(created.counts, { lists: 1, tasks: 5, sidecars: 5, outbox: 0, order: 6 });
+  assert.deepEqual(created.listIds, [created.listId]);
+  assert.ok(created.taskListIds.every((id) => id === created.listId));
+  assert.ok(created.sidecarListIds.every((id) => id === created.listId));
+  assert.deepEqual(created.taskIds, created.sidecarTaskIds, "list, tasks and sidecars are created in one tx");
+  assert.equal(created.duplicateError, "duplicate-binding");
+  assert.deepEqual(created.afterDuplicate, created.beforeDuplicate,
+    "duplicate binding attempt leaves existing list/tasks/sidecars/order/binding unchanged");
+  assert.equal(created.emptyBindingAccount, "");
+  assert.equal(created.emptyHasAccount, true, "empty account string is persisted for no credentials");
+  assert.ok(created.emptyBindingKeys.includes("account"));
+  assert.equal(Object.prototype.hasOwnProperty.call(created.emptyBinding, "password"), false);
+
+  // Restart the page: identity and all rows must read back exactly from IndexedDB.
+  await page.reload({ waitUntil: "load" });
+  await attachHelpers(page);
+  const reloaded = await page.evaluate(async ({ listId, HOME }) => {
+    const { store, openV3, read, all } = window.__ws;
+    const db = await openV3("webdav-account");
+    const binding = await read(db, "webdavBindings", listId);
+    const snapshot = await store.loadWebdavSnapshot(db, listId);
+    const rows = {
+      lists: await all(db, "lists"),
+      tasks: await all(db, "tasks"),
+      sidecars: await all(db, "webdavTasks"),
+      outbox: await all(db, "webdavOutbox"),
+    };
+    db.close();
+    const emptyDb = await openV3("webdav-account-empty");
+    const emptyBindings = await all(emptyDb, "webdavBindings");
+    emptyDb.close();
+    const emptyBinding = emptyBindings[0];
+    return {
+      binding,
+      account: binding?.account,
+      hasAccount: Object.prototype.hasOwnProperty.call(binding ?? {}, "account"),
+      bindingKeys: Object.keys(binding ?? {}).sort(),
+      listIds: rows.lists.map((row) => row.id),
+      taskListIds: rows.tasks.map((row) => row.list),
+      sidecarListIds: rows.sidecars.map((row) => row.listId),
+      taskIds: rows.tasks.map((row) => row.id).sort(),
+      sidecarTaskIds: rows.sidecars.map((row) => row.taskId).sort(),
+      snapshot: snapshot === null ? null : {
+        listId: snapshot.list?.id,
+        taskCount: snapshot.tasks.length,
+        sidecarCount: snapshot.sidecars.length,
+        remoteListId: snapshot.binding.remoteListId,
+      },
+      outboxCount: rows.outbox.length,
+      secret: JSON.stringify({ binding, rows }).includes("webdav-account-secret-411"),
+      emptyAccount: emptyBinding?.account,
+      emptyHasAccount: Object.prototype.hasOwnProperty.call(emptyBinding ?? {}, "account"),
+      emptyBindingKeys: Object.keys(emptyBinding ?? {}).sort(),
+      HOME,
+    };
+  }, { listId: created.listId, HOME: created.HOME });
+  assert.equal(reloaded.account, ACCOUNT, "restart reads the exact normalized account identity");
+  assert.equal(reloaded.hasAccount, true);
+  assert.ok(reloaded.bindingKeys.includes("account"));
+  assert.ok(!reloaded.bindingKeys.some((key) => /pass|secret|token|credential/i.test(key)));
+  assert.deepEqual(reloaded.listIds, [created.listId]);
+  assert.ok(reloaded.taskListIds.every((id) => id === created.listId));
+  assert.ok(reloaded.sidecarListIds.every((id) => id === created.listId));
+  assert.deepEqual(reloaded.taskIds, created.taskIds);
+  assert.deepEqual(reloaded.sidecarTaskIds, created.sidecarTaskIds);
+  assert.deepEqual(reloaded.snapshot, {
+    listId: created.listId, taskCount: 5, sidecarCount: 5, remoteListId: created.HOME,
+  });
+  assert.equal(reloaded.outboxCount, 0);
+  assert.equal(reloaded.secret, false);
+  assert.equal(reloaded.emptyAccount, "", "restart reads empty account for no credentials");
+  assert.equal(reloaded.emptyHasAccount, true);
+  assert.ok(reloaded.emptyBindingKeys.includes("account"));
+  await context.close();
+  console.log("PASS account identity persists exactly and atomically with list/sidecars; invalid attempts leave no partial rows");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://127.0.0.1:${started.port}`;
@@ -1017,6 +1329,8 @@ async function main() {
     await testHlcObserveAndRollover(browser, origin);
     await testOversizedBatchRejected(browser, origin);
     await testAckSnapshotsBytes(browser, origin);
+    await testInactiveSidecarAbortsEdit(browser, origin);
+    await testAccountIdentityAtomic(browser, origin);
     await testTwoTabs(browser, origin);
     assert.deepEqual(pageErrors, []);
     console.log("ALL WEBDAV STORE CHECKS PASSED");
