@@ -1,4 +1,3 @@
-// Temporary Swift input change for the macOS CI benchmark.
 import AppKit
 import SwiftUI
 
