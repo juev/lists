@@ -95,9 +95,12 @@ async function readBounded(response) {
   }
 }
 
-async function exchange(url, init, handle) {
+async function exchange(url, { signal, ...init }, handle) {
+  if (signal?.aborted) throw fail("aborted", "CalDAV request was cancelled");
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, TIMEOUT_MS);
   try {
     let response;
     try {
@@ -117,13 +120,14 @@ async function exchange(url, init, handle) {
     throw fail("network-or-cors", "CalDAV request failed (network, CORS, timeout or redirect)", { causeName: error?.name });
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 
-async function request(url, method, depth, body, auth) {
+async function request(url, method, depth, body, auth, signal) {
   const headers = { Accept: "application/xml, text/xml", "Content-Type": "application/xml; charset=utf-8", Depth: depth };
   if (auth) headers.Authorization = auth;
-  return exchange(url, { method, headers, body }, async (response) => {
+  return exchange(url, { method, headers, body, signal }, async (response) => {
     if (response.status !== 207) {
       await cancel(response);
       throw fail("http-status", `Unexpected HTTP ${response.status}`, { status: response.status });
@@ -263,10 +267,10 @@ const COLLECTION_BODY = PROPFIND_BODY("<D:resourcetype/><D:displayname/><C:suppo
 const REPORT_BODY = `${XML_HEAD}<C:calendar-query xmlns:D="DAV:" xmlns:C="${CAL}"><D:prop><D:getetag/><C:calendar-data/></D:prop>`
   + "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VTODO\"/></C:comp-filter></C:filter></C:calendar-query>";
 
-export async function discoverCaldav({ endpoint, username, password } = {}) {
+export async function discoverCaldav({ endpoint, username, password, signal } = {}) {
   const endpointUrl = validateEndpoint(endpoint);
   const auth = authHeader(username, password);
-  const propfind = (url, depth, body) => request(url, "PROPFIND", depth, body, auth);
+  const propfind = (url, depth, body) => request(url, "PROPFIND", depth, body, auth, signal);
   const root = parseMultistatus(await propfind(endpointUrl.href, "0", ROOT_BODY));
   const rootResponse = root.find((item) => item.props.principal) ?? root[0];
   if (!rootResponse?.props.principal) throw fail("missing-principal", "Endpoint did not report current-user-principal");
@@ -358,11 +362,11 @@ export async function putVtodo({
   });
 }
 
-export async function readVtodoReport({ endpoint, collection, username, password } = {}) {
+export async function readVtodoReport({ endpoint, collection, username, password, signal } = {}) {
   const endpointUrl = validateEndpoint(endpoint);
   if (typeof collection !== "string" || !collection.trim()) throw fail("invalid-href", "Selected collection href is required");
   const collectionUrl = sameOrigin(endpointUrl, collection);
-  const xml = await request(collectionUrl.href, "REPORT", "1", REPORT_BODY, authHeader(username, password));
+  const xml = await request(collectionUrl.href, "REPORT", "1", REPORT_BODY, authHeader(username, password), signal);
   const items = [];
   for (const response of parseMultistatus(xml)) {
     if (!response.href) throw fail("malformed-xml", "DAV response is missing an href");

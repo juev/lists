@@ -69,11 +69,12 @@ export function mountCaldavPreview(container) {
   }
   placeholder();
   container.replaceChildren(details);
-  let generation = 0, busy = false, session = null, calendars = [];
+  let generation = 0, busy = false, session = null, calendars = [], request = null;
   function resetSelect() { calendars = []; placeholder(); previewButton.disabled = true; }
   function clearPreview() { list.replaceChildren(); list.hidden = true; summaryLine.textContent = ""; }
   function setBusy(value) {
     busy = value;
+    if (!value) request = null;
     endpoint.disabled = username.disabled = password.disabled = value;
     discoverButton.disabled = value;
     previewButton.disabled = value || calendars.length === 0 || !session;
@@ -84,6 +85,7 @@ export function mountCaldavPreview(container) {
     return username.value ? { username: username.value, password: password.value } : {};
   }
   function resetPanel(keepFields) {
+    request?.abort();
     generation += 1; busy = false; session = null; calendars = [];
     placeholder(); setBusy(false);
     clearPreview(); status.textContent = ""; errorLine.textContent = ""; password.value = "";
@@ -113,8 +115,9 @@ export function mountCaldavPreview(container) {
     resetSelect(); clearPreview(); errorLine.textContent = "";
     status.textContent = "Discovering calendars…";
     setBusy(true);
+    request = new AbortController();
     try {
-      const result = await discoverCaldav({ endpoint: endpoint.value.trim(), ...auth });
+      const result = await discoverCaldav({ endpoint: endpoint.value.trim(), ...auth, signal: request.signal });
       if (myGeneration !== generation || !details.open) return;
       calendars = result.vtodoCollections.slice();
       session = { endpoint: result.endpoint, ...auth };
@@ -140,9 +143,11 @@ export function mountCaldavPreview(container) {
     errorLine.textContent = "";
     status.textContent = "Reading VTODO previews…";
     setBusy(true);
+    request = new AbortController();
     try {
       const result = await readVtodoReport({
         endpoint: session.endpoint, collection: select.value, username: session.username, password: session.password,
+        signal: request.signal,
       });
       if (myGeneration !== generation || !details.open) return;
       renderResult(result); status.textContent = "Preview loaded."; setBusy(false);

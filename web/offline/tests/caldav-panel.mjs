@@ -255,7 +255,10 @@ async function main() {
     await username.fill(USER);
     await password.fill(PASSWORD);
     assert.equal(exact.log.length, 0);
-    await discover.click();
+    await Promise.all([
+      page.waitForRequest(req => req.method() === "PROPFIND" && req.url().endsWith("/dav/slow/root/")),
+      discover.click(),
+    ]);
     assert.equal(await discover.isDisabled(), true);
     assert.equal(await preview.isDisabled(), true);
     assert.equal(await calendar.isDisabled(), true);
@@ -273,6 +276,8 @@ async function main() {
     assert.equal(await summaryLine.textContent(), "");
     assert.equal(await list.locator("li").count(), 0);
     assert.equal(await discover.isEnabled(), true);
+    assert.deepEqual(exact.log.filter(({ method }) => method !== "OPTIONS").map(({ path }) => path),
+      ["/dav/slow/root/"], "closing discovery must stop requests to the principal and home");
     const settledLog = exact.log.length;
     await reset.click();
     assert.equal(exact.log.length, settledLog);
