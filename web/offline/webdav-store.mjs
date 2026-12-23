@@ -40,6 +40,11 @@ import {
 export const WEBDAV_STORES = ["webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks"];
 const [BINDINGS, TASKS, OUTBOX, ACKS] = WEBDAV_STORES;
 
+// Total packed-batch cap shared with the plaintext append transport
+// (webdav-append.mjs MAX_BATCH_BYTES, 1 MiB). A larger batch would be rejected
+// by appendWebdavBatch before any request, so it must never enter the outbox.
+export const MAX_WEBDAV_BATCH_BYTES = 1024 * 1024;
+
 export class WebdavStoreError extends Error {
   constructor(code, message, details = {}) {
     super(message);
@@ -536,6 +541,15 @@ export async function recordWebdavEdit(tx, previous, next, options = {}) {
     });
   }
   const bytes = encodeBatch(binding, nextSeq, encodedChanges);
+  // Reject before persisting binding clock/seq or the outbox record: a batch
+  // over the transport cap could never be appended, so it must not consume a
+  // sequence or block newer pending batches. The caller aborts its task tx.
+  if (bytes.byteLength > MAX_WEBDAV_BATCH_BYTES) {
+    fail("batch-too-large", "WebDAV batch exceeds the 1 MiB transport byte limit.", {
+      byteLength: bytes.byteLength,
+      limit: MAX_WEBDAV_BATCH_BYTES,
+    });
+  }
   const record = {
     path,
     listId,
@@ -589,6 +603,9 @@ export async function acknowledgeWebdavBatch(db, options) {
     throw new TypeError("WebDAV batch seq is invalid.");
   }
   if (!(bytes instanceof Uint8Array)) throw new TypeError("WebDAV batch bytes are required.");
+  // Snapshot the caller's bytes synchronously before any IndexedDB await so a
+  // later mutation of the same buffer cannot alter the comparison or the ack.
+  const expectedBytes = new Uint8Array(bytes);
   const expectedPath = `lists/log/${device}-${String(seq).padStart(10, "0")}.jsonl`;
   if (path !== expectedPath) {
     return { acknowledged: false, reason: "identity-mismatch", path };
@@ -603,11 +620,11 @@ export async function acknowledgeWebdavBatch(db, options) {
     if (!record) return { acknowledged: false, reason: "missing", path };
     const storedBytes = record.bytes instanceof Uint8Array ? record.bytes : null;
     if (record.path !== path || record.listId !== listId || record.device !== device
-      || record.seq !== seq || !storedBytes || storedBytes.byteLength !== bytes.byteLength) {
+      || record.seq !== seq || !storedBytes || storedBytes.byteLength !== expectedBytes.byteLength) {
       return { acknowledged: false, reason: "identity-mismatch", path };
     }
     for (let i = 0; i < storedBytes.byteLength; i += 1) {
-      if (storedBytes[i] !== bytes[i]) {
+      if (storedBytes[i] !== expectedBytes[i]) {
         return { acknowledged: false, reason: "identity-mismatch", path };
       }
     }

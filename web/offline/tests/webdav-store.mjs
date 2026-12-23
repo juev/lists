@@ -711,6 +711,297 @@ async function testTwoTabs(browser, origin) {
   console.log("PASS concurrent tabs serialize seq 1/2 and HLC counters with distinct immutable paths");
 }
 
+async function testOversizedBatchRejected(browser, origin) {
+  console.log("== unsendable batch rejected atomically before clock/seq/outbox; exact 1 MiB transport cap");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const result = await page.evaluate(async () => {
+    const { store, openV3, read, all, txDone, request, projectionFor, bindingView,
+      HOME, TARGET, STORES } = window.__ws;
+    const db = await openV3("webdav-oversize");
+    const created = await store.createWebdavBinding(db, {
+      projection: projectionFor(HOME),
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: window.__ws.vaultText,
+    });
+    const snapshot = await store.loadWebdavSnapshot(db, created.list.id);
+    const sidecar = snapshot.sidecars.find((item) => item.remoteId === TARGET);
+    const listId = created.list.id;
+    const device = created.binding.device;
+    const taskView = (task) => ({
+      id: task.id, list: task.list, title: task.title, done: task.done ?? null,
+      notesLength: typeof task.notes === "string" ? task.notes.length : null,
+      notesHead: typeof task.notes === "string" ? task.notes.slice(0, 8) : null,
+      notesTail: typeof task.notes === "string" ? task.notes.slice(-8) : null,
+    });
+    const recordMeta = (record) => ({
+      path: record.path, listId: record.listId, device: record.device,
+      seq: record.seq, count: record.count, byteLength: record.bytes.byteLength,
+      head: Array.from(record.bytes.slice(0, 16)),
+      tail: Array.from(record.bytes.slice(-16)),
+    });
+    const state = async () => ({
+      binding: bindingView(await read(db, "webdavBindings", listId)),
+      tasks: (await all(db, "tasks")).map(taskView),
+      sidecars: (await all(db, "webdavTasks")).map((item) => ({
+        taskId: item.taskId, listId: item.listId, remoteId: item.remoteId,
+      })),
+      outbox: (await all(db, "webdavOutbox")).map(recordMeta),
+      acks: await all(db, "webdavAcks"),
+      order: await all(db, "order"),
+    });
+    async function rawEdit(taskId, patch, options) {
+      const tx = db.transaction(STORES, "readwrite");
+      const done = txDone(tx);
+      try {
+        const previous = await request(tx.objectStore("tasks").get(taskId));
+        const next = { ...previous, ...patch };
+        tx.objectStore("tasks").put(next);
+        const record = await store.recordWebdavEdit(tx, previous, next, options);
+        await done;
+        return record;
+      } catch (error) {
+        try { tx.abort(); } catch { /* settled */ }
+        await done.catch(() => {});
+        throw error;
+      }
+    }
+    const captureError = async (fn) => {
+      try { await fn(); return null; }
+      catch (error) {
+        return { code: error.code || error.name, details: error.details || null };
+      }
+    };
+
+    const before = await state();
+    const now = 0x01b000000400;
+    const huge = "a".repeat(1024 * 1024);
+    const oversize = await captureError(() => rawEdit(sidecar.taskId, { notes: huge }, { now }));
+    const afterOversize = await state();
+
+    // The packed overhead is fixed, so derive an ASCII notes value whose batch is
+    // exactly MAX_WEBDAV_BATCH_BYTES bytes and prove the boundary is still accepted.
+    const limit = store.MAX_WEBDAV_BATCH_BYTES;
+    const stamp = `${now.toString(16).padStart(12, "0")}-0000-${device}`;
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const baseBytes = encoder.encode(
+      `${JSON.stringify({ v: 2, device, seq: 1, count: 1 })}\n`
+      + `${JSON.stringify({ k: "task", i: TARGET, f: "notes", v: "", t: stamp })}\n`,
+    ).byteLength;
+    const boundaryLength = limit - baseBytes;
+    const boundary = await rawEdit(sidecar.taskId, { notes: "a".repeat(boundaryLength) }, { now });
+    const newline = boundary.bytes.indexOf(0x0a);
+    const boundaryRecord = {
+      path: boundary.path, seq: boundary.seq, count: boundary.count,
+      byteLength: boundary.bytes.byteLength,
+      header: JSON.parse(decoder.decode(boundary.bytes.slice(0, newline))),
+      endsWithLf: boundary.bytes[boundary.bytes.byteLength - 1] === 0x0a,
+      valueLength: JSON.parse(decoder.decode(boundary.bytes.slice(newline + 1, boundary.bytes.byteLength - 1))).v.length,
+    };
+    const afterBoundary = await state();
+    const oversizeAtSeq2 = await captureError(() => rawEdit(sidecar.taskId, { notes: huge }, { now: now + 1 }));
+    const afterOversizeAtSeq2 = await state();
+    const small = await rawEdit(sidecar.taskId, { notes: "small after reject" }, { now: now + 2 });
+    const smallRecord = {
+      path: small.path, seq: small.seq, count: small.count,
+      byteLength: small.bytes.byteLength,
+      text: decoder.decode(small.bytes),
+    };
+    const afterSmall = await state();
+    const pendingAfterSmall = (await store.listPendingWebdavBatches(db, listId)).map((record) => ({
+      path: record.path, seq: record.seq,
+    }));
+
+    // The append transport itself must agree on the same total-byte cap: exactly
+    // the limit proceeds to the vault fetch, limit + 1 is rejected before any fetch.
+    const append = await import("/webdav-append.mjs");
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    let appendAtLimit = null;
+    let appendOverLimit = null;
+    let callsAtLimit = null;
+    let callsOverLimit = null;
+    globalThis.fetch = async () => { fetchCalls += 1; throw new Error("stub-fetch"); };
+    try {
+      const appendOptions = (bytes) => ({
+        endpoint: "https://dav.example/dav/",
+        vaultHeader: window.__ws.vaultText,
+        path: `lists/log/${device}-0000000001.jsonl`,
+        bytes,
+      });
+      appendAtLimit = await append.appendWebdavBatch(appendOptions(new Uint8Array(limit)));
+      callsAtLimit = fetchCalls;
+      fetchCalls = 0;
+      appendOverLimit = await append.appendWebdavBatch(appendOptions(new Uint8Array(limit + 1)));
+      callsOverLimit = fetchCalls;
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    db.close();
+    return {
+      listId, device, now, limit, baseBytes, boundaryLength, sidecarTaskId: sidecar.taskId,
+      before, oversize, afterOversize, boundaryRecord, afterBoundary, oversizeAtSeq2,
+      afterOversizeAtSeq2, smallRecord, afterSmall, pendingAfterSmall,
+      appendAtLimit, callsAtLimit, appendOverLimit, callsOverLimit,
+    };
+  });
+  assert.equal(result.limit, 1024 * 1024, "store exports the 1 MiB transport limit");
+  assert.equal(result.baseBytes, 162, "packed batch overhead for a notes-only seq 1 change");
+  assert.ok(result.oversize, "a 1 MiB notes edit must be rejected before it enters the outbox");
+  assert.equal(result.oversize.code, "batch-too-large");
+  assert.equal(result.oversize.details.byteLength, result.baseBytes + 1024 * 1024);
+  assert.equal(result.oversize.details.byteLength, 1_048_738, "1 MiB notes edit encodes to 1,048,738 bytes");
+  assert.equal(result.oversize.details.limit, result.limit);
+  assert.deepEqual(result.afterOversize, result.before,
+    "rejected oversized edit writes no task, clock, seq, outbox, ack or order row");
+  assert.equal(result.boundaryRecord.byteLength, result.limit, "a batch exactly at the cap is accepted");
+  assert.equal(result.boundaryRecord.valueLength, result.boundaryLength);
+  assert.equal(result.boundaryRecord.seq, 1);
+  assert.equal(result.boundaryRecord.count, 1);
+  assert.equal(result.boundaryRecord.endsWithLf, true);
+  assert.deepEqual(result.boundaryRecord.header, {
+    v: 2, device: result.device, seq: 1, count: 1,
+  });
+  assert.equal(result.afterBoundary.binding.seq, 1);
+  assert.deepEqual(result.afterBoundary.binding.hlc, { ms: result.now, counter: 0 });
+  assert.equal(result.afterBoundary.outbox.length, 1);
+  assert.equal(result.afterBoundary.outbox[0].byteLength, result.limit);
+  assert.equal(result.afterBoundary.tasks.find((task) => task.id === result.sidecarTaskId).notesLength,
+    result.boundaryLength);
+  assert.equal(result.oversizeAtSeq2.code, "batch-too-large");
+  assert.deepEqual(result.afterOversizeAtSeq2, result.afterBoundary,
+    "rejected seq 2 oversize edit keeps task, seq 1, HLC, outbox and order intact");
+  assert.equal(result.smallRecord.seq, 2, "no sequence gap after rejected oversize edit");
+  assert.equal(result.smallRecord.path, `lists/log/${result.device}-0000000002.jsonl`);
+  const smallStamp = `${(result.now + 2).toString(16).padStart(12, "0")}-0000-${result.device}`;
+  assert.equal(result.smallRecord.text, expectedBatch(result.device, 2, [
+    { id: TARGET, field: "notes", value: "small after reject", stamp: smallStamp },
+  ]), "rejected edit consumes no HLC tick");
+  assert.equal(result.afterSmall.binding.seq, 2);
+  assert.deepEqual(result.afterSmall.binding.hlc, { ms: result.now + 2, counter: 0 });
+  assert.deepEqual(result.pendingAfterSmall.map((record) => record.seq), [1, 2]);
+  assert.notEqual(result.appendAtLimit.reason, "request-too-large",
+    "append transport accepts a batch exactly at the shared cap");
+  assert.equal(result.callsAtLimit, 1);
+  assert.equal(result.appendOverLimit.reason, "request-too-large");
+  assert.equal(result.appendOverLimit.state, "failed");
+  assert.equal(result.appendOverLimit.wrote, false);
+  assert.equal(result.appendOverLimit.httpStatus, null);
+  assert.equal(result.callsOverLimit, 0, "oversized batch never reaches fetch");
+  await context.close();
+  console.log("PASS oversized batches rejected atomically before clock/seq/outbox; exact 1 MiB cap matches append transport; no gap");
+}
+
+async function testAckSnapshotsBytes(browser, origin) {
+  console.log("== ack snapshots caller bytes before IDB awaits; mutation cannot forge or break a match");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const result = await page.evaluate(async () => {
+    const { store, openV3, all, projectionFor, recordView, editTask, HOME, TARGET } = window.__ws;
+    const db = await openV3("webdav-ack-snapshot");
+    const created = await store.createWebdavBinding(db, {
+      projection: projectionFor(HOME),
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: window.__ws.vaultText,
+    });
+    const snapshot = await store.loadWebdavSnapshot(db, created.list.id);
+    const sidecar = snapshot.sidecars.find((item) => item.remoteId === TARGET);
+    const listId = created.list.id;
+    const device = created.binding.device;
+    const now = 0x01b000000500;
+    const first = await editTask(db, sidecar.taskId, { notes: "first pending" }, { now });
+    const second = await editTask(db, sidecar.taskId, { title: "Second pending" }, { now: now + 1 });
+
+    // Correct bytes mutated by the caller immediately after the call returns:
+    // the synchronous snapshot must still authorize the acknowledgement.
+    const mutableGood = new Uint8Array(first.record.bytes);
+    const goodPromise = store.acknowledgeWebdavBatch(db, {
+      listId, path: first.record.path, device, seq: first.record.seq, bytes: mutableGood,
+    });
+    mutableGood.fill(0);
+    const goodAck = await goodPromise;
+    const afterGoodAck = {
+      acks: await all(db, "webdavAcks"),
+      pending: (await store.listPendingWebdavBatches(db, listId)).map(recordView),
+      outboxCount: (await all(db, "webdavOutbox")).length,
+      mutated: mutableGood.every((byte) => byte === 0),
+    };
+
+    // Mismatched bytes repaired by the caller after the call returns: the
+    // mutated buffer must not turn a wrong receipt into an acknowledgement.
+    const wrong = new Uint8Array(second.record.bytes);
+    const lastIndex = wrong.length - 1;
+    const correctLast = wrong[lastIndex];
+    wrong[lastIndex] = correctLast ^ 0x01;
+    const forgedPromise = store.acknowledgeWebdavBatch(db, {
+      listId, path: second.record.path, device, seq: second.record.seq, bytes: wrong,
+    });
+    wrong[lastIndex] = correctLast;
+    const forgedAck = await forgedPromise;
+    const afterForged = {
+      acks: await all(db, "webdavAcks"),
+      pending: (await store.listPendingWebdavBatches(db, listId)).map(recordView),
+      outboxCount: (await all(db, "webdavOutbox")).length,
+    };
+
+    // An honest call afterwards still acks the preserved newer pending batch.
+    const honestAck = await store.acknowledgeWebdavBatch(db, {
+      listId, path: second.record.path, device, seq: second.record.seq,
+      bytes: new Uint8Array(second.record.bytes),
+    });
+    const afterHonest = {
+      acks: await all(db, "webdavAcks"),
+      pending: await store.listPendingWebdavBatches(db, listId),
+      outboxCount: (await all(db, "webdavOutbox")).length,
+    };
+    db.close();
+    return {
+      listId, device,
+      first: { record: first.record, byteLength: first.record.bytes.length },
+      second: { record: second.record, byteLength: second.record.bytes.length },
+      goodAck, afterGoodAck, forgedAck, afterForged, honestAck, afterHonest,
+    };
+  });
+  assert.equal(result.first.record.seq, 1);
+  assert.equal(result.second.record.seq, 2);
+  assert.deepEqual(result.goodAck, {
+    acknowledged: true, newlyAcked: true, path: result.first.record.path,
+  }, "snapshot authorizes the exact bytes supplied at call time");
+  assert.equal(result.afterGoodAck.mutated, true, "caller mutation happened right after the call");
+  assert.deepEqual(result.afterGoodAck.acks, [{
+    path: result.first.record.path, listId: result.listId, device: result.device,
+    seq: 1, byteLength: result.first.byteLength,
+  }]);
+  assert.equal(result.afterGoodAck.pending.length, 1, "acking seq 1 preserves newer pending seq 2");
+  assert.equal(result.afterGoodAck.pending[0].seq, 2);
+  assert.equal(result.afterGoodAck.pending[0].path, result.second.record.path);
+  assert.deepEqual(result.afterGoodAck.pending[0].bytes, result.second.record.bytes);
+  assert.equal(result.afterGoodAck.outboxCount, 2, "outbox keeps immutable records after ack");
+
+  assert.deepEqual(result.forgedAck, {
+    acknowledged: false, reason: "identity-mismatch", path: result.second.record.path,
+  }, "bytes mismatched at call time stay rejected even if mutated to match later");
+  assert.equal(result.afterForged.acks.length, 1, "rejected ack writes no ack record");
+  assert.equal(result.afterForged.acks[0].seq, 1);
+  assert.equal(result.afterForged.pending.length, 1, "newer pending batch survives rejected ack");
+  assert.equal(result.afterForged.pending[0].seq, 2);
+  assert.equal(result.afterForged.outboxCount, 2);
+
+  assert.deepEqual(result.honestAck, {
+    acknowledged: true, newlyAcked: true, path: result.second.record.path,
+  });
+  assert.deepEqual(result.afterHonest.acks.map((ack) => ack.seq).sort(), [1, 2]);
+  assert.equal(result.afterHonest.acks.find((ack) => ack.seq === 2).byteLength, result.second.byteLength);
+  assert.deepEqual(result.afterHonest.pending, []);
+  assert.equal(result.afterHonest.outboxCount, 2);
+  await context.close();
+  console.log("PASS ack uses a pre-await byte snapshot; late mutation neither breaks a valid ack nor forges a mismatch");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://127.0.0.1:${started.port}`;
@@ -724,6 +1015,8 @@ async function main() {
     await testBindingEditReloadAck(browser, origin);
     await testAtomicAbort(browser, origin);
     await testHlcObserveAndRollover(browser, origin);
+    await testOversizedBatchRejected(browser, origin);
+    await testAckSnapshotsBytes(browser, origin);
     await testTwoTabs(browser, origin);
     assert.deepEqual(pageErrors, []);
     console.log("ALL WEBDAV STORE CHECKS PASSED");

@@ -235,6 +235,34 @@ function plainSnapshot(lists, version) {
   fs.writeFileSync(snapPath(lists), after, "utf8");
 }
 const SNAP_DEVICE = "1472e9d06223";
+const COVER_DEVICE = "abcdefabcdef";
+function writeLog(lists, device, seq, changes) {
+  const lines = [JSON.stringify({ v: 2, device, seq, count: changes.length })];
+  for (const change of changes) lines.push(typeof change === "string" ? change : JSON.stringify(change));
+  fs.writeFileSync(path.join(lists, "log", `${device}-${String(seq).padStart(10, "0")}.jsonl`), `${lines.join("\n")}\n`);
+}
+function snapshotChange(lists, match) {
+  const lines = snapshotText(lists).split("\n").slice(1).filter(Boolean).map((line) => JSON.parse(line));
+  const found = lines.find(match);
+  assert.ok(found, "snapshot change not found");
+  return found;
+}
+function addCoveredLogs(lists, { coveredSeq, logs }) {
+  rewriteSnapshot(lists, (text) => {
+    const lines = text.split("\n");
+    const header = JSON.parse(lines[0]);
+    header.covers = { ...(header.covers ?? {}), [COVER_DEVICE]: coveredSeq };
+    lines[0] = JSON.stringify(header);
+    return lines.join("\n");
+  }, true);
+  for (const log of logs) writeLog(lists, COVER_DEVICE, log.seq, log.changes);
+}
+function addSyntheticLogs(lists, count) {
+  for (let index = 0; index < count; index += 1) {
+    const device = `a${index.toString(16).padStart(11, "0")}`;
+    writeLog(lists, device, 1, []);
+  }
+}
 function sequenceZeroSnapshot(lists) {
   const snapLines = snapshotText(lists).split("\n").filter(Boolean);
   const tailFile = tailPath(lists);
@@ -472,6 +500,38 @@ async function main() {
       fs.writeFileSync(file, lines.join("\n"));
     });
     prepareScenario(scenarios, "sequence-zero", sequenceZeroSnapshot);
+    prepareScenario(scenarios, "covered-log", (lists) => {
+      const change = snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "due");
+      addCoveredLogs(lists, { coveredSeq: 1, logs: [{ seq: 1, changes: [change] }] });
+    });
+    prepareScenario(scenarios, "covered-log-older", (lists) => {
+      const change = { ...snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "due"),
+      v: "1999-01-01", t: "000000000001-0000-abcdefabcdef" };
+      addCoveredLogs(lists, { coveredSeq: 1, logs: [{ seq: 1, changes: [change] }] });
+    });
+    prepareScenario(scenarios, "covered-log-newer", (lists) => {
+      const change = { k: "task", i: "01a2a4ce-fe9d-75ab-998b-984baf5a2764", f: "deleted",
+        v: true, t: "ffffffffffff-0000-abcdefabcdef" };
+      addCoveredLogs(lists, { coveredSeq: 1, logs: [{ seq: 1, changes: [change] }] });
+    });
+    prepareScenario(scenarios, "covered-log-gap", (lists) => {
+      const first = snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "due");
+      const second = snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "list");
+      addCoveredLogs(lists, {
+        coveredSeq: 2,
+        logs: [
+          { seq: 1, changes: [first] },
+          { seq: 2, changes: [second] },
+          { seq: 4, changes: [] },
+        ],
+      });
+    });
+    prepareScenario(scenarios, "capacity-one", (lists) => addSyntheticLogs(lists, 508));
+    prepareScenario(scenarios, "capacity-full", (lists) => addSyntheticLogs(lists, 509));
     prepareScenario(scenarios, "vault-whitespace", (lists) => {
       fs.writeFileSync(path.join(lists, "vault.json"),
         '\n  { "vault": "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4",\n    "format": 2 }\n\n');
@@ -521,6 +581,7 @@ async function main() {
         };
         if (result.strict !== undefined) out.strict = result.strict;
         if (result.complete !== undefined) out.complete = result.complete;
+        if (result.appendCapacity !== undefined) out.appendCapacity = result.appendCapacity;
         if (result.collections !== undefined) out.collections = result.collections;
         if (result.sources !== undefined) out.sources = result.sources;
         if (result.identity !== undefined) out.identity = result.identity;
@@ -593,6 +654,7 @@ async function main() {
     assert.equal(strictPositive.ok, true, JSON.stringify(strictPositive.error));
     assert.equal(strictPositive.result.strict, true);
     assert.equal(strictPositive.result.complete, true);
+    assert.equal(strictPositive.result.appendCapacity, 509);
     assertPositiveAgainstOracle(strictPositive.result, oracleRows);
     assert.deepEqual(strictPositive.result.cursors, { [SNAP_DEVICE]: 2 });
     assert.deepEqual(strictPositive.result.sources, [
@@ -638,6 +700,7 @@ async function main() {
     const seqZeroStrict = await call("sequence-zero", credentials, true);
     assert.equal(seqZeroStrict.ok, true, `sequence-zero strict: ${JSON.stringify(seqZeroStrict.error)}`);
     assert.equal(seqZeroStrict.result.strict, true);
+    assert.equal(seqZeroStrict.result.appendCapacity, 510);
     assertRegistersAgainstOracle(seqZeroStrict.result, oracleRows);
     assert.deepEqual(seqZeroStrict.result.applied, [
       { kind: "snapshot", device: SNAP_DEVICE, seq: 0, changes: 159, root: "lists" },
@@ -655,6 +718,49 @@ async function main() {
     assert.deepEqual(seqZeroStrict.result.collections["lists/log"].names, [`${SNAP_DEVICE}-0000000000.snap`]);
     assert.deepEqual(seqZeroStrict.result.collections["lists/snap"].names, [`${SNAP_DEVICE}-0000000000.jsonl`]);
     assert.match(seqZeroStrict.result.identity, /^[0-9a-f]{64}$/);
+
+    const scenarioSource = (scenario, kind, relative, extra = {}) => {
+      const file = path.join(scenarios, scenario, relative);
+      const bytes = fs.readFileSync(file);
+      return { kind, root: "lists", name: path.basename(relative), ...extra, size: bytes.length, sha256: sha256(bytes) };
+    };
+    const coveredName = `${COVER_DEVICE}-0000000001.jsonl`;
+    const coveredStrict = await call("covered-log", credentials, true);
+    assert.equal(coveredStrict.ok, true, `covered-log strict: ${JSON.stringify(coveredStrict.error)}`);
+    assert.equal(coveredStrict.result.complete, true);
+    assertPositiveAgainstOracle(coveredStrict.result, oracleRows);
+    assert.deepEqual(coveredStrict.result.applied, [
+      { kind: "snapshot", device: SNAP_DEVICE, seq: 1, changes: 148, root: "lists" },
+      { kind: "log", device: SNAP_DEVICE, seq: 2, changes: 15, root: "lists" },
+    ]);
+    assert.deepEqual(coveredStrict.result.sources[2],
+      scenarioSource("covered-log", "log", `lists/log/${coveredName}`, { device: COVER_DEVICE, seq: 1 }));
+    assert.equal(coveredStrict.result.sources.length, 4);
+    assert.notEqual(coveredStrict.result.identity, strictPositive.result.identity,
+      "covered log bytes must be part of inventory identity");
+    const coveredOldStrict = await call("covered-log-older", credentials, true);
+    assert.equal(coveredOldStrict.ok, true, `covered-log-older strict: ${JSON.stringify(coveredOldStrict.error)}`);
+    assertPositiveAgainstOracle(coveredOldStrict.result, oracleRows);
+    assert.equal(coveredOldStrict.result.appendCapacity, 508);
+    assert.notEqual(coveredOldStrict.result.identity, coveredStrict.result.identity,
+      "older idempotent covered log bytes must still change inventory identity");
+    const coveredNewer = await call("covered-log-newer", credentials, true);
+    assert.equal(coveredNewer.ok, false, "newer covered log change must fail closed");
+    assert.equal(coveredNewer.error.code, "covered-log-conflict", JSON.stringify(coveredNewer.error));
+    const coveredGap = await call("covered-log-gap", credentials, true);
+    assert.equal(coveredGap.ok, false, "covered logs must not mask a later missing log");
+    assert.equal(coveredGap.error.code, "gap", JSON.stringify(coveredGap.error));
+    const capacityOne = await call("capacity-one", credentials, true);
+    assert.equal(capacityOne.ok, true, `capacity-one strict: ${JSON.stringify(capacityOne.error)}`);
+    assert.equal(capacityOne.result.appendCapacity, 1);
+    assertRegistersAgainstOracle(capacityOne.result, oracleRows);
+    const capacityFull = await call("capacity-full", credentials, true);
+    assert.equal(capacityFull.ok, true, `capacity-full strict: ${JSON.stringify(capacityFull.error)}`);
+    assert.equal(capacityFull.result.appendCapacity, 0);
+    assertRegistersAgainstOracle(capacityFull.result, oracleRows);
+    const capacityFullPreview = await call("capacity-full", credentials);
+    assert.equal(capacityFullPreview.ok, true, `capacity-full preview: ${JSON.stringify(capacityFullPreview.error)}`);
+    assertRegistersAgainstOracle(capacityFullPreview.result, oracleRows);
 
     const whitespace = await call("vault-whitespace", credentials, true);
     assert.equal(whitespace.ok, true, JSON.stringify(whitespace.error));

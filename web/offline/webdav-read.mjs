@@ -6,6 +6,8 @@ const MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
 const MAX_LIST_BYTES = 1024 * 1024;
 const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 const MAX_FILES = 512;
+const MAX_APPEND_BATCH_BYTES = 1024 * 1024;
+const APPEND_LISTING_MARGIN_BYTES = 16 * 1024;
 const TIMEOUT_MS = 15000;
 const HLC = /^[0-9a-f]{12}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 class WebdavReadError extends Error {
@@ -731,6 +733,37 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
     }
     cursors.set(device, Math.max(cursors.get(device) ?? 0, seq));
   }
+  // Validate every listed covered log as well: its bytes are part of the
+  // inventory identity, and its registers must already be idempotently covered
+  // by snapshot state. A covered log that would change state is a conflict.
+  const verifyCoveredStrict = (batch, device, seq) => {
+    for (const change of batch.changes) {
+      const key = `${change.kind}\u0000${change.id}\u0000${change.field}`;
+      const previous = registers.get(key);
+      if (!previous) {
+        throw fail("covered-log-conflict", `Covered log ${device}-${String(seq).padStart(10, "0")} adds an uncovered register`);
+      }
+      if (change.stamp > previous.stamp) {
+        throw fail("covered-log-conflict", `Covered log ${device}-${String(seq).padStart(10, "0")} is newer than snapshot coverage`);
+      }
+      if (change.stamp === previous.stamp && canonicalJson(change.value) !== canonicalJson(previous.value)) {
+        throw fail("divergent-stamp", `Register ${change.kind}/${change.id}/${change.field} has one stamp with different values`);
+      }
+    }
+  };
+  for (const device of devices) {
+    const bySeq = logs.get(device);
+    if (!bySeq) continue;
+    const cursor = cursors.get(device) ?? 0;
+    for (const seq of [...bySeq.keys()].filter((entrySeq) => entrySeq <= cursor).sort((a, b) => a - b)) {
+      const entry = bySeq.get(seq);
+      const bytes = await getFile(new URL(`${entry.dir}/${encodeURIComponent(entry.name)}`, base), auth, budget, false, signal);
+      if (signal?.aborted) throw cancelled();
+      await recordSource("log", entry, bytes);
+      const batch = await decodeBatch(bytes, { kind: "log", device, seq }, budget, true, signal);
+      verifyCoveredStrict(batch, device, seq);
+    }
+  }
   for (const device of devices) {
     let cursor = cursors.get(device) ?? 0;
     const bySeq = logs.get(device);
@@ -772,13 +805,23 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
   if (signal?.aborted) throw cancelled();
   const identity = await sha256Hex(new TextEncoder().encode(canonicalJson(identityManifest)));
   if (signal?.aborted) throw cancelled();
+  // Conservative fresh-file allowance for the coordinator: the next log
+  // listing must still fit MAX_FILES (including its collection response), the
+  // global listing budget, and one maximum-size appended batch in the next
+  // strict read's byte budget. Covered logs never add to this allowance.
+  const logListingCount = listings.get("lists/log").names.length;
+  let appendCapacity = Math.max(0, Math.min(
+    MAX_FILES - 1 - logListingCount,
+    MAX_FILES * 4 - listed,
+  ));
+  if (MAX_TOTAL_BYTES - budget.total < MAX_APPEND_BATCH_BYTES + APPEND_LISTING_MARGIN_BYTES) appendCapacity = 0;
   // A single inventory read is a point-in-time snapshot, never proof of an
   // atomic or unchanged store. Callers must re-read and compare identity and
   // the exact vaultHeader bytes before any mutation.
   return {
     endpoint: base.href, vault: { format: vault.format, id: vault.vault, root: "lists" },
     vaultHeader: vaultBytes.slice(),
-    strict: true, complete: true, applied, cursors: cursorsObject, registers, collections, sources, identity,
+    strict: true, complete: true, appendCapacity, applied, cursors: cursorsObject, registers, collections, sources, identity,
   };
 }
 export async function readWebdavVault({ endpoint, username, password } = {}) {
