@@ -2,7 +2,6 @@
 //! and quick-entry parsing. The apps reach it through the UniFFI bindings
 //! generated from this crate.
 
-// Temporary Rust input change for the macOS CI benchmark.
 uniffi::setup_scaffolding!();
 
 mod backup;

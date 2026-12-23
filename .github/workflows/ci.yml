@@ -5,11 +5,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      macos_native_cache:
-        description: Restore and save the macOS native artifact cache
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -197,8 +192,6 @@ jobs:
   macos:
     name: macOS app
     runs-on: macos-latest
-    env:
-      LISTS_PROFILE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install xcodegen
@@ -234,7 +227,6 @@ jobs:
           echo "key=macos-native-v1-$inputs" >> "$GITHUB_OUTPUT"
       - name: Restore the generated macOS native outputs
         id: native-cache
-        if: github.event_name != 'workflow_dispatch' || inputs.macos_native_cache == true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apple/Generated
@@ -244,15 +236,10 @@ jobs:
           CACHE_HIT: ${{ steps.native-cache.outputs.cache-hit }}
         run: |
           out=apple/Generated
-          complete=false
           if [[ "$CACHE_HIT" == 'true' && -s "$out/lists_core.swift" && -s "$out/lists_coreFFI.h" && \
             -s "$out/module.modulemap" && -s "$out/lib/liblists_core.a" ]]; then
-            complete=true
-          fi
-          if [[ "$complete" == 'true' ]]; then
             echo 'Using the cached macOS native outputs'
           else
-            rm -rf "$out"
             ./scripts/build-apple.sh
           fi
       - name: Build the app
@@ -271,7 +258,7 @@ jobs:
       - name: Check that the build changed no tracked file
         run: ./scripts/check-clean-tree.sh
       - name: Save the generated macOS native outputs
-        if: (github.event_name != 'workflow_dispatch' || inputs.macos_native_cache == true) && steps.native-cache.outputs.cache-hit != 'true'
+        if: steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apple/Generated
