@@ -588,6 +588,50 @@ async function putRecord(page, storeName, record) {
   }, { storeName, record });
 }
 
+const V2_STORES = ["lists", "tasks", "filters", "settings", "imports", "order", "caldavBindings", "caldavTasks"];
+async function readAllDB(page) {
+  return page.evaluate(async names => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("lists-offline");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const stores = Array.from(db.objectStoreNames).sort();
+    const tx = db.transaction(names, "readonly");
+    const values = await Promise.all(names.map(name => new Promise((resolve, reject) => {
+      const request = tx.objectStore(name).getAll();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    })));
+    db.close();
+    return { stores, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
+  }, V2_STORES);
+}
+
+async function createV1Database(page, seed) {
+  await page.evaluate(async seedData => {
+    const request = indexedDB.open("lists-offline", 1);
+    request.onupgradeneeded = () => {
+      const tx = request.transaction;
+      for (const [name, keyPath] of Object.entries({
+        lists: "id", tasks: "id", filters: "id", settings: "key", imports: "id", order: "key",
+      })) {
+        request.result.createObjectStore(name, { keyPath });
+      }
+      for (const [name, rows] of Object.entries(seedData)) {
+        for (const row of rows) tx.objectStore(name).put(row);
+      }
+    };
+    await new Promise((resolve, reject) => {
+      request.onsuccess = () => { request.result.close(); resolve(); };
+      request.onerror = () => reject(request.error || new Error("could not seed v1 database"));
+    });
+  }, seed);
+}
+
+const orderedById = rows => rows.slice().sort((a, b) =>
+  String(a.id ?? a.key).localeCompare(String(b.id ?? b.key)));
+
 async function testExport(browser, origin, requests) {
   console.log("== W4: portable v1 export offline, fresh import, oversize warning ==");
   const context = await browser.newContext({
@@ -715,6 +759,331 @@ async function testExport(browser, origin, requests) {
   console.log("PASS oversize copy downloads complete without truncation and warns it is too large for the 5 MB browser importer");
 }
 
+async function testAppMigrationV1ToV2(browser, origin, requests) {
+  console.log("== W6: actual app migration from populated v1, seeding only on a new DB ==");
+  const seeded = {
+    lists: [
+      list("inbox", {
+        name: "Old inbox", color: "#112233", sort: "start", showDone: true,
+        defaultPriority: "high", defaultDueToday: true, custom: "kept",
+      }),
+      list("home", { name: "Home", color: "#445566" }),
+    ],
+    tasks: [
+      task("v1-inbox", { title: "V1 inbox task" }),
+      task("v1-home", {
+        list: "home", title: "V1 home task", notes: "line1\r\nline2", done: "2026-10-08T12:00",
+        priority: "high", tags: ["old"],
+        attachments: [{ name: "a.jpg", mime: "image/jpeg", size: 12, sha256: "b".repeat(64) }],
+      }),
+    ],
+    filters: [{ id: "f-old", name: "Old filter", spec: { due: { kind: "today" }, list_ids: ["home"] } }],
+    settings: [
+      { key: "appearance", value: "dark" },
+      { key: "davCredentials", value: { username: "old-user", password: "v1-secret" } },
+    ],
+    imports: [{
+      id: "latest", sourceName: "v1.json", importedAt: "2026-10-01T10:00:00.000Z",
+      exported: "2026-10-01T09:00", format: "lists", version: 1,
+      counts: { lists: 1, inboxTasks: 1, tasks: 2, filters: 1, attachments: 1 },
+    }],
+    order: [
+      { key: "list:inbox", value: 5 },
+      { key: "list:home", value: 2 },
+      { key: "task:v1-home", value: 7 },
+      { key: "task:v1-inbox", value: 3 },
+      { key: "filter:f-old", value: 4 },
+    ],
+  };
+  const context = await browser.newContext();
+  const seedPage = await context.newPage();
+  await seedPage.goto(origin + "/blank", { waitUntil: "load" });
+  await createV1Database(seedPage, seeded);
+  await seedPage.close();
+  const page = await openPage(context, origin);
+  let db = await readAllDB(page);
+  assert.deepEqual(db.stores, ["caldavBindings", "caldavTasks", "filters", "imports", "lists", "order", "settings", "tasks"]);
+  for (const name of Object.keys(seeded)) {
+    assert.deepEqual(orderedById(db[name]), orderedById(seeded[name]), `preserved ${name}`);
+  }
+  assert.deepEqual(db.caldavBindings, []);
+  assert.deepEqual(db.caldavTasks, []);
+  assert.equal(await page.locator("#appearance").inputValue(), "dark");
+  await clickView(page, "all");
+  assert.deepEqual(await page.locator("#tasks .title-text").allTextContents(), ["V1 inbox task", "V1 home task"]);
+
+  const beforeOffline = requests.length;
+  await context.setOffline(true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+  await clickView(page, "all");
+  assert.deepEqual(await page.locator("#tasks .title-text").allTextContents(), ["V1 inbox task", "V1 home task"]);
+  await openEdit(page, "V1 home task");
+  await page.locator('.edit-form input[name="title"]').fill("V1 home task edited");
+  await submitEdit(page);
+  db = await readAllDB(page);
+  const edited = db.tasks.find(row => row.id === "v1-home");
+  assert.deepEqual([edited.title, edited.notes, edited.done, edited.tags],
+    ["V1 home task edited", "line1\r\nline2", "2026-10-08T12:00", ["old"]]);
+  assert.deepEqual(db.caldavTasks, []);
+  assert.deepEqual(db.caldavBindings, []);
+  assert.deepEqual(orderedById(db.order), orderedById(seeded.order));
+  await context.setOffline(false);
+  await context.close();
+  console.log("PASS populated v1 migrates to v2: rows/order/settings preserved, inbox not reseeded, offline edit stays unbound");
+
+  const emptyContext = await browser.newContext();
+  const emptySeed = await emptyContext.newPage();
+  await emptySeed.goto(origin + "/blank", { waitUntil: "load" });
+  await createV1Database(emptySeed, { lists: [], tasks: [], filters: [], settings: [], imports: [], order: [] });
+  await emptySeed.close();
+  const upgradedEmpty = await openPage(emptyContext, origin);
+  const emptyDB = await readAllDB(upgradedEmpty);
+  assert.deepEqual(emptyDB.stores, ["caldavBindings", "caldavTasks", "filters", "imports", "lists", "order", "settings", "tasks"]);
+  assert.deepEqual([emptyDB.lists, emptyDB.tasks, emptyDB.order, emptyDB.caldavBindings, emptyDB.caldavTasks],
+    [[], [], [], [], []]);
+  await emptyContext.close();
+
+  const freshContext = await browser.newContext();
+  const freshPage = await openPage(freshContext, origin);
+  const freshDB = await readAllDB(freshPage);
+  assert.deepEqual(freshDB.stores, ["caldavBindings", "caldavTasks", "filters", "imports", "lists", "order", "settings", "tasks"]);
+  assert.deepEqual(freshDB.lists, [list("inbox")]);
+  assert.deepEqual(freshDB.order, [{ key: "list:inbox", value: 0 }]);
+  assert.deepEqual([freshDB.caldavBindings, freshDB.caldavTasks], [[], []]);
+  await freshContext.close();
+  console.log("PASS v1 upgrade without inbox is not seeded; fresh database seeds default inbox/order once");
+}
+
+async function testCaldavAppOffline(browser, origin, requests) {
+  console.log("== W6: actual app offline bound-task sidecars, completion, export ==");
+  const context = await browser.newContext();
+  const page = await openPage(context, origin);
+  await putRecord(page, "lists", list("cal-list", { name: "Cal Tasks" }));
+  await putRecord(page, "order", { key: "list:cal-list", value: 1 });
+  await putRecord(page, "settings", { key: "davCredentials", value: { username: "u", password: "bound-secret" } });
+  await putRecord(page, "caldavBindings", { listId: "cal-list", collection: "https://dav.example/cal/tasks" });
+  const beforeOffline = requests.length;
+  await context.setOffline(true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+
+  await page.locator('[data-view="list:cal-list"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Cal Tasks");
+  await addTask(page, "Bound offline task");
+  let db = await readAllDB(page);
+  let bound = db.tasks.find(row => row.title === "Bound offline task");
+  let sidecar = db.caldavTasks.find(row => row.taskId === bound.id);
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  assert.ok(bound && sidecar, "bound task and sidecar were committed together");
+  assert.deepEqual(Object.keys(sidecar).sort(), [
+    "attempt", "baseETag", "baseFields", "completion", "conflict", "dirty", "href", "listId", "revision", "taskId", "uid",
+  ]);
+  assert.match(sidecar.uid, uuid);
+  assert.equal(sidecar.listId, "cal-list");
+  assert.equal(sidecar.href, `https://dav.example/cal/tasks/${encodeURIComponent(sidecar.uid)}.ics`);
+  assert.deepEqual(sidecar, {
+    taskId: bound.id, listId: "cal-list", uid: sidecar.uid, href: sidecar.href,
+    baseETag: null, baseFields: null, revision: 1, dirty: true,
+    completion: null, attempt: null, conflict: null,
+  });
+  assert.ok(!/password|username|authorization|token|secret|credential/i.test(JSON.stringify(sidecar)));
+  assert.ok(db.order.some(row => row.key === `task:${bound.id}`));
+
+  const seededSidecar = {
+    ...sidecar, baseETag: "\"etag-7\"",
+    baseFields: { title: bound.title, notes: "", start: null, due: null, completion: null },
+    attempt: {
+      uid: sidecar.uid, href: sidecar.href,
+      fields: { title: bound.title, notes: "", start: null, due: null, completion: null },
+      baseEtag: "\"etag-7\"", resultEtag: null,
+    },
+    conflict: { fields: ["title"], reason: "same-field conflict" },
+  };
+  await putRecord(page, "caldavTasks", seededSidecar);
+
+  await clickView(page, "all");
+  await openEdit(page, "Bound offline task");
+  await page.locator('.edit-form input[name="title"]').fill("Bound offline edited");
+  await submitEdit(page);
+  db = await readAllDB(page);
+  bound = db.tasks.find(row => row.id === bound.id);
+  sidecar = db.caldavTasks.find(row => row.taskId === bound.id);
+  assert.equal(bound.title, "Bound offline edited");
+  assert.equal(sidecar.revision, 2);
+  assert.equal(sidecar.dirty, true);
+  assert.equal(sidecar.uid, seededSidecar.uid);
+  assert.equal(sidecar.href, seededSidecar.href);
+  assert.equal(sidecar.baseETag, seededSidecar.baseETag);
+  assert.deepEqual(sidecar.baseFields, seededSidecar.baseFields);
+  assert.deepEqual(sidecar.attempt, seededSidecar.attempt);
+  assert.deepEqual(sidecar.conflict, seededSidecar.conflict);
+  assert.equal(sidecar.completion, null);
+
+  await page.clock.setFixedTime(new Date("2026-01-15T12:00:00Z"));
+  await toggleTask(page, "Bound offline edited");
+  await waitToast(page, "Task completed");
+  db = await readAllDB(page);
+  bound = db.tasks.find(row => row.id === bound.id);
+  sidecar = db.caldavTasks.find(row => row.taskId === bound.id);
+  assert.match(bound.done, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+  assert.equal(sidecar.completion, "2026-01-15T12:00:00Z");
+  assert.equal(sidecar.revision, 3);
+  assert.equal(sidecar.dirty, true);
+  assert.deepEqual(sidecar.attempt, seededSidecar.attempt);
+  assert.equal(sidecar.baseETag, seededSidecar.baseETag);
+  const firstCompletion = sidecar.completion;
+
+  await openEdit(page, "Bound offline edited");
+  await page.locator('.edit-form textarea[name="notes"]').fill("Completed note");
+  await submitEdit(page);
+  db = await readAllDB(page);
+  bound = db.tasks.find(row => row.id === bound.id);
+  sidecar = db.caldavTasks.find(row => row.taskId === bound.id);
+  assert.equal(bound.notes, "Completed note");
+  assert.equal(sidecar.completion, firstCompletion);
+  assert.equal(sidecar.revision, 4);
+  assert.deepEqual(sidecar.attempt, seededSidecar.attempt);
+  assert.deepEqual(sidecar.baseFields, seededSidecar.baseFields);
+
+  await toggleTask(page, "Bound offline edited");
+  await waitToast(page, "Task reopened");
+  db = await readAllDB(page);
+  bound = db.tasks.find(row => row.id === bound.id);
+  sidecar = db.caldavTasks.find(row => row.taskId === bound.id);
+  assert.equal(bound.done, null);
+  assert.equal(sidecar.completion, null);
+  assert.equal(sidecar.revision, 5);
+  assert.deepEqual(sidecar.attempt, seededSidecar.attempt);
+  assert.equal(sidecar.baseETag, seededSidecar.baseETag);
+  assert.deepEqual(sidecar.baseFields, seededSidecar.baseFields);
+
+  await page.clock.setFixedTime(new Date("2026-01-15T12:01:00Z"));
+  await toggleTask(page, "Bound offline edited");
+  await waitToast(page, "Task completed");
+  db = await readAllDB(page);
+  sidecar = db.caldavTasks.find(row => row.taskId === bound.id);
+  assert.equal(sidecar.completion, "2026-01-15T12:01:00Z");
+  assert.notEqual(sidecar.completion, firstCompletion);
+  assert.equal(sidecar.revision, 6);
+  const finalSidecar = sidecar;
+
+  await addTask(page, "Unbound offline task");
+  await openEdit(page, "Unbound offline task");
+  await page.locator('.edit-form input[name="title"]').fill("Unbound offline edited");
+  await submitEdit(page);
+  await toggleTask(page, "Unbound offline edited");
+  await waitToast(page, "Task completed");
+  await toggleTask(page, "Unbound offline edited");
+  await waitToast(page, "Task reopened");
+  db = await readAllDB(page);
+  const unbound = db.tasks.find(row => row.title === "Unbound offline edited");
+  assert.ok(unbound && unbound.list === "inbox");
+  assert.equal(unbound.done, null);
+  assert.equal(db.caldavTasks.length, 1);
+  assert.equal(db.caldavTasks.some(row => row.taskId === unbound.id), false);
+  assert.deepEqual(db.caldavBindings, [{ listId: "cal-list", collection: "https://dav.example/cal/tasks" }]);
+
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+  db = await readAllDB(page);
+  assert.equal(db.caldavTasks.length, 1);
+  assert.equal(db.caldavTasks[0].completion, finalSidecar.completion);
+  assert.ok(db.tasks.some(row => row.title === "Bound offline edited" && row.done));
+
+  const [download] = await Promise.all([
+    page.waitForEvent("download", { timeout: 10000 }),
+    page.locator("#export-button").click(),
+  ]);
+  await page.waitForFunction(() => (document.querySelector("#export-status")?.textContent || "").includes("Downloaded"));
+  const exportedText = await fsp.readFile(await download.path(), "utf8");
+  const exported = JSON.parse(exportedText);
+  assert.deepEqual(Object.keys(exported), ["format", "version", "exported", "lists", "tasks", "filters"]);
+  for (const row of exported.tasks) {
+    for (const key of ["uid", "href", "baseETag", "baseFields", "revision", "dirty", "attempt", "conflict", "completion", "taskId", "listId"]) {
+      assert.equal(key in row, false, `exported task ${row.id} leaks ${key}`);
+    }
+  }
+  for (const token of ["caldavBindings", "caldavTasks", "baseETag", "baseFields", "dav.example/cal/tasks",
+    "bound-secret", finalSidecar.uid, finalSidecar.href]) {
+    assert.equal(exportedText.includes(token), false, `export leaks ${token}`);
+  }
+  assert.ok(exported.tasks.some(row => row.title === "Bound offline edited"));
+  assert.ok(exported.tasks.some(row => row.title === "Unbound offline edited"));
+  assert.equal(requests.length, beforeOffline);
+  await context.setOffline(false);
+  await context.close();
+  console.log("PASS actual app offline commits bound sidecars on add/edit/complete/reopen, preserves base/attempt, leaves unbound clean, export has no sidecar/credentials");
+}
+
+async function testCaldavImportRejectionAndRollback(browser, origin, requests) {
+  console.log("== W6: import refuses bound candidate; failed bound writes roll back atomically ==");
+  const rejectContext = await browser.newContext();
+  const rejectPage = await openPage(rejectContext, origin);
+  await putRecord(rejectPage, "caldavBindings", { listId: "inbox", collection: "https://dav.example/cal/tasks" });
+  const beforeReject = await readAllDB(rejectPage);
+  const fixture = baseExport();
+  fixture.lists.push(list("new-list"));
+  fixture.tasks = [task("new-task", { list: "new-list", title: "Should not import" })];
+  await upload(rejectPage, "with-binding.json", JSON.stringify(fixture), "requires an empty candidate");
+  assert.equal(await rejectPage.locator("#import-status").evaluate(el => el.classList.contains("error")), true);
+  const afterReject = await readAllDB(rejectPage);
+  assert.deepEqual(afterReject, beforeReject);
+  assert.equal(afterReject.tasks.length, 0);
+  assert.equal(afterReject.imports.length, 0);
+  assert.deepEqual(afterReject.caldavBindings, [{ listId: "inbox", collection: "https://dav.example/cal/tasks" }]);
+  assert.deepEqual(afterReject.caldavTasks, []);
+  await rejectContext.close();
+  console.log("PASS valid import rejected with 0 writes when a CalDAV binding exists");
+
+  const rollbackContext = await browser.newContext();
+  const page = await openPage(rollbackContext, origin);
+  await putRecord(page, "lists", list("bad-list", { name: "Bad list" }));
+  await putRecord(page, "order", { key: "list:bad-list", value: 1 });
+  await putRecord(page, "tasks", task("bad-task", { list: "bad-list", title: "Before bad edit" }));
+  await putRecord(page, "order", { key: "task:bad-task", value: 1 });
+  await putRecord(page, "caldavBindings", { listId: "bad-list", collection: "" });
+  const beforeOffline = requests.length;
+  await rollbackContext.setOffline(true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+  await page.locator('[data-view="list:bad-list"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Bad list");
+  const before = await readAllDB(page);
+
+  await page.locator("#new-task").fill("Should not persist");
+  await page.locator("#add-button").click();
+  await waitToast(page, "CalDAV binding collection is required.");
+  assert.deepEqual(await readAllDB(page), before);
+
+  await openEdit(page, "Before bad edit");
+  await page.locator('.edit-form input[name="title"]').fill("Should not save");
+  await page.locator(".edit-form").evaluate(form => form.requestSubmit());
+  await page.waitForFunction(() => (document.querySelector(".form-error")?.textContent || "").includes("CalDAV binding collection is required."));
+  assert.deepEqual(await readAllDB(page), before);
+  await page.locator(".edit-form .link", { hasText: "Cancel" }).click();
+
+  await toggleTask(page, "Before bad edit");
+  await page.waitForFunction(() => {
+    const check = document.querySelector("#tasks .task .check");
+    return check && check.disabled === false;
+  });
+  assert.equal(await page.locator("#toast").textContent(), "CalDAV binding collection is required.");
+  const after = await readAllDB(page);
+  assert.deepEqual(after, before);
+  assert.equal(after.tasks.find(row => row.id === "bad-task").title, "Before bad edit");
+  assert.equal(after.tasks.find(row => row.id === "bad-task").done, null);
+  assert.deepEqual(after.caldavTasks, []);
+  assert.equal(requests.length, beforeOffline);
+  await rollbackContext.setOffline(false);
+  await rollbackContext.close();
+  console.log("PASS bound add/edit/complete failures abort task/order/sidecar atomically and show the error");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://localhost:${started.port}`;
@@ -730,6 +1099,9 @@ async function main() {
     await testMobileLongListAndFocus(browser, origin);
     await testDesktopTouch(browser, origin);
     await testExport(browser, origin, started.requests);
+    await testAppMigrationV1ToV2(browser, origin, started.requests);
+    await testCaldavAppOffline(browser, origin, started.requests);
+    await testCaldavImportRejectionAndRollback(browser, origin, started.requests);
     const rootContext = await browser.newContext();
     const rootPage = await openPage(rootContext, origin, "/");
     assert.equal(await rootPage.evaluate(async () => (await navigator.serviceWorker.ready).scope), origin + "/");

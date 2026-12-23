@@ -1,7 +1,7 @@
 "use strict";
 
 const DB_NAME = "lists-offline";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const ALL_STORES = ["lists", "tasks", "filters", "settings", "imports", "order"];
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 
@@ -11,6 +11,7 @@ const state = {
 };
 const els = {};
 let dbPromise = null;
+let caldavStore = null;
 let channel = null;
 let fieldCounter = 0;
 let orderCounter = Math.floor(Math.random() * 1000);
@@ -60,17 +61,35 @@ function toast(text) {
 
 /* IndexedDB */
 
+async function loadCaldavStore() {
+  if (caldavStore) return caldavStore;
+  const module = await import("./caldav-store.mjs");
+  if (!Array.isArray(module.CALDAV_STORES) || typeof module.createCaldavStores !== "function" ||
+    typeof module.recordCaldavEdit !== "function") {
+    throw new Error("CalDAV local bookkeeping is unavailable.");
+  }
+  caldavStore = module;
+  return caldavStore;
+}
+function taskTransactionStores() {
+  return ["tasks", "order", ...caldavStore.CALDAV_STORES];
+}
+
 function openDB() {
   if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = event => {
       const db = req.result;
       const stores = { lists: "id", tasks: "id", filters: "id", settings: "key", imports: "id", order: "key" };
       for (const [name, keyPath] of Object.entries(stores)) {
         if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath });
       }
-      req.transaction.objectStore("lists").put(defaultInbox());
-      req.transaction.objectStore("order").put({ key: "list:inbox", value: 0 });
+      caldavStore.createCaldavStores(db);
+      if (event.oldVersion === 0) {
+        const tx = req.transaction;
+        tx.objectStore("lists").put(defaultInbox());
+        tx.objectStore("order").put({ key: "list:inbox", value: 0 });
+      }
     };
     req.onsuccess = () => { req.result.onversionchange = () => req.result.close(); resolve(req.result); };
     req.onerror = () => reject(req.error || new Error("Could not open local storage."));
@@ -120,26 +139,35 @@ async function addTask(title, listId) {
     tags: [], repeat: null, done: null, wontDo: false, project: false, attachments: [],
   };
   const db = await openDB();
-  const tx = db.transaction(["tasks", "order"], "readwrite");
+  const tx = db.transaction(taskTransactionStores(), "readwrite");
   const done = txDone(tx);
-  tx.objectStore("tasks").put(task);
-  tx.objectStore("order").put({ key: `task:${task.id}`, value: Date.now() * 1000000 + (orderCounter++ % 1000000) });
-  await done;
-  return task;
+  try {
+    tx.objectStore("tasks").put(task);
+    tx.objectStore("order").put({ key: `task:${task.id}`, value: Date.now() * 1000000 + (orderCounter++ % 1000000) });
+    await caldavStore.recordCaldavEdit(tx, null, task);
+    await done;
+    return task;
+  } catch (err) {
+    try { tx.abort(); } catch {}
+    await done.catch(() => {});
+    throw err;
+  }
 }
 async function updateTask(id, apply) {
   const db = await openDB();
-  const tx = db.transaction("tasks", "readwrite");
+  const tx = db.transaction(taskTransactionStores(), "readwrite");
   const done = txDone(tx);
   try {
     const current = await requestPromise(tx.objectStore("tasks").get(id));
     if (!current) throw new Error("This task no longer exists.");
     const updated = apply(current);
     tx.objectStore("tasks").put(updated);
+    await caldavStore.recordCaldavEdit(tx, current, updated);
     await done;
     return updated;
   } catch (err) {
     try { tx.abort(); } catch {}
+    await done.catch(() => {});
     throw err;
   }
 }
@@ -467,16 +495,18 @@ function validateImport(root) {
 
 async function importIntoEmpty(root, sourceName) {
   const db = await openDB();
-  const tx = db.transaction(["lists", "tasks", "filters", "imports", "order"], "readwrite");
+  const bindingStore = caldavStore.CALDAV_STORES[0];
+  const tx = db.transaction(["lists", "tasks", "filters", "imports", "order", bindingStore], "readwrite");
   const done = txDone(tx);
   const [listsStore, tasksStore, filtersStore, importsStore, orderStore] =
     ["lists", "tasks", "filters", "imports", "order"].map(name => tx.objectStore(name));
+  const bindingsStore = tx.objectStore(bindingStore);
   try {
-    const [lists, tasks, filters, imports] = await Promise.all(
-      [listsStore, tasksStore, filtersStore, importsStore].map(store => requestPromise(store.getAll())));
-    if (tasks.length || filters.length || imports.length || lists.some(list => list.id !== "inbox")) {
+    const [lists, tasks, filters, imports, bindings] = await Promise.all(
+      [listsStore, tasksStore, filtersStore, importsStore, bindingsStore].map(store => requestPromise(store.getAll())));
+    if (tasks.length || filters.length || imports.length || bindings.length || lists.some(list => list.id !== "inbox")) {
       await done;
-      throw new Error("Import requires an empty candidate: this app already has local tasks or imported data. Nothing was changed.");
+      throw new Error("Import requires an empty candidate: this app already has local tasks, imported data, or a CalDAV binding. Nothing was changed.");
     }
     const hasInbox = lists.some(list => list.id === "inbox");
     const fileInbox = root.lists.find(list => list.id === "inbox");
@@ -730,6 +760,7 @@ async function init() {
     } catch { channel = null; }
   }
   try {
+    await loadCaldavStore();
     await openDB();
     await load();
     for (const el of [els.newTask, els.addButton, els.appearance, els.importFile, els.exportButton]) el.disabled = false;
