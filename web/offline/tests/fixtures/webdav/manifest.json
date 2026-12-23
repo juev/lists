@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "description": "Audited subset of a native Rust Lists v0.8.10 format-2 journal plus a canonical projection of its pinned fields oracle.",
+  "files": [
+    {
+      "path": "oracle-fields.json",
+      "size": 17395,
+      "sha256": "13e1e12dbe4a52f127e093283739760a28281dfeb17c6bf76338c92c3bdd679e"
+    },
+    {
+      "path": "vault/lists/log/1472e9d06223-0000000001.snap",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "vault/lists/log/1472e9d06223-0000000002.jsonl",
+      "size": 2014,
+      "sha256": "7d3b16442ce62b68a3ac9f8016f7c3141f19d6f0149b1f9921bf32ae12069e6d"
+    },
+    {
+      "path": "vault/lists/snap/1472e9d06223-0000000001.jsonl",
+      "size": 2722,
+      "sha256": "862ee2942b65da240f47d1ed9261c83e0b879a7aec341372a4bbf2f8258864a7"
+    },
+    {
+      "path": "vault/lists/vault.json",
+      "size": 59,
+      "sha256": "eb8782f447236c546831b3fe5639513c7879cc79b932e9b322ce4388249181e9"
+    }
+  ],
+  "provenance": {
+    "sourceRepository": "ghcr.io/juev/lists",
+    "sourceTag": "0.8.10",
+    "sourceReleaseUrl": "https://github.com/juev/lists/releases/tag/v0.8.10",
+    "sourceCommit": "02c173cb7172b8305df801be4561aaf04470176b",
+    "sourceManifestDigest": "sha256:ba9d0e904b54ad2fc87db0f9505fce5c518d0d6ae8636074f1490bef7bc916d7",
+    "binaryPath": "bin/lists-web",
+    "binarySha256": "b5ea5fb08361462905bc01581bf84c917548848da8a1e89b196fafcdf2147876",
+    "binarySize": 7825200,
+    "fixtureGeneratedAtUtc": "2026-12-23T21:29:25.104756+00:00",
+    "vaultFormat": 2,
+    "vaultId": "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4",
+    "initialSyncPushed": 148,
+    "snapshot": "1472e9d06223-0000000001.jsonl",
+    "snapshotBytesOnDisk": 2722,
+    "tailLog": "1472e9d06223-0000000002.jsonl",
+    "tailBytes": 2014,
+    "marker": "1472e9d06223-0000000001.snap",
+    "oracleSqliteSha256": "4b658062bc06b20e85a88ca8ef54f7613973905ca840995ecddf52a8d2823625",
+    "nativeVaultTreeSha256": "b60a2b0dc8677e79a4d926de8288a9014d2d9dc999c91cc460f271bb5ce37632",
+    "nativeProvenanceSha256": "d3c5427f363c6953c78755ac395040690926c9646ed99690fa36e4eea1889c64",
+    "oracleProjection": "rows [kind,id,field,value,stamp] from the pinned SQLite fields table (value parsed from JSON text), sorted by kind,id,field; compact UTF-8 JSON with trailing LF"
+  }
+}
