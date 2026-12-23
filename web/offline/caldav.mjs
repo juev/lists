@@ -136,14 +136,18 @@ async function request(url, method, depth, body, auth, signal) {
   });
 }
 
-const kid = (node, ns, name) => [...node.children].find((el) => el.namespaceURI === ns && el.localName === name) ?? null;
+const elements = (node, ns, name) => [...node.children]
+  .filter((el) => el.namespaceURI === ns && el.localName === name);
 const textOf = (node) => node?.textContent?.trim() || null;
 const pathOf = (url) => url.pathname + url.search;
 
-function parsePropstat(propstat) {
-  const okStatus = /^HTTP\/\d(?:\.\d)?\s+2\d{2}\b/i.test(textOf(kid(propstat, DAV, "status")) ?? "");
-  const prop = kid(propstat, DAV, "prop");
-  if (!okStatus || !prop) return null;
+function parseStatus(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s|$)/i.exec(raw);
+  return { raw, code: match ? Number(match[1]) : null };
+}
+
+function parseProp(prop) {
   const out = {};
   for (const el of prop.children) {
     if (el.namespaceURI === DAV) {
@@ -171,19 +175,57 @@ function parseMultistatus(xml) {
     || !doc.documentElement || doc.documentElement.namespaceURI !== DAV || doc.documentElement.localName !== "multistatus") {
     throw fail("malformed-xml", "Expected a well-formed namespaced DAV:multistatus document");
   }
-  const responses = [...doc.documentElement.children].filter((el) => el.namespaceURI === DAV && el.localName === "response");
+  const responses = elements(doc.documentElement, DAV, "response");
   if (responses.length > MAX_ITEMS) throw fail("too-many-items", `DAV response exceeds ${MAX_ITEMS} entries`);
   return responses.map((response) => {
+    const hrefElements = elements(response, DAV, "href");
+    const responseStatusElements = elements(response, DAV, "status");
+    const hrefElement = hrefElements[0] ?? null;
+    const responseStatusElement = responseStatusElements[0] ?? null;
     const props = {
       etag: null, principal: null, home: null, isCalendar: null, displayName: null, components: null, calendarData: null,
     };
-    for (const propstat of response.children) {
-      if (propstat.namespaceURI !== DAV || propstat.localName !== "propstat") continue;
-      const parsed = parsePropstat(propstat);
+    const propstats = [];
+    const propertyCounts = new Map();
+    let malformedLeaf = Boolean(hrefElement?.children.length || responseStatusElement?.children.length);
+    for (const propstat of elements(response, DAV, "propstat")) {
+      const statusElements = elements(propstat, DAV, "status");
+      const propElements = elements(propstat, DAV, "prop");
+      const statusElement = statusElements[0] ?? null;
+      const status = parseStatus(textOf(statusElement));
+      if (statusElement?.children.length) malformedLeaf = true;
+      const prop = propElements[0] ?? null;
+      for (const propElement of propElements) {
+        for (const el of propElement.children) {
+          if ((el.namespaceURI === DAV && el.localName === "getetag")
+            || (el.namespaceURI === CAL && el.localName === "calendar-data")) {
+            if (el.children.length) malformedLeaf = true;
+            const label = el.namespaceURI === DAV ? `DAV:${el.localName}` : `CAL:${el.localName}`;
+            propertyCounts.set(label, (propertyCounts.get(label) ?? 0) + 1);
+          }
+        }
+      }
+      const okStatus = status !== null && status.code !== null && status.code >= 200 && status.code < 300;
+      const parsed = okStatus && prop ? parseProp(prop) : null;
+      propstats.push({
+        status,
+        hasProp: Boolean(prop),
+        statusCount: statusElements.length,
+        propCount: propElements.length,
+      });
       if (!parsed) continue;
       for (const [key, value] of Object.entries(parsed)) if (props[key] === null && value !== undefined) props[key] = value;
     }
-    return { href: textOf(kid(response, DAV, "href")), props };
+    return {
+      href: textOf(hrefElement),
+      hrefCount: hrefElements.length,
+      status: parseStatus(textOf(responseStatusElement)),
+      statusCount: responseStatusElements.length,
+      propstats,
+      propertyCounts,
+      malformedLeaf,
+      props,
+    };
   });
 }
 
@@ -304,7 +346,7 @@ export async function discoverCaldav({ endpoint, username, password, signal } = 
 const isStrongEtag = (value) => typeof value === "string" && /^"[\x21\x23-\x7e\x80-\xff]+"$/.test(value);
 
 export async function putVtodo({
-  endpoint, collection, href, calendarData, mode, etag, username, password,
+  endpoint, collection, href, calendarData, mode, etag, username, password, signal,
 } = {}) {
   const endpointUrl = validateEndpoint(endpoint);
   if (typeof collection !== "string" || !collection.trim()) throw fail("invalid-href", "Selected collection href is required");
@@ -346,7 +388,7 @@ export async function putVtodo({
   if (auth) headers.Authorization = auth;
   if (mode === "create") headers["If-None-Match"] = "*";
   else headers["If-Match"] = etag;
-  return exchange(targetUrl.href, { method: "PUT", headers, body: calendarData }, async (response) => {
+  return exchange(targetUrl.href, { method: "PUT", headers, body: calendarData, signal }, async (response) => {
     if (response.status === 412) {
       await cancel(response);
       throw fail("conflict", "CalDAV precondition failed; re-read before retrying", { status: 412 });
@@ -362,24 +404,138 @@ export async function putVtodo({
   });
 }
 
-export async function readVtodoReport({ endpoint, collection, username, password, signal } = {}) {
+// W6 strict inventory: every response must describe a direct child resource
+// on the collection path, and only complete successful responses enter the map.
+// Unsupported objects (non-VTODO, malformed or unparseable calendar-data) stay
+// in `items` with their own href/ETag/data, status and skipped reason so a sync
+// caller can report them rather than mistaking them for absent objects.
+function inventoryTarget(collectionUrl, rawHref) {
+  if (typeof rawHref !== "string" || !rawHref.trim() || rawHref.includes("#")) {
+    throw fail("invalid-target", "Target must be a direct child of the selected collection");
+  }
+  const url = sameOrigin(collectionUrl, rawHref);
+  if (url.origin !== collectionUrl.origin || url.search) {
+    throw fail("invalid-target", "Target must be a direct child on the endpoint origin without a query");
+  }
+  if (!url.pathname.startsWith(collectionUrl.pathname)) {
+    throw fail("invalid-target", "Target must be a direct child of the selected collection");
+  }
+  const encodedSegment = url.pathname.slice(collectionUrl.pathname.length);
+  let segment;
+  try { segment = decodeURIComponent(encodedSegment); } catch { throw fail("invalid-target", "Target path is malformed"); }
+  if (!encodedSegment || !segment || segment === "." || segment === ".." || /[\\/]/.test(segment)
+    || /[\u0000-\u001f\u007f]/.test(segment)) {
+    throw fail("invalid-target", "Target must be a direct child of the selected collection");
+  }
+  return { url, segment };
+}
+
+function validateInventoryResponse(response) {
+  if (response.hrefCount !== 1) throw fail("malformed-xml", "DAV response must contain exactly one href");
+  if (response.statusCount > 1) throw fail("invalid-response-status", "DAV response has multiple status elements");
+  if (response.malformedLeaf) throw fail("malformed-xml", "DAV response has malformed leaf element content");
+  for (const propstat of response.propstats) {
+    if (propstat.statusCount > 1) throw fail("invalid-response-status", "DAV propstat has multiple status elements");
+    if (propstat.propCount > 1) throw fail("malformed-xml", "DAV propstat has multiple prop elements");
+  }
+}
+
+function validateInventoryProperties(response) {
+  for (const [property, count] of response.propertyCounts) {
+    if (count > 1) throw fail("duplicate-property", `DAV response repeats ${property}`);
+  }
+}
+
+function inventoryStatus(response) {
+  const statuses = [];
+  if (response.status) statuses.push(response.status);
+  for (const propstat of response.propstats) statuses.push(propstat.status);
+  if (!statuses.length) throw fail("invalid-response-status", "DAV response is missing a status");
+  for (const status of statuses) {
+    if (!status || status.code === null) {
+      throw fail("invalid-response-status", "DAV response has a malformed status");
+    }
+    if (status.code < 200 || status.code >= 300) {
+      throw fail("invalid-response-status", `DAV response status is not successful (${status.code})`, { status: status.code });
+    }
+  }
+  for (const propstat of response.propstats) {
+    if (!propstat.hasProp) throw fail("invalid-response-status", "DAV propstat is missing its prop element");
+  }
+  return response.status?.code ?? response.propstats[0].status.code;
+}
+
+export async function readVtodoReport({ endpoint, collection, username, password, signal, mode } = {}) {
+  if (mode !== undefined && mode !== "preview" && mode !== "inventory") {
+    throw fail("invalid-mode", "Mode must be preview or inventory");
+  }
+  const inventory = mode === "inventory";
   const endpointUrl = validateEndpoint(endpoint);
   if (typeof collection !== "string" || !collection.trim()) throw fail("invalid-href", "Selected collection href is required");
   const collectionUrl = sameOrigin(endpointUrl, collection);
+  if (inventory && (collectionUrl.search || !collectionUrl.pathname.endsWith("/"))) {
+    throw fail("invalid-href", "Selected collection href must be a collection path without a query");
+  }
   const xml = await request(collectionUrl.href, "REPORT", "1", REPORT_BODY, authHeader(username, password), signal);
   const items = [];
+  const hrefCounts = new Map();
   for (const response of parseMultistatus(xml)) {
     if (!response.href) throw fail("malformed-xml", "DAV response is missing an href");
-    const url = sameOrigin(collectionUrl, response.href);
+    if (inventory) validateInventoryResponse(response);
+    const target = inventory ? inventoryTarget(collectionUrl, response.href) : null;
+    const url = target ? target.url : sameOrigin(collectionUrl, response.href);
+    const href = pathOf(url);
+    if (inventory) {
+      const count = (hrefCounts.get(target.segment) ?? 0) + 1;
+      hrefCounts.set(target.segment, count);
+      if (count > 1) throw fail("duplicate-href", `DAV response repeats href ${href}`);
+      const status = inventoryStatus(response);
+      validateInventoryProperties(response);
+      const etag = response.props.etag;
+      if (!isStrongEtag(etag)) {
+        throw fail("invalid-etag", `Inventory response for ${href} lacks a strong quoted ETag`);
+      }
+      const calendarData = response.props.calendarData;
+      if (typeof calendarData !== "string" || !calendarData.trim()) {
+        throw fail("missing-calendar-data", `Inventory response for ${href} lacks complete calendar-data`);
+      }
+      const parsed = parsePreview(calendarData);
+      items.push({
+        href, url: url.href, status, etag, calendarData,
+        preview: parsed.preview, skipped: parsed.skipped,
+        supported: parsed.preview !== null,
+      });
+      continue;
+    }
     const calendarData = response.props.calendarData;
     const parsed = typeof calendarData === "string"
       ? parsePreview(calendarData) : { preview: null, skipped: "missing-calendar-data" };
     items.push({
-      href: pathOf(url), url: url.href, etag: response.props.etag, calendarData,
+      href, url: url.href, etag: response.props.etag, calendarData,
       preview: parsed.preview, skipped: parsed.skipped,
     });
   }
-  const hrefCounts = new Map();
+  if (inventory) {
+    const uidCounts = new Map();
+    for (const item of items) {
+      if (item.preview) uidCounts.set(item.preview.uid, (uidCounts.get(item.preview.uid) ?? 0) + 1);
+    }
+    for (const item of items) {
+      if (item.preview && uidCounts.get(item.preview.uid) > 1) {
+        throw fail("duplicate-uid", `DAV report repeats VTODO UID ${item.preview.uid}`);
+      }
+    }
+    // RFC 4918/4791 allow a normal empty multistatus for an empty calendar.
+    // No CalDAV REPORT proves absence: callers must not turn this empty list
+    // into a deletion or recreate objects known to be missing.
+    return {
+      collection: { href: pathOf(collectionUrl), url: collectionUrl.href },
+      items,
+      skippedCount: items.filter((item) => item.skipped !== null).length,
+      strict: true,
+      empty: items.length === 0,
+    };
+  }
   for (const item of items) hrefCounts.set(item.href, (hrefCounts.get(item.href) ?? 0) + 1);
   for (const item of items) {
     if (hrefCounts.get(item.href) > 1) Object.assign(item, { preview: null, skipped: "duplicate-href" });

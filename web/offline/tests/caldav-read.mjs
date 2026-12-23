@@ -26,7 +26,8 @@ const AUTH_VALUE = `Basic ${Buffer.from(`${USER}:${PASSWORD}`).toString("base64"
 
 const esc = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const ms = (body) => `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">${body}</D:multistatus>`;
-const ok = (prop) => `<D:propstat><D:prop>${prop}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>`;
+const propstat = (prop, status = "200 OK") => `<D:propstat><D:prop>${prop}</D:prop><D:status>HTTP/1.1 ${status}</D:status></D:propstat>`;
+const ok = (prop) => propstat(prop);
 const row = (href, etag, data, status = "200 OK") => `<D:response><D:href>${esc(href)}</D:href><D:propstat><D:prop>`
   + `${etag === null ? "" : `<D:getetag>${esc(etag)}</D:getetag>`}`
   + `${data === null ? "" : `<C:calendar-data>${esc(data)}</C:calendar-data>`}</D:prop><D:status>HTTP/1.1 ${status}</D:status></D:propstat></D:response>`;
@@ -67,6 +68,122 @@ const reportXml = ms([
   row("/local/home/tasks/notcalendar.ics", "\"e6\"", "BEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\n"),
 ].join(""));
 
+const strictReportXml = ms([
+  row("/local/home/strict/a.ics", "\"strict-a\"", todo("strict-uid-1", ["SUMMARY:Strict task", "STATUS:NEEDS-ACTION"])),
+  `<D:response><D:href>relative.ics</D:href>${ok(
+    `<D:getetag>"strict-rel"</D:getetag><C:calendar-data>${esc(todo("strict-uid-2", ["SUMMARY:Relative child"]))}</C:calendar-data>`,
+  )}</D:response>`,
+  row("/local/home/strict/encoded%2Eics", "\"strict-encoded\"", todo("strict-uid-3", ["SUMMARY:Encoded child"])),
+  row("/local/home/strict/event.ics", "\"strict-event\"", eventIcs),
+  row("/local/home/strict/broken.ics", "\"strict-broken\"", "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:a\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+  row("/local/home/strict/missing-uid.ics", "\"strict-missing-uid\"", todo("", ["SUMMARY:No uid"])),
+].join(""));
+
+const strictRejectReports = {
+  "/local/home/strict-nested/": ms(row("/local/home/strict-nested/sub/a.ics", "\"e\"", todo("nested"))),
+  "/local/home/strict-self/": ms(row("/local/home/strict-self/", "\"e\"", todo("self"))),
+  "/local/home/strict-query/": ms(row("/local/home/strict-query/a.ics?x=1", "\"e\"", todo("query"))),
+  "/local/home/strict-dup-href/": ms(
+    row("a.ics", "\"e1\"", todo("one"))
+    + row("/local/home/strict-dup-href/a.ics", "\"e2\"", todo("two")),
+  ),
+  "/local/home/strict-dup-uid/": ms(
+    row("/local/home/strict-dup-uid/a.ics", "\"e1\"", todo("same-uid"))
+    + row("/local/home/strict-dup-uid/b.ics", "\"e2\"", todo("same-uid")),
+  ),
+  "/local/home/strict-weak-etag/": ms(row("/local/home/strict-weak-etag/a.ics", "W/\"weak\"", todo("weak"))),
+  "/local/home/strict-noetag/": ms(row("/local/home/strict-noetag/a.ics", null, todo("noetag"))),
+  "/local/home/strict-404/": ms(row("/local/home/strict-404/a.ics", "\"e\"", todo("gone"), "404 Not Found")),
+  "/local/home/strict-resp404/": ms(
+    "<D:response><D:href>/local/home/strict-resp404/a.ics</D:href>"
+    + "<D:status>HTTP/1.1 404 Not Found</D:status></D:response>",
+  ),
+  "/local/home/strict-nostatus/": ms(
+    "<D:response><D:href>/local/home/strict-nostatus/a.ics</D:href><D:propstat><D:prop>"
+    + "<D:getetag>\"e\"</D:getetag>"
+    + `<C:calendar-data>${esc(todo("nostatus"))}</C:calendar-data>`
+    + "</D:prop></D:propstat></D:response>",
+  ),
+  "/local/home/strict-badstatus/": ms(
+    "<D:response><D:href>/local/home/strict-badstatus/a.ics</D:href><D:propstat><D:prop>"
+    + "<D:getetag>\"e\"</D:getetag>"
+    + `<C:calendar-data>${esc(todo("badstatus"))}</C:calendar-data>`
+    + "</D:prop><D:status>garbage</D:status></D:propstat></D:response>",
+  ),
+  "/local/home/strict-nodata/": ms(row("/local/home/strict-nodata/a.ics", "\"e\"", null)),
+  "/local/home/strict-emptydata/": ms(row("/local/home/strict-emptydata/a.ics", "\"e\"", "")),
+  "/local/home/strict-nohref/": ms(
+    `<D:response>${ok(`<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("nohref"))}</C:calendar-data>`)}</D:response>`,
+  ),
+  "/local/home/strict-href-alias/": ms(
+    row("/local/home/strict-href-alias/a.ics", "\"e1\"", todo("alias-one"))
+    + row("/local/home/strict-href-alias/a%2Eics", "\"e2\"", todo("alias-two")),
+  ),
+  "/local/home/strict-duphref-element/": ms(
+    "<D:response><D:href>/local/home/strict-duphref-element/a.ics</D:href>"
+    + "<D:href>/local/home/strict-duphref-element/b.ics</D:href>"
+    + `${ok(`<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("duphref"))}</C:calendar-data>`)}</D:response>`,
+  ),
+  "/local/home/strict-dupstatus-response/": ms(
+    "<D:response><D:href>/local/home/strict-dupstatus-response/a.ics</D:href>"
+    + "<D:status>HTTP/1.1 200 OK</D:status><D:status>HTTP/1.1 200 OK</D:status>"
+    + `${ok(`<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("dupstatus"))}</C:calendar-data>`)}</D:response>`,
+  ),
+  "/local/home/strict-dupstatus-propstat/": ms(
+    "<D:response><D:href>/local/home/strict-dupstatus-propstat/a.ics</D:href><D:propstat><D:prop>"
+    + `<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("dupstatusprop"))}</C:calendar-data>`
+    + "</D:prop><D:status>HTTP/1.1 200 OK</D:status><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+  ),
+  "/local/home/strict-dupprop/": ms(
+    "<D:response><D:href>/local/home/strict-dupprop/a.ics</D:href><D:propstat>"
+    + `<D:prop><D:getetag>"e"</D:getetag></D:prop>`
+    + `<D:prop><C:calendar-data>${esc(todo("dupprop"))}</C:calendar-data></D:prop>`
+    + "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+  ),
+  "/local/home/strict-dup-etag-same/": ms(
+    `<D:response><D:href>/local/home/strict-dup-etag-same/a.ics</D:href>${propstat(
+      `<D:getetag>"e1"</D:getetag><D:getetag>"e2"</D:getetag><C:calendar-data>${esc(todo("dup-etag-same"))}</C:calendar-data>`,
+    )}</D:response>`,
+  ),
+  "/local/home/strict-dup-etag-cross/": ms(
+    "<D:response><D:href>/local/home/strict-dup-etag-cross/a.ics</D:href>"
+    + `${propstat(`<D:getetag>"e1"</D:getetag>`)}`
+    + `${propstat(`<D:getetag>"e2"</D:getetag><C:calendar-data>${esc(todo("dup-etag-cross"))}</C:calendar-data>`)}`
+    + "</D:response>",
+  ),
+  "/local/home/strict-dup-data-same/": ms(
+    `<D:response><D:href>/local/home/strict-dup-data-same/a.ics</D:href>${propstat(
+      `<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("dup-data-one"))}</C:calendar-data>`
+      + `<C:calendar-data>${esc(todo("dup-data-two"))}</C:calendar-data>`,
+    )}</D:response>`,
+  ),
+  "/local/home/strict-dup-data-cross/": ms(
+    "<D:response><D:href>/local/home/strict-dup-data-cross/a.ics</D:href>"
+    + `${propstat(`<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("dup-data-cross-one"))}</C:calendar-data>`)}`
+    + `${propstat(`<C:calendar-data>${esc(todo("dup-data-cross-two"))}</C:calendar-data>`)}`
+    + "</D:response>",
+  ),
+  "/local/home/strict-leaf-href/": ms(
+    "<D:response><D:href>/local/home/strict-leaf-href/a.ics<D:foo/></D:href>"
+    + `${ok(`<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("leaf-href"))}</C:calendar-data>`)}</D:response>`,
+  ),
+  "/local/home/strict-leaf-status/": ms(
+    "<D:response><D:href>/local/home/strict-leaf-status/a.ics</D:href><D:propstat><D:prop>"
+    + `<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("leaf-status"))}</C:calendar-data>`
+    + "</D:prop><D:status>HTTP/1.1 200 OK<D:foo/></D:status></D:propstat></D:response>",
+  ),
+  "/local/home/strict-leaf-etag/": ms(
+    `<D:response><D:href>/local/home/strict-leaf-etag/a.ics</D:href>${ok(
+      `<D:getetag>"e"<D:foo/></D:getetag><C:calendar-data>${esc(todo("leaf-etag"))}</C:calendar-data>`,
+    )}</D:response>`,
+  ),
+  "/local/home/strict-leaf-data/": ms(
+    `<D:response><D:href>/local/home/strict-leaf-data/a.ics</D:href>${ok(
+      `<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("leaf-data"))}<D:foo/></C:calendar-data>`,
+    )}</D:response>`,
+  ),
+};
+
 async function startAppServer() {
   const requests = [];
   const localLog = [];
@@ -102,6 +219,8 @@ async function startAppServer() {
       return sendXml(res, propfindHome([{ href: pathname, name: "Unrestricted" }]));
     }
     if (pathname === "/local/home/tasks/") return sendXml(res, reportXml);
+    if (pathname === "/local/home/strict/") return sendXml(res, strictReportXml);
+    if (strictRejectReports[pathname]) return sendXml(res, strictRejectReports[pathname]);
     if (pathname === "/local/home/empty/") return sendXml(res, ms(""));
     if (pathname === "/local/home/crossitem/") return sendXml(res, ms(row("https://evil.invalid/x.ics", "\"e\"", todo("x"))));
     if (pathname === "/local/badxml/") return sendXml(res, "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response>");
@@ -190,6 +309,123 @@ async function testLocal(page, origin, localLog) {
   const empty = await moduleCall(page, "readVtodoReport", { endpoint: `${origin}/local/root/`, collection: "/local/home/empty/" });
   assert.equal(empty.ok, true);
   assert.deepEqual([empty.result.items.length, empty.result.skippedCount], [0, 0]);
+  assert.equal(empty.result.strict, undefined);
+
+  localLog.length = 0;
+  const strict = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/strict/", mode: "inventory",
+  });
+  assert.equal(strict.ok, true, JSON.stringify(strict));
+  assert.deepEqual([strict.result.strict, strict.result.empty, strict.result.collection.href,
+    strict.result.items.length, strict.result.skippedCount], [true, false, "/local/home/strict/", 6, 3]);
+  const strictByHref = Object.fromEntries(strict.result.items.map((item) => [item.href, item]));
+  const strictTodo = strictByHref["/local/home/strict/a.ics"];
+  assert.deepEqual([strictTodo.status, strictTodo.etag, strictTodo.calendarData, strictTodo.supported,
+    strictTodo.preview], [200, "\"strict-a\"", todo("strict-uid-1", ["SUMMARY:Strict task", "STATUS:NEEDS-ACTION"]).replace(/\r\n/g, "\n"),
+    true, { uid: "strict-uid-1", summary: "Strict task", description: null, status: "NEEDS-ACTION" }]);
+  const strictRelative = strictByHref["/local/home/strict/relative.ics"];
+  assert.deepEqual([strictRelative.status, strictRelative.etag, strictRelative.supported, strictRelative.preview.uid],
+    [200, "\"strict-rel\"", true, "strict-uid-2"]);
+  const strictEncoded = strictByHref["/local/home/strict/encoded%2Eics"];
+  assert.deepEqual([strictEncoded.href, strictEncoded.url, strictEncoded.status, strictEncoded.supported,
+    strictEncoded.preview.uid], ["/local/home/strict/encoded%2Eics", `${origin}/local/home/strict/encoded%2Eics`,
+    200, true, "strict-uid-3"]);
+  assert.equal(strictByHref["/local/home/strict/encoded.ics"], undefined);
+  for (const [href, skipped] of [["event.ics", "no-vtodo"], ["broken.ics", "malformed-ics"], ["missing-uid.ics", "missing-uid"]]) {
+    const item = strictByHref[`/local/home/strict/${href}`];
+    assert.ok(item, href);
+    assert.deepEqual([item.status, item.supported, item.skipped, item.preview], [200, false, skipped, null]);
+    assert.equal(typeof item.calendarData, "string");
+    assert.ok(item.calendarData.length > 0);
+    assert.match(item.etag, /^"[^"]+"$/);
+  }
+  assert.match(strictByHref["/local/home/strict/event.ics"].calendarData, /BEGIN:VEVENT/);
+  assert.deepEqual(localLog.map((item) => [item.method, item.path, item.depth]),
+    [["REPORT", "/local/home/strict/", "1"]]);
+
+  const strictEmpty = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/empty/", mode: "inventory",
+  });
+  assert.equal(strictEmpty.ok, true, JSON.stringify(strictEmpty));
+  assert.deepEqual([strictEmpty.result.strict, strictEmpty.result.empty, strictEmpty.result.items.length,
+    strictEmpty.result.skippedCount], [true, true, 0, 0]);
+
+  const previewCompat = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/strict/", mode: "preview",
+  });
+  assert.equal(previewCompat.ok, true, JSON.stringify(previewCompat));
+  assert.deepEqual([previewCompat.result.strict, previewCompat.result.items.length, previewCompat.result.skippedCount],
+    [undefined, 6, 3]);
+  const previewLastWins = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/strict-dup-etag-same/", mode: "preview",
+  });
+  assert.equal(previewLastWins.ok, true, JSON.stringify(previewLastWins));
+  assert.equal(previewLastWins.result.items[0].etag, "\"e2\"");
+  const previewFirstPropstat = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/strict-dup-etag-cross/", mode: "preview",
+  });
+  assert.equal(previewFirstPropstat.ok, true, JSON.stringify(previewFirstPropstat));
+  assert.equal(previewFirstPropstat.result.items[0].etag, "\"e1\"");
+
+  const strictRejects = [
+    ["/local/home/tasks/", "invalid-response-status"],
+    ["/local/home/strict-nested/", "invalid-target"],
+    ["/local/home/strict-self/", "invalid-target"],
+    ["/local/home/strict-query/", "invalid-target"],
+    ["/local/home/strict-dup-href/", "duplicate-href"],
+    ["/local/home/strict-dup-uid/", "duplicate-uid"],
+    ["/local/home/strict-weak-etag/", "invalid-etag"],
+    ["/local/home/strict-noetag/", "invalid-etag"],
+    ["/local/home/strict-404/", "invalid-response-status"],
+    ["/local/home/strict-resp404/", "invalid-response-status"],
+    ["/local/home/strict-nostatus/", "invalid-response-status"],
+    ["/local/home/strict-badstatus/", "invalid-response-status"],
+    ["/local/home/strict-nodata/", "missing-calendar-data"],
+    ["/local/home/strict-emptydata/", "missing-calendar-data"],
+    ["/local/home/strict-nohref/", "malformed-xml"],
+    ["/local/home/strict-href-alias/", "duplicate-href"],
+    ["/local/home/strict-duphref-element/", "malformed-xml"],
+    ["/local/home/strict-dupstatus-response/", "invalid-response-status"],
+    ["/local/home/strict-dupstatus-propstat/", "invalid-response-status"],
+    ["/local/home/strict-dupprop/", "malformed-xml"],
+    ["/local/home/strict-dup-etag-same/", "duplicate-property"],
+    ["/local/home/strict-dup-etag-cross/", "duplicate-property"],
+    ["/local/home/strict-dup-data-same/", "duplicate-property"],
+    ["/local/home/strict-dup-data-cross/", "duplicate-property"],
+    ["/local/home/strict-leaf-href/", "malformed-xml"],
+    ["/local/home/strict-leaf-status/", "malformed-xml"],
+    ["/local/home/strict-leaf-etag/", "malformed-xml"],
+    ["/local/home/strict-leaf-data/", "malformed-xml"],
+    ["/local/home/crossitem/", "invalid-href"],
+    ["/local/badxml/", "malformed-xml"],
+  ];
+  for (const [collection, code] of strictRejects) {
+    expectError(await moduleCall(page, "readVtodoReport", {
+      endpoint: `${origin}/local/root/`, collection, mode: "inventory",
+    }), code);
+  }
+  expectError(await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/strict/", mode: "bogus",
+  }), "invalid-mode");
+
+  localLog.length = 0;
+  const abortedPut = await page.evaluate(async (origin) => {
+    const mod = await import("/offline/caldav.mjs");
+    const controller = new AbortController();
+    controller.abort();
+    try {
+      await mod.putVtodo({
+        endpoint: `${origin}/local/root/`, collection: "/local/home/tasks/", href: "/local/home/tasks/aborted.ics",
+        mode: "create", signal: controller.signal,
+        calendarData: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:aborted\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+      });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: { code: error?.code ?? null } };
+    }
+  }, origin);
+  expectError(abortedPut, "aborted");
+  assert.equal(localLog.length, 0);
 
   expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/badxml/` }), "malformed-xml");
   expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/unauthorized/`, username: "a", password: "b" }), "unauthorized", { status: 401 });
@@ -289,6 +525,7 @@ const mkcalendar = (name, comp) => `<?xml version="1.0"?><C:mkcalendar xmlns:D="
 async function testReal(page, context, app, exact, noCors) {
   const tasks = `${exact.seedOrigin}/probe/tasks/`;
   assert.equal((await seed(tasks, "MKCALENDAR", mkcalendar("Tasks", "VTODO"), { "Content-Type": XML_TYPE })).status, 201);
+  assert.equal((await seed(`${exact.seedOrigin}/probe/empty/`, "MKCALENDAR", mkcalendar("Empty", "VTODO"), { "Content-Type": XML_TYPE })).status, 201);
   assert.equal((await seed(`${exact.seedOrigin}/probe/events/`, "MKCALENDAR", mkcalendar("Events", "VEVENT"), { "Content-Type": XML_TYPE })).status, 201);
   const fixtures = {
     "task-1.ics": { uid: "lists-task-1", summary: "Buy milk", status: "NEEDS-ACTION", description: "Synthetic unsigned fixture" },
@@ -315,9 +552,11 @@ async function testReal(page, context, app, exact, noCors) {
   const discovery = await moduleCall(page, "discoverCaldav", { endpoint: `${exact.origin}/`, username: USER, password: PASSWORD });
   assert.equal(discovery.ok, true, JSON.stringify(discovery));
   assert.deepEqual([discovery.result.principalHref, discovery.result.homeHref], ["/probe/", "/probe/"]);
-  assert.deepEqual(discovery.result.vtodoCollections.map((item) => item.href), ["/probe/tasks/"]);
+  assert.deepEqual(discovery.result.vtodoCollections.map((item) => item.href).sort(),
+    ["/probe/empty/", "/probe/tasks/"]);
   assert.deepEqual(discovery.result.collections.find((item) => item.href === "/probe/events/").components, ["VEVENT"]);
-  const selected = discovery.result.vtodoCollections[0];
+  const selected = discovery.result.vtodoCollections.find((item) => item.href === "/probe/tasks/");
+  assert.ok(selected);
   assert.equal(selected.displayName, "Tasks");
   const report = await moduleCall(page, "readVtodoReport", {
     endpoint: `${exact.origin}/`, collection: selected.href, username: USER, password: PASSWORD,
@@ -330,7 +569,25 @@ async function testReal(page, context, app, exact, noCors) {
     assert.match(item.calendarData, /BEGIN:VTODO/);
     assert.deepEqual(item.preview, { uid: fixture.uid, summary: fixture.summary, description: fixture.description, status: fixture.status });
   }
-  const serialized = JSON.stringify(report.result);
+  const inventory = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${exact.origin}/`, collection: selected.href, username: USER, password: PASSWORD, mode: "inventory",
+  });
+  assert.equal(inventory.ok, true, JSON.stringify(inventory));
+  assert.deepEqual([inventory.result.strict, inventory.result.empty, inventory.result.items.length,
+    inventory.result.skippedCount], [true, false, 2, 0]);
+  for (const item of inventory.result.items) {
+    const fixture = fixtures[item.href.split("/").pop()];
+    assert.deepEqual([item.status, item.etag, item.supported], [200, fixture.etag, true]);
+    assert.match(item.calendarData, /BEGIN:VTODO/);
+    assert.deepEqual(item.preview, { uid: fixture.uid, summary: fixture.summary, description: fixture.description, status: fixture.status });
+  }
+  const emptyInventory = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${exact.origin}/`, collection: "/probe/empty/", username: USER, password: PASSWORD, mode: "inventory",
+  });
+  assert.equal(emptyInventory.ok, true, JSON.stringify(emptyInventory));
+  assert.deepEqual([emptyInventory.result.strict, emptyInventory.result.empty,
+    emptyInventory.result.items.length, emptyInventory.result.skippedCount], [true, true, 0, 0]);
+  const serialized = JSON.stringify([report.result, inventory.result, emptyInventory.result]);
   assert.equal(serialized.includes(PASSWORD) || serialized.includes(AUTH_VALUE.slice(6)), false);
   assert.deepEqual(await snapshotPage(page), pageBefore);
   assert.deepEqual(await context.cookies(), []);
@@ -339,6 +596,7 @@ async function testReal(page, context, app, exact, noCors) {
   const traffic = parseLog(exact.log().slice(logStart));
   assert.equal(traffic.requests.some((item) => ["PUT", "GET", "DELETE", "MKCALENDAR", "MKCOL"].includes(item.method)), false);
   assert.ok(traffic.requests.some((item) => item.method === "REPORT" && item.path === "/probe/tasks/"));
+  assert.ok(traffic.requests.some((item) => item.method === "REPORT" && item.path === "/probe/empty/"));
   assert.ok(traffic.responses.every((item) => (item.method === "OPTIONS" ? item.status === 200 : item.status === 207)));
 
   const wrongStart = exact.log().length;
