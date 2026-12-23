@@ -123,26 +123,42 @@ checked-in oracle.
   preflight) — no log/snap listing or file read.
 - **Listings are read-only and path-confined.** Depth-1 `PROPFIND` is issued
   for `lists/log/`, `lists/snap/`, `lists/v1/log/` and `lists/v1/snap/`.
-  Missing directories (`404`) are treated as empty. Listing hrefs must remain on
-  the endpoint origin, inside the requested collection, as direct children with
-  no traversal/control characters. All derived URLs stay under the user-chosen
+  Missing directories (`404`) are treated as empty. Every `207` response must
+  contain a successful collection response for the requested href with a
+  `DAV:collection` resourcetype; a missing response, empty/incompatible
+  resourcetype, or collection-level `401`/`403` fails (`invalid-listing`,
+  `unauthorized` or `forbidden`). Listing hrefs must remain on the endpoint
+  origin, inside the requested collection, as direct children with no
+  traversal/control characters. All derived URLs stay under the user-chosen
   endpoint path prefix. Redirects are blocked with `redirect: "error"`.
 - **Legacy journals fail closed.** If `lists/v1/log/` or `lists/v1/snap/`
   contains any recognized journal entry (`<device>-<10 digits>.jsonl` or
   `.snap`), the module fails with `migration-needed` without fetching legacy
-  bytes, skipping the files or merging stale legacy state. The current vault is
-  never read from `lists/v1/`.
+  bytes, skipping the files or merging stale legacy state. A legacy collection
+  listing that answers `207` with a collection-level `403` also fails instead of
+  looking empty. The current vault is never read from `lists/v1/`.
 - **Snapshot and tail merge.** For each device, the latest snapshot is fetched
-  as gzip and decoded, then contiguous log files from the resulting cursor are
-  fetched in increasing sequence order. Missing intermediate files fail with
-  `gap`; registers merge by maximum canonical HLC stamp per
-  `(kind, id, field)`. Batch headers must have `v` in `1..2` (matching Rust
-  `core/src/sync/mod.rs::decode`, which accepts `v <= FORMAT = 2`), matching
-  `device`/`seq`, exact `count`, strict LF lines, valid UTF-8, canonical HLC
-  stamps and valid register keys; failures are `corrupt-batch` or
-  `unsupported-batch`. A partial merge is never returned as complete. Batch
-  `v=1` decoding compatibility is kept only because that Rust `decode` accepts
-  it; there is no format-1 vault support claim.
+  and decoded, then contiguous log files from the resulting cursor are fetched
+  in increasing sequence order. Missing intermediate files fail with `gap`;
+  registers merge by maximum canonical HLC stamp per `(kind, id, field)`. A
+  snapshot's own `covers[device]` entry cannot advance its cursor past its
+  filename/header `seq`: the reader ignores that self entry and sets the cursor
+  from `seq`, matching Rust pull. A plain (uncompressed) snapshot is accepted
+  only when its header is `v=1` (S46 format-1 snapshot remaining in a format-2
+  vault); a plain `v=2` snapshot fails `corrupt-batch`, while gzip snapshots
+  still require a complete valid gzip stream. Batch headers must have `v` in
+  `1..2` (matching Rust `core/src/sync/mod.rs::decode`, which accepts
+  `v <= FORMAT = 2`), matching `device`/`seq`, exact `count`, strict LF lines,
+  valid UTF-8, canonical HLC stamps and valid register keys; failures are
+  `corrupt-batch` or `unsupported-batch`. JSON headers/change lines are parsed
+  with a token scan that rejects duplicate keys before `JSON.parse` validates the document,
+  so conflicting duplicate `count` (or any other duplicate key) never advances
+  state. Rust serde rejects duplicate fields on struct headers/changes; for
+  nested `v` objects `serde_json::Value` can accept last-wins duplicates, so
+  this preview explicitly adds fail-closed rejection of duplicate keys
+  everywhere in batch JSON. A partial merge is never returned as complete.
+  Batch `v=1` decoding compatibility is kept only because that Rust `decode`
+  accepts it; there is no format-1 vault support claim.
 - **No writes.** The module sends only `GET`, `PROPFIND` (with `Depth: 1` and a
   fixed XML body) and browser-generated `OPTIONS` preflights. It never sends
   `PUT`, `MKCOL`, `MOVE`, `DELETE`, `PROPPATCH` or `LOCK`, and uses no storage,
@@ -189,8 +205,12 @@ the client and observed from Chromium.
 | Credentials | Ephemeral Basic credentials succeeded; omission got `unauthorized` (401) with no local persistence or storage API used. |
 | Encrypted / unsupported vaults | Format `4` failed with `encrypted-vault`; formats `3` and `1` failed with `unsupported-vault`. Server logs contained only `GET /<case>/lists/vault.json` (plus its preflight `OPTIONS`) and zero `PROPFIND` or log/snap reads: no reads past the vault. |
 | Legacy nonempty journals | Hosted fixture cases with a native tail copied under `lists/v1/log/` or a native snapshot copied under `lists/v1/snap/` failed with `migration-needed`; no `GET` under `/v1/` occurred and no partial state was returned. |
+| Snapshot self-cover clamp | A disposable gzip snapshot copy with `covers[device]` changed from `1` to `2` still read tail `#2` and matched all 159 oracle registers. |
+| Plain v1 snapshot compatibility | A disposable decompression of snapshot `#1` with header changed to `v=1` (same bytes as the Rust S46 conversion, vault still format 2) succeeded and matched all 159 oracle registers. A plain snapshot leaving `v=2` failed `corrupt-batch`. |
+| Duplicate JSON keys vs string content | A tail header with conflicting duplicate `"count":14,"count":15` failed `corrupt-batch`; a valid change value containing the escaped string `Look "count":14,"count":15 ok` was accepted and preserved. |
+| Malformed 207 listing controls | A separate test-only local HTTP fixture (same vault payload, exact-origin CORS) returned `207` listings with (a) empty resourcetype on `lists/log/`, (b) no collection response on `lists/v1/log/`, and (c) collection-level `403` on `lists/v1/snap/`; each failed (`invalid-listing` or `forbidden`) after only the `vault.json` GET, with no journal file read. WsgiDAV happy path still passed. |
 | Gap | Renaming tail `#2` to `#3` (with matching header seq) failed with `gap`; no partial result was returned. |
-| Corrupt/unsupported batches | Corrupt snapshot gzip, wrong header count, missing final LF, invalid UTF-8, non-canonical HLC, header version `3`, device mismatch and seq mismatch all failed closed (`corrupt-batch` or `unsupported-batch`) without returning partial registers. |
+| Corrupt/unsupported batches | Corrupt snapshot gzip, plain v2 snapshot, duplicate header count, wrong header count, missing final LF, invalid UTF-8, non-canonical HLC, header version `3`, device mismatch and seq mismatch all failed closed (`corrupt-batch` or `unsupported-batch`) without returning partial registers. |
 
 ## Limits of this experiment
 
@@ -206,7 +226,13 @@ the client and observed from Chromium.
 - Path confinement is enforced for listing hrefs (same origin, same collection,
   direct child, no traversal/control characters) and redirects use
   `redirect: "error"`, but the WsgiDAV test server did not emit a malicious href
-  or redirect to adversarially exercise those branches.
+  or redirect to adversarially exercise those branches. Malformed `207` listing
+  responses are exercised by the separate small Node HTTP fixture control, not
+  by WsgiDAV itself; the WsgiDAV happy path remains the real-server verdict.
+- Duplicate JSON key rejection is intentionally stricter than Rust
+  `serde_json::Value` for nested change values (Rust can accept last-wins there);
+  the preview fails closed on every duplicate key in batch JSON. Rust struct
+  deserialization already rejects duplicate header/change fields.
 - The module returns the raw register `Map` plus applied-file/cursor metadata;
   it does not implement a UI, edits, uploads, attachment content download,
   CalDAV, service-worker persistence, encryption/decryption, key derivation or

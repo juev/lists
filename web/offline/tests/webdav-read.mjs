@@ -10,6 +10,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..");
@@ -217,6 +218,73 @@ function editText(file, change) {
   assert.notEqual(after, before, `mutation did not change ${file}`);
   fs.writeFileSync(file, after);
 }
+function snapshotText(lists) {
+  return zlib.gunzipSync(fs.readFileSync(snapPath(lists))).toString("utf8");
+}
+function rewriteSnapshot(lists, change, compress) {
+  const before = snapshotText(lists);
+  const after = change(before);
+  assert.notEqual(after, before, "snapshot mutation did not change snapshot");
+  const bytes = Buffer.from(after, "utf8");
+  fs.writeFileSync(snapPath(lists), compress ? zlib.gzipSync(bytes) : bytes);
+}
+function plainSnapshot(lists, version) {
+  const before = snapshotText(lists);
+  const after = version === 1 ? before.replace('{"v":2,', '{"v":1,') : before;
+  if (version === 1) assert.notEqual(after, before);
+  fs.writeFileSync(snapPath(lists), after, "utf8");
+}
+function startListingFixture({ root, origin, overrides }) {
+  const requests = [];
+  const davXml = (body) => `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${body}</D:multistatus>`;
+  const okCollection = (href, resourcetype = "<D:collection/>") => `<D:response><D:href>${href}</D:href>`
+    + `<D:propstat><D:prop><D:resourcetype>${resourcetype}</D:resourcetype></D:prop>`
+    + "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url || "/", "http://localhost").pathname;
+    requests.push({ method: req.method, path: pathname });
+    const cors = {
+      "Access-Control-Allow-Origin": origin, Vary: "Origin", "Access-Control-Expose-Headers": "DAV, ETag",
+    };
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        ...cors, "Access-Control-Allow-Methods": "GET, PROPFIND, OPTIONS",
+        "Access-Control-Allow-Headers": "Depth, Content-Type, Authorization",
+      }).end();
+      return;
+    }
+    if (req.method === "PROPFIND") {
+      if (overrides[pathname] !== undefined) {
+        res.writeHead(207, { ...cors, "Content-Type": "application/xml; charset=utf-8" }).end(overrides[pathname]);
+        return;
+      }
+      const dir = path.join(root, pathname.replace(/^\/fixture\//, ""));
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+        res.writeHead(404, { ...cors, "Content-Type": "text/plain" }).end("missing\n");
+        return;
+      }
+      const prefix = pathname.endsWith("/") ? pathname : `${pathname}/`;
+      const children = fs.readdirSync(dir).sort().map((name) =>
+        `<D:response><D:href>${prefix}${encodeURIComponent(name)}</D:href><D:propstat><D:prop>`
+        + "<D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>").join("");
+      res.writeHead(207, { ...cors, "Content-Type": "application/xml; charset=utf-8" })
+        .end(davXml(okCollection(prefix) + children));
+      return;
+    }
+    if (req.method === "GET") {
+      const file = path.join(root, pathname.replace(/^\/fixture\//, ""));
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+        res.writeHead(404, cors).end();
+        return;
+      }
+      const bytes = fs.readFileSync(file);
+      res.writeHead(200, { ...cors, "Content-Length": bytes.length }).end(bytes);
+      return;
+    }
+    res.writeHead(405, cors).end();
+  });
+  return listen(server).then((port) => ({ server, origin: `http://localhost:${port}`, requests }));
+}
 
 function assertPositiveAgainstOracle(result, oracleRows) {
   assert.deepEqual(result.vault, { format: 2, id: "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4", root: "lists" });
@@ -295,6 +363,27 @@ async function main() {
       fs.mkdirSync(dir, { recursive: true });
       fs.copyFileSync(snapPath(lists), path.join(dir, "1472e9d06223-0000000001.jsonl"));
     });
+    prepareScenario(scenarios, "snapshot-own-cover-ahead", (lists) => rewriteSnapshot(lists, (text) => {
+      const lines = text.split("\n");
+      const header = JSON.parse(lines[0]);
+      assert.equal(header.device, "1472e9d06223");
+      assert.equal(header.seq, 1);
+      header.covers = { ...(header.covers ?? {}), [header.device]: 2 };
+      lines[0] = JSON.stringify(header);
+      return lines.join("\n");
+    }, true));
+    prepareScenario(scenarios, "plain-v1-snapshot", (lists) => plainSnapshot(lists, 1));
+    prepareScenario(scenarios, "plain-v2-snapshot", (lists) => plainSnapshot(lists, 2));
+    prepareScenario(scenarios, "dup-header-count", (lists) => editText(tailPath(lists), (text) => text.replace('"count":15}', '"count":14,"count":15}')));
+    prepareScenario(scenarios, "string-count-text", (lists) => {
+      const file = tailPath(lists);
+      const lines = fs.readFileSync(file, "utf8").split("\n");
+      const change = JSON.parse(lines[1]);
+      assert.equal(change.f, "title");
+      change.v = 'Look "count":14,"count":15 ok';
+      lines[1] = JSON.stringify(change);
+      fs.writeFileSync(file, lines.join("\n"));
+    });
     const scenarioTrees = Object.fromEntries(fs.readdirSync(scenarios).map((name) => [name, hashTree(path.join(scenarios, name))]));
 
     const requestLog = path.join(tempDir, "requests.jsonl");
@@ -314,7 +403,7 @@ async function main() {
       const mod = await import("/offline/webdav-read.mjs");
       window.__readWebdav = mod.readWebdavVault;
     });
-    const call = async (name, credentials) => page.evaluate(async ({ endpoint, username, password }) => {
+    const callEndpoint = async (endpoint, credentials) => page.evaluate(async ({ endpoint, username, password }) => {
       try {
         const result = await window.__readWebdav({ endpoint, username, password });
         return {
@@ -327,7 +416,8 @@ async function main() {
       } catch (error) {
         return { ok: false, error: { name: error?.name, code: error?.code, message: error?.message } };
       }
-    }, { endpoint: `${dav.origin}/${name}/`, ...(credentials ?? {}) });
+    }, { endpoint, ...(credentials ?? {}) });
+    const call = (name, credentials) => callEndpoint(`${dav.origin}/${name}/`, credentials);
 
     const positive = await call("positive", { username: "probe", password: "dummy-secret-521" });
     assert.equal(positive.ok, true, JSON.stringify(positive.error));
@@ -365,12 +455,68 @@ async function main() {
     const noCred = await call("positive");
     assert.equal(noCred.ok, false);
     assert.equal(noCred.error.code, "unauthorized");
+    for (const name of ["snapshot-own-cover-ahead", "plain-v1-snapshot"]) {
+      const outcome = await call(name, { username: "probe", password: "dummy-secret-521" });
+      assert.equal(outcome.ok, true, `${name}: ${JSON.stringify(outcome.error)}`);
+      assertPositiveAgainstOracle(outcome.result, oracleRows);
+    }
+    const stringCount = await call("string-count-text", { username: "probe", password: "dummy-secret-521" });
+    assert.equal(stringCount.ok, true, JSON.stringify(stringCount.error));
+    assert.equal(stringCount.result.registers.length, 159);
+    assert.equal(stringCount.result.registers.find((row) =>
+      row.kind === "task" && row.id === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.field === "title").value,
+      'Look "count":14,"count":15 ok');
+    const listingControls = [
+      {
+        name: "listing-empty-resourcetype",
+        code: "invalid-listing",
+        overrides: {
+          "/fixture/lists/log/": '<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">'
+            + '<D:response><D:href>/fixture/lists/log/</D:href><D:propstat><D:prop><D:resourcetype/>'
+            + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>",
+        },
+      },
+      {
+        name: "listing-missing-collection-response",
+        code: "invalid-listing",
+        overrides: {
+          "/fixture/lists/v1/log/": '<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"></D:multistatus>',
+        },
+      },
+      {
+        name: "listing-legacy-collection-403",
+        code: "forbidden",
+        overrides: {
+          "/fixture/lists/v1/snap/": '<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">'
+            + '<D:response><D:href>/fixture/lists/v1/snap/</D:href><D:status>HTTP/1.1 403 Forbidden</D:status></D:response></D:multistatus>',
+        },
+      },
+    ];
+    for (const control of listingControls) {
+      const fixture = await startListingFixture({
+        root: path.join(scenarios, "positive"), origin: app.origin, overrides: control.overrides,
+      });
+      try {
+        const before = fixture.requests.length;
+        const outcome = await callEndpoint(`${fixture.origin}/fixture/`, { username: "probe", password: "dummy-secret-521" });
+        const requests = fixture.requests.slice(before);
+        assert.equal(outcome.ok, false, `${control.name} must fail closed`);
+        assert.equal(outcome.error.code, control.code, `${control.name}: ${JSON.stringify(outcome.error)}`);
+        assert.ok(requests.every((item) => ["GET", "PROPFIND", "OPTIONS"].includes(item.method)));
+        assert.deepEqual(requests.filter((item) => item.method === "GET").map((item) => item.path),
+          ["/fixture/lists/vault.json"], `${control.name} must stop before reading journal files`);
+      } finally {
+        await new Promise((resolve) => fixture.server.close(resolve));
+      }
+    }
     const negativeCases = [
       ["encrypted", "encrypted-vault"],
       ["unsupported", "unsupported-vault"],
       ["format1", "unsupported-vault"],
       ["gap", "gap"],
       ["corrupt-gzip", "corrupt-batch"],
+      ["plain-v2-snapshot", "corrupt-batch"],
+      ["dup-header-count", "corrupt-batch"],
       ["bad-count", "corrupt-batch"],
       ["bad-lf", "corrupt-batch"],
       ["bad-utf8", "corrupt-batch"],

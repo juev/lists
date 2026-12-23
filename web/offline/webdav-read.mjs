@@ -106,6 +106,32 @@ function decodeUtf8(bytes, code, message) {
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw fail(code, message); }
 }
+function parseJsonStrict(text, code) {
+  // JSON.parse validates syntax but discards duplicate keys, so scan string tokens before parsing.
+  const stack = [];
+  try {
+    for (const match of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]]/gs)) {
+      const token = match[0];
+      if (token === "{" || token === "[") {
+        if (stack.length === 64) throw fail(code, "JSON nesting is too deep");
+        stack.push(token === "{" ? new Set() : null);
+      } else if (token === "}" || token === "]") {
+        stack.pop();
+      } else if (stack.at(-1)) {
+        let end = match.index + token.length;
+        while (end < text.length && " \t\r\n".includes(text[end])) end++;
+        if (text[end] !== ":") continue;
+        const key = JSON.parse(token);
+        if (stack.at(-1).has(key)) throw fail(code, "Duplicate JSON key");
+        stack.at(-1).add(key);
+      }
+    }
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof WebdavReadError) throw error;
+    throw fail(code, "Invalid JSON");
+  }
+}
 function hrefUrl(base, raw) {
   if (typeof raw !== "string" || !raw.trim() || /[\u0000-\u001f\u007f]/.test(raw)) throw fail("invalid-listing", "Listing entry is missing a safe href");
   let url;
@@ -113,6 +139,15 @@ function hrefUrl(base, raw) {
   if (!["http:", "https:"].includes(url.protocol) || url.origin !== base.origin
     || url.username || url.password || url.search || url.hash) throw fail("invalid-listing", "Listing href escapes the endpoint origin or path");
   return url;
+}
+function parseHttpStatus(el) {
+  const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i.exec(el?.textContent?.trim() ?? "");
+  return match ? Number(match[1]) : null;
+}
+function statusFailure(status, message) {
+  if (status === 401) return fail("unauthorized", message, { status });
+  if (status === 403) return fail("forbidden", message, { status });
+  return fail("invalid-listing", `${message} (HTTP ${status})`, { status });
 }
 function parseListing(bytes, collectionUrl) {
   const xml = decodeUtf8(bytes, "invalid-listing", "PROPFIND response is not valid UTF-8");
@@ -123,10 +158,35 @@ function parseListing(bytes, collectionUrl) {
   if (responses.length > MAX_FILES) throw fail("too-many-files", `Listing exceeds ${MAX_FILES} entries`);
   const prefix = collectionUrl.pathname;
   const names = [];
+  let collectionSeen = false;
   for (const response of responses) {
     const hrefEl = [...response.children].find((el) => el.namespaceURI === DAV && el.localName === "href");
     const url = hrefUrl(collectionUrl, hrefEl?.textContent);
-    if (url.pathname === prefix || url.pathname === prefix.slice(0, -1)) continue;
+    if (url.pathname === prefix || url.pathname === prefix.slice(0, -1)) {
+      if (collectionSeen) throw fail("invalid-listing", "Duplicate collection response");
+      collectionSeen = true;
+      const responseStatusEl = [...response.children].find((el) => el.namespaceURI === DAV && el.localName === "status");
+      const responseStatus = parseHttpStatus(responseStatusEl);
+      if (responseStatus !== null && (responseStatus < 200 || responseStatus >= 300)) throw statusFailure(responseStatus, "Collection PROPFIND listing failed");
+      let compatible = false;
+      const propstatStatuses = [];
+      for (const propstat of response.children) {
+        if (propstat.namespaceURI !== DAV || propstat.localName !== "propstat") continue;
+        const statusEl = [...propstat.children].find((el) => el.namespaceURI === DAV && el.localName === "status");
+        const status = parseHttpStatus(statusEl);
+        if (status !== null) propstatStatuses.push(status);
+        if (status === null || status < 200 || status >= 300) continue;
+        const prop = [...propstat.children].find((el) => el.namespaceURI === DAV && el.localName === "prop");
+        const resourcetype = [...(prop?.children ?? [])].find((el) => el.namespaceURI === DAV && el.localName === "resourcetype");
+        if ([...(resourcetype?.children ?? [])].some((el) => el.namespaceURI === DAV && el.localName === "collection")) compatible = true;
+      }
+      if (!compatible) {
+        const denied = propstatStatuses.find((status) => status === 401 || status === 403);
+        if (denied) throw statusFailure(denied, "Collection PROPFIND listing failed");
+        throw fail("invalid-listing", "Collection response is not a successful DAV:collection");
+      }
+      continue;
+    }
     if (!url.pathname.startsWith(prefix)) throw fail("invalid-listing", "Listing entry is outside the collection");
     const relative = url.pathname.slice(prefix.length);
     if (!relative || relative.includes("/")) throw fail("invalid-listing", "Listing entry is not a direct child");
@@ -136,6 +196,7 @@ function parseListing(bytes, collectionUrl) {
       || /[\u0000-\u001f\u007f]/.test(name)) throw fail("invalid-listing", "Listing entry has an unsafe name");
     names.push(name);
   }
+  if (!collectionSeen) throw fail("invalid-listing", "Listing has no collection response");
   return names;
 }
 async function propfind(url, auth, budget) {
@@ -155,8 +216,7 @@ async function readVault(base, path, auth, budget) {
   const bytes = await getFile(new URL(path, base), auth, budget, true);
   if (!bytes) return null;
   const text = decodeUtf8(bytes, "malformed-vault", "vault.json is not valid UTF-8");
-  let vault;
-  try { vault = JSON.parse(text); } catch { throw fail("malformed-vault", "vault.json is not valid JSON"); }
+  const vault = parseJsonStrict(text, "malformed-vault");
   if (!vault || typeof vault !== "object" || Array.isArray(vault) || !Number.isInteger(vault.format)
     || typeof vault.vault !== "string" || !vault.vault || vault.vault.length > 128 || /[\u0000-\u001f\u007f]/.test(vault.vault)) {
     throw fail("malformed-vault", "vault.json has no valid format and identifier");
@@ -223,8 +283,7 @@ async function gunzip(bytes, budget) {
 const utf8Bytes = (text) => new TextEncoder().encode(text).byteLength;
 const keyOk = (key) => typeof key === "string" && key.length > 0 && utf8Bytes(key) <= 200;
 function parseChange(line) {
-  let raw;
-  try { raw = JSON.parse(line); } catch { throw fail("corrupt-batch", "Change line is not JSON"); }
+  const raw = parseJsonStrict(line, "corrupt-batch");
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw fail("corrupt-batch", "Change is not an object");
   const keys = Object.keys(raw);
   if (keys.length !== 5 || !["k", "i", "f", "v", "t"].every((key) => key in raw)) throw fail("corrupt-batch", "Change does not have exactly k, i, f, v, t");
@@ -234,23 +293,24 @@ function parseChange(line) {
 }
 async function decodeBatch(bytes, meta, budget) {
   let data = bytes;
+  let compressed = false;
   if (meta.kind === "snapshot") {
-    if (bytes[0] === 0x1f && bytes[1] === 0x8b) data = await gunzip(bytes, budget);
-    else throw fail("corrupt-batch", "Snapshot is not gzip-compressed");
+    compressed = bytes[0] === 0x1f && bytes[1] === 0x8b;
+    if (compressed) data = await gunzip(bytes, budget);
   } else if (bytes[0] === 0x1f && bytes[1] === 0x8b) throw fail("corrupt-batch", "Log batch must not be gzip-compressed");
   const text = decodeUtf8(data, "corrupt-batch", "Batch is not valid UTF-8");
   if (!text.endsWith("\n") || text.includes("\r")) throw fail("corrupt-batch", "Batch must use strict LF lines");
   const lines = text.split("\n");
   lines.pop();
   if (!lines.length) throw fail("corrupt-batch", "Batch has no header");
-  let header;
-  try { header = JSON.parse(lines[0]); } catch { throw fail("corrupt-batch", "Batch header is not JSON"); }
+  const header = parseJsonStrict(lines[0], "corrupt-batch");
   if (!header || typeof header !== "object" || Array.isArray(header)) throw fail("corrupt-batch", "Batch header is not an object");
   const allowed = new Set(["v", "device", "seq", "count", "covers"]);
   for (const key of Object.keys(header)) if (!allowed.has(key)) throw fail("corrupt-batch", "Batch header has an unknown field");
   // Rust decode accepts batch header v in 1..FORMAT (2); the vault itself is format 2.
   if (!Number.isInteger(header.v) || header.v < 1) throw fail("corrupt-batch", "Batch version is invalid");
   if (header.v > 2) throw fail("unsupported-batch", `Batch version ${header.v} is not supported`);
+  if (meta.kind === "snapshot" && !compressed && header.v !== 1) throw fail("corrupt-batch", "Format-2 snapshot must be gzip-compressed; only a plain format-1 snapshot is compatible");
   if (typeof header.device !== "string" || !header.device || header.device !== meta.device) throw fail("corrupt-batch", "Batch device does not match its file name");
   if (!Number.isSafeInteger(header.seq) || header.seq !== meta.seq) throw fail("corrupt-batch", "Batch seq does not match its file name");
   if (!Number.isSafeInteger(header.count) || header.count < 0) throw fail("corrupt-batch", "Batch count is invalid");
@@ -313,7 +373,10 @@ export async function readWebdavVault({ endpoint, username, password } = {}) {
     const batch = await decodeBatch(bytes, { kind: "snapshot", device, seq }, budget);
     merge(batch);
     applied.push({ kind: "snapshot", device, seq, changes: batch.changes.length, root: entry.root });
-    for (const [covered, coveredSeq] of Object.entries(batch.header.covers ?? {})) cursors.set(covered, Math.max(cursors.get(covered) ?? 0, coveredSeq));
+    for (const [covered, coveredSeq] of Object.entries(batch.header.covers ?? {})) {
+      if (covered === device) continue; // Rust inserts this device's snapshot seq after merging covers.
+      cursors.set(covered, Math.max(cursors.get(covered) ?? 0, coveredSeq));
+    }
     cursors.set(device, Math.max(cursors.get(device) ?? 0, seq));
   }
   for (const device of devices) {
