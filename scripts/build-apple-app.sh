@@ -29,15 +29,35 @@ else
     export LISTS_TEAM_ID="" LISTS_SIGN_IDENTITY="-"
 fi
 
+phase=$SECONDS
 "$root/scripts/build-apple.sh"
+if [ -n "${LISTS_PROFILE:-}" ]; then
+    echo "profile: native-total $((SECONDS - phase))s"
+fi
+phase=$SECONDS
 (cd "$root/apple" && xcodegen generate --quiet)
+if [ -n "${LISTS_PROFILE:-}" ]; then
+    echo "profile: xcodegen $((SECONDS - phase))s"
+fi
 # The project is generated and not tracked, so the pins of the Swift packages are kept in
 # apple/Package.resolved and put where Xcode reads them; a build that would resolve other
 # versions stops instead.
 swiftpm="$root/apple/Lists.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"
 mkdir -p "$swiftpm"
 cp "$root/apple/Package.resolved" "$swiftpm/Package.resolved"
+action="${LISTS_XCODE_ACTION:-build}"
+if [ -n "${LISTS_PROFILE:-}" ]; then
+    phase=$SECONDS
+    xcodebuild -project "$root/apple/Lists.xcodeproj" -scheme Lists -configuration "$config" \
+        -derivedDataPath "$root/apple/build" -onlyUsePackageVersionsFromResolvedFile -quiet \
+        -resolvePackageDependencies
+    echo "profile: swiftpm-resolve $((SECONDS - phase))s"
+fi
+phase=$SECONDS
 xcodebuild -project "$root/apple/Lists.xcodeproj" -scheme Lists -configuration "$config" \
     -derivedDataPath "$root/apple/build" -onlyUsePackageVersionsFromResolvedFile -quiet "$@" \
-    "${LISTS_XCODE_ACTION:-build}"
+    "$action"
+if [ -n "${LISTS_PROFILE:-}" ]; then
+    echo "profile: xcodebuild-$action $((SECONDS - phase))s"
+fi
 echo "apple: $root/apple/build/Build/Products/$config/Lists.app"
