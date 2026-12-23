@@ -5,7 +5,7 @@
 const scopeUrl = new URL(self.registration.scope);
 const scopePath = scopeUrl.pathname;
 const CACHE_PREFIX = `lists-offline:${scopeUrl.origin}${scopePath}:`;
-const CACHE_NAME = `${CACHE_PREFIX}shell-v1`;
+const CACHE_NAME = `${CACHE_PREFIX}shell-v2`;
 const SHELL = [
   "./",
   "./index.html",

@@ -12,6 +12,11 @@
 </head>
 <body>
 <div id="app">
+  <header>
+    <button type="button" id="menu-button" aria-expanded="false" aria-controls="sidebar">Menu</button>
+    <h1 id="view-title">Inbox</h1>
+    <span id="offline-status" role="status" aria-live="polite">Starting…</span>
+  </header>
   <aside id="sidebar" aria-label="Sidebar">
     <div class="brand">Lists</div>
     <nav id="views" aria-label="Views">
@@ -42,10 +47,6 @@
     </div>
   </aside>
   <main id="main">
-    <header>
-      <h1 id="view-title">Inbox</h1>
-      <span id="offline-status" role="status" aria-live="polite">Starting…</span>
-    </header>
     <section id="tasks" aria-label="Tasks" aria-live="polite"></section>
     <form id="add-form">
       <label for="new-task">New task</label>

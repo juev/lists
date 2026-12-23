@@ -41,33 +41,63 @@ body {
   color: var(--text);
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
-@media (min-width: 721px) { body { font-size: 14px; } }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { background: none; border: 0; cursor: pointer; padding: 0; }
 button:disabled { cursor: default; opacity: .55; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#app { display: flex; min-height: 100vh; }
-#sidebar {
-  width: 280px;
+
+/* Mobile first: tasks and quick entry stay immediate; sidebar is a disclosure. */
+#app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+header {
+  display: flex;
   flex: none;
-  background: var(--panel);
-  border-right: 1px solid var(--line);
-  padding: 14px 10px 24px;
-  overflow-y: auto;
-  max-height: 100vh;
-  position: sticky;
-  top: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
 }
+#menu-button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  font-weight: 600;
+}
+#menu-button[aria-expanded="true"] { background: var(--hover); }
+header h1 {
+  font-size: 20px;
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#offline-status { color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+#sidebar {
+  display: none;
+  width: 100%;
+  max-height: 60%;
+  overflow-y: auto;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  padding: 10px 10px 18px;
+}
+#sidebar.open { display: block; }
 .brand {
   font-size: 20px;
   font-weight: 700;
-  padding: 4px 10px 12px;
+  padding: 4px 10px 8px;
 }
 .side-title {
   color: var(--muted);
   font-size: 13px;
   font-weight: 600;
-  padding: 18px 10px 4px;
+  padding: 14px 10px 4px;
   margin: 0;
 }
 .nav {
@@ -75,12 +105,14 @@ button:disabled { cursor: default; opacity: .55; }
   align-items: center;
   gap: 8px;
   width: 100%;
+  min-height: 44px;
   text-align: left;
-  padding: 7px 10px;
+  padding: 10px 12px;
   border-radius: 8px;
 }
 .nav:hover { background: var(--hover); }
 .nav.on { background: var(--hover); font-weight: 600; }
+.nav > span:not(.dot) { min-width: 0; overflow-wrap: anywhere; }
 .dot {
   width: 10px;
   height: 10px;
@@ -97,7 +129,9 @@ button:disabled { cursor: default; opacity: .55; }
 }
 .setting select,
 .setting input[type=file] {
+  width: 100%;
   max-width: 100%;
+  min-height: 44px;
   color: var(--text);
   font-size: 14px;
 }
@@ -122,56 +156,50 @@ button:disabled { cursor: default; opacity: .55; }
   overflow-wrap: anywhere;
 }
 .import-meta .strong { color: var(--text); font-weight: 600; }
+
 #main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
 }
-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line);
-}
-header h1 {
-  font-size: 20px;
-  margin: 0;
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-#offline-status { color: var(--muted); font-size: 13px; white-space: nowrap; }
 #tasks {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
   padding: 8px 10px 24px;
 }
-.task { border-radius: 10px; padding: 2px 0; }
+.task { border-radius: 10px; padding: 2px 0; min-width: 0; }
 .row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px;
   border-radius: 10px;
 }
 .row:hover { background: var(--hover); }
 .check {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+}
+.check-box {
   width: 22px;
   height: 22px;
   border: 2px solid var(--accent);
   border-radius: 6px;
-  flex: none;
+  background: var(--bg);
   display: grid;
   place-items: center;
   color: #fff;
   font-size: 13px;
 }
-.check.done { background: var(--muted); border-color: var(--muted); }
+.check.done .check-box { background: var(--muted); border-color: var(--muted); }
 .title { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .title-text.done { text-decoration: line-through; color: var(--muted); }
 .meta {
@@ -180,31 +208,44 @@ header h1 {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 10px;
-  padding: 0 10px 6px 42px;
+  padding: 0 10px 8px 14px;
+  min-width: 0;
 }
 .meta > span { min-width: 0; overflow-wrap: anywhere; }
 .meta .bad { color: var(--danger); }
 .meta .prio-high { color: var(--danger); font-weight: 600; }
 .meta .prio-medium { color: var(--warn); }
-.link { color: var(--accent); font-size: 14px; padding: 2px 4px; border-radius: 4px; }
+.link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  color: var(--accent);
+  font-size: 14px;
+  border-radius: 8px;
+}
 .link.danger { color: var(--danger); }
 .edit-form {
   display: grid;
   gap: 8px;
-  padding: 6px 12px 12px 42px;
+  padding: 6px 10px 12px;
   min-width: 0;
 }
 .edit-form label { color: var(--muted); font-size: 12px; }
 .edit-form input[type=text],
 .edit-form textarea {
   width: 100%;
+  min-height: 44px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 6px 8px;
+  padding: 8px 10px;
   background: var(--bg);
   resize: vertical;
 }
-.edit-actions { display: flex; gap: 10px; align-items: center; }
+.edit-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .form-error { color: var(--danger); font-size: 13px; margin: 0; }
 .empty {
   color: var(--muted);
@@ -213,28 +254,32 @@ header h1 {
 }
 #add-form {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+  min-width: 0;
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--line);
   background: var(--bg);
-  position: sticky;
-  bottom: 0;
 }
 #add-form label { color: var(--muted); font-size: 13px; }
 #add-form input {
   flex: 1;
   min-width: 0;
+  min-height: 44px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 7px 10px;
+  padding: 8px 10px;
   background: var(--bg);
 }
 #add-form button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
   background: var(--accent);
   color: #fff;
   border-radius: 8px;
-  padding: 7px 14px;
+  padding: 0 16px;
 }
 #toast {
   position: fixed;
@@ -248,17 +293,39 @@ header h1 {
   font-size: 14px;
   display: none;
   max-width: 90vw;
+  overflow-wrap: anywhere;
   z-index: 5;
 }
-@media (max-width: 720px) {
-  #app { display: block; }
-  #sidebar {
-    width: auto;
-    max-height: none;
-    position: static;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
+
+/* Desktop enhancement: keep the persistent sidebar and hide the phone disclosure. */
+@media (min-width: 721px) {
+  body { font-size: 14px; }
+  #app {
+    display: grid;
+    grid-template-columns: 280px minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    height: 100vh;
+    min-height: 0;
   }
-  .meta, .edit-form { padding-left: 14px; }
-  header { flex-wrap: wrap; }
+  header { grid-column: 2; grid-row: 1; padding: 10px 16px; gap: 12px; }
+  #menu-button { display: none; }
+  header h1 { font-size: 20px; }
+  #offline-status { font-size: 13px; }
+  #sidebar {
+    display: block;
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    width: 280px;
+    max-height: none;
+    padding: 14px 10px 24px;
+    border-right: 1px solid var(--line);
+    border-bottom: 0;
+    overflow-y: auto;
+  }
+  #main { grid-column: 2; grid-row: 2; }
+  .nav { padding: 7px 10px; }
+  .row { padding: 2px 10px; }
+  .meta, .edit-form { padding-left: 64px; }
+  .meta { padding-right: 10px; padding-bottom: 6px; }
+  .edit-form { padding-right: 12px; padding-bottom: 12px; }
 }

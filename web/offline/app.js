@@ -15,6 +15,8 @@ let channel = null;
 let fieldCounter = 0;
 let orderCounter = Math.floor(Math.random() * 1000);
 let toastTimer = null;
+let menuOpen = false;
+const mobileQuery = window.matchMedia("(max-width: 720px)");
 
 const $ = id => document.getElementById(id);
 const pad = n => String(n).padStart(2, "0");
@@ -275,10 +277,10 @@ function renderTasks() {
   const showList = state.view === "all" || state.view === "completed";
   els.tasks.replaceChildren(...tasks.map(task => {
     const check = node("button", {
-      type: "button", class: "check" + (task.done ? " done" : ""), text: task.done ? "✓" : "",
+      type: "button", class: "check" + (task.done ? " done" : ""),
       "aria-label": `${task.done ? "Reopen" : "Complete"} ${task.title}`,
       "aria-pressed": task.done ? "true" : "false",
-    });
+    }, node("span", { class: "check-box", text: task.done ? "✓" : "" }));
     check.addEventListener("click", async () => {
       check.disabled = true;
       const nextDone = task.done ? null : localDateTime();
@@ -335,10 +337,19 @@ function render() {
   renderTasks();
   renderImportMeta();
 }
+function setMenuOpen(open, { focusToggle = false } = {}) {
+  menuOpen = Boolean(open) && mobileQuery.matches;
+  if (els.sidebar) els.sidebar.classList.toggle("open", menuOpen);
+  if (els.menuButton) els.menuButton.setAttribute("aria-expanded", menuOpen ? "true" : "false");
+  if (focusToggle && mobileQuery.matches && els.menuButton) els.menuButton.focus();
+}
 function setView(view) {
   state.view = view;
   state.editing = null;
+  const closeMenu = menuOpen;
+  if (closeMenu) setMenuOpen(false);
   render();
+  if (closeMenu) els.menuButton.focus();
 }
 function applyLoaded(data) {
   state.lists = data.lists;
@@ -553,12 +564,23 @@ async function registerWorker() {
 
 function bindUI() {
   Object.assign(els, {
+    menuButton: $("menu-button"), sidebar: $("sidebar"),
     views: $("views"), listsSection: $("lists-section"), lists: $("lists"),
     appearance: $("appearance"), importFile: $("import-file"),
     importStatus: $("import-status"), importMeta: $("import-meta"),
     viewTitle: $("view-title"), offlineStatus: $("offline-status"),
     tasks: $("tasks"), addForm: $("add-form"), newTask: $("new-task"), addButton: $("add-button"),
   });
+  els.menuButton.addEventListener("click", () => setMenuOpen(!menuOpen));
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && menuOpen) {
+      event.preventDefault();
+      setMenuOpen(false, { focusToggle: true });
+    }
+  });
+  const onBreakpointChange = () => { if (!mobileQuery.matches && menuOpen) setMenuOpen(false); };
+  if (mobileQuery.addEventListener) mobileQuery.addEventListener("change", onBreakpointChange);
+  else if (mobileQuery.addListener) mobileQuery.addListener(onBreakpointChange);
   els.views.addEventListener("click", event => {
     const button = event.target.closest("button[data-view]");
     if (button) setView(button.dataset.view);

@@ -388,6 +388,182 @@ async function testImport(browser, origin, requests) {
   await context.close();
 }
 
+async function assertNoHorizontalOverflow(page, label) {
+  const widths = await page.evaluate(() => ({
+    doc: [document.documentElement.scrollWidth, document.documentElement.clientWidth],
+    body: [document.body.scrollWidth, document.body.clientWidth],
+  }));
+  assert.ok(widths.doc[0] <= widths.doc[1], `${label}: document overflows ${widths.doc[0]} > ${widths.doc[1]}`);
+  assert.ok(widths.body[0] <= widths.body[1], `${label}: body overflows ${widths.body[0]} > ${widths.body[1]}`);
+}
+
+async function assertTouchTargets(page, selectors) {
+  for (const selector of selectors) {
+    const boxes = await page.evaluate(sel => [...document.querySelectorAll(sel)]
+      .filter(el => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden";
+      })
+      .map(el => {
+        const rect = el.getBoundingClientRect();
+        return { width: rect.width, height: rect.height };
+      }), selector);
+    assert.ok(boxes.length > 0, `${selector}: no visible touch targets`);
+    for (const box of boxes) {
+      assert.ok(box.width >= 44 && box.height >= 44,
+        `${selector}: touch target ${box.width.toFixed(1)}x${box.height.toFixed(1)} is smaller than 44x44`);
+    }
+  }
+}
+
+async function openSidebar(page) {
+  await page.locator("#menu-button").click();
+  await page.waitForFunction(() => document.querySelector("#menu-button")?.getAttribute("aria-expanded") === "true");
+  await page.locator("#sidebar").waitFor({ state: "visible" });
+}
+
+async function testMobileFirst(browser, origin, requests) {
+  console.log("== W3: mobile-first disclosure, touch targets, narrow layout, offline flow ==");
+  const context = await browser.newContext({
+    viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2,
+  });
+  const page = await openPage(context, origin);
+  await assertNoHorizontalOverflow(page, "320 initial");
+  assert.equal(await page.locator("#new-task").isVisible(), true);
+  assert.equal(await page.locator("#add-button").isVisible(), true);
+  assert.equal(await page.locator("#tasks").isVisible(), true);
+  assert.equal(await page.locator("#sidebar").isVisible(), false);
+  assert.deepEqual(await page.locator("#menu-button").evaluate(el => ({
+    expanded: el.getAttribute("aria-expanded"),
+    controls: el.getAttribute("aria-controls"),
+  })), { expanded: "false", controls: "sidebar" });
+  await assertTouchTargets(page, ["#menu-button", "#new-task", "#add-button"]);
+  console.log("PASS 320px: tasks/quick entry immediate, sidebar behind collapsed accessible disclosure; 44px targets");
+
+  await page.locator("#menu-button").focus();
+  await page.keyboard.press("Enter");
+  await page.locator("#sidebar").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#menu-button").getAttribute("aria-expanded"), "true");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "menu-button");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.getElementById("sidebar").contains(document.activeElement)), true);
+  await assertTouchTargets(page, ["#sidebar .nav", "#appearance", "#import-file"]);
+  assert.equal(await page.locator("#views").isVisible(), true);
+  assert.equal(await page.locator("#appearance").isVisible(), true);
+  assert.equal(await page.locator("#import-file").isVisible(), true);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector("#menu-button")?.getAttribute("aria-expanded") === "false");
+  assert.equal(await page.locator("#sidebar").isVisible(), false);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "menu-button");
+  console.log("PASS disclosure keyboard: Enter opens, Tab enters sidebar, Escape closes and restores toggle focus");
+
+  const longTitle = `${"W".repeat(120)} long-title ${"Z".repeat(80)}`;
+  await addTask(page, longTitle);
+  await assertNoHorizontalOverflow(page, "320 long title");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoHorizontalOverflow(page, "390 long title");
+  await assertTouchTargets(page, ["#menu-button", ".task .check", ".task .edit-btn", "#new-task", "#add-button"]);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await openSidebar(page);
+  await page.locator('#views button[data-view="all"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "All");
+  assert.equal(await page.locator(".task .check").getAttribute("aria-pressed"), "false");
+  await page.locator(".task .check").focus();
+  await page.keyboard.press("Space");
+  await waitToast(page, "Task completed");
+  assert.equal(await page.locator(".task .check").getAttribute("aria-pressed"), "true");
+  await page.locator(".task .check").focus();
+  await page.keyboard.press("Space");
+  await waitToast(page, "Task reopened");
+  assert.equal(await page.locator(".task .check").getAttribute("aria-pressed"), "false");
+  await openEdit(page, longTitle);
+  await assertTouchTargets(page, ['.edit-form input[name="title"]', '.edit-form textarea[name="notes"]', ".edit-form .link"]);
+  await page.locator(".edit-form .link", { hasText: "Cancel" }).click();
+  console.log("PASS long titles wrap at 320/390; checkbox pressed state toggles by keyboard; edit controls 44px");
+
+  const beforeOffline = requests.length;
+  await context.setOffline(true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  assert.equal(requests.length, beforeOffline);
+  assert.equal(await page.locator("#sidebar").isVisible(), false);
+  await assertNoHorizontalOverflow(page, "320 offline");
+  await addTask(page, "Offline mobile task");
+  await openEdit(page, "Offline mobile task");
+  await page.locator('.edit-form input[name="title"]').fill("Offline mobile edited");
+  await submitEdit(page);
+  await toggleTask(page, "Offline mobile edited");
+  await waitToast(page, "Task completed");
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  await openSidebar(page);
+  await page.locator('#views button[data-view="completed"]').click();
+  await page.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Completed");
+  assert.equal(await page.locator(".task .title-text").textContent(), "Offline mobile edited");
+  assert.equal(await page.locator("#sidebar").isVisible(), false);
+  const reopened = await openPage(context, origin);
+  await openSidebar(reopened);
+  await reopened.locator('#views button[data-view="completed"]').click();
+  await reopened.waitForFunction(() => document.querySelector("#view-title")?.textContent === "Completed");
+  assert.equal(await reopened.locator(".task .title-text").textContent(), "Offline mobile edited");
+  await reopened.close();
+  assert.equal(requests.length, beforeOffline);
+  await context.setOffline(false);
+  await context.close();
+  console.log("PASS offline mobile reload/add/edit/complete/new-tab reopen with 0 server hits; navigation closes disclosure");
+}
+
+async function testMobileLongListAndFocus(browser, origin) {
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true });
+  const page = await openPage(context, origin);
+  await openSidebar(page);
+  const fixture = baseExport();
+  fixture.lists.push(list("long", { name: "W".repeat(48) }));
+  fixture.tasks = Array.from({ length: 20 }, (_, i) => task(`focus-${i}`));
+  await upload(page, "mobile.json", JSON.stringify(fixture), "Imported from mobile.json");
+  const overflow = [];
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 640 });
+    try { await assertNoHorizontalOverflow(page, `${width} open menu with long list name`); }
+    catch (error) { overflow.push(error.message); }
+  }
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.keyboard.press("Escape");
+  const hidden = [];
+  for (let i = 0; i < 40; i++) {
+    await page.keyboard.press("Tab");
+    const blocked = await page.evaluate(() => {
+      const button = document.activeElement;
+      if (!button.matches(".task .check, .task .edit-btn")) return `unexpected focus: ${button.outerHTML}`;
+      const { x, y, width, height } = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(x + width / 2, y + height / 2)) ? null : button.getAttribute("aria-label");
+    });
+    if (blocked) hidden.push(blocked);
+  }
+  assert.deepEqual({ overflow, hidden }, { overflow: [], hidden: [] });
+  await context.close();
+  console.log("PASS long list name wraps at 320/390 and all 40 tab-focused task controls remain unobscured");
+}
+
+async function testDesktopTouch(browser, origin) {
+  console.log("== W3: desktop keeps sidebar (Chromium touch emulation) ==");
+  const context = await browser.newContext({
+    viewport: { width: 1024, height: 768 }, hasTouch: true,
+  });
+  const page = await openPage(context, origin);
+  assert.equal(await page.locator("#sidebar").isVisible(), true);
+  assert.equal(await page.locator("#menu-button").isVisible(), false);
+  assert.equal(await page.locator("#new-task").isVisible(), true);
+  await assertTouchTargets(page, ["#sidebar .nav", "#appearance", "#import-file", "#new-task", "#add-button"]);
+  await addTask(page, "Desktop touch task");
+  await assertTouchTargets(page, [".task .check", ".task .edit-btn"]);
+  await toggleTask(page, "Desktop touch task");
+  await waitToast(page, "Task completed");
+  await context.close();
+  console.log("PASS desktop sidebar visible without disclosure; touch targets 44px; add/complete works");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://localhost:${started.port}`;
@@ -399,6 +575,9 @@ async function main() {
     await testWorkerAndOffline(browser, origin, started.requests);
     await testConcurrentEdits(browser, origin);
     await testImport(browser, origin, started.requests);
+    await testMobileFirst(browser, origin, started.requests);
+    await testMobileLongListAndFocus(browser, origin);
+    await testDesktopTouch(browser, origin);
     const rootContext = await browser.newContext();
     const rootPage = await openPage(rootContext, origin, "/");
     assert.equal(await rootPage.evaluate(async () => (await navigator.serviceWorker.ready).scope), origin + "/");
