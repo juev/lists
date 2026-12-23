@@ -72,6 +72,7 @@ header input { border: 1px solid var(--line); border-radius: 8px; padding: 6px 1
 .title { min-width: 0; flex: 1; }
 .title .t.done { text-decoration: line-through; color: var(--muted); }
 .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.meta > span { min-width: 0; overflow-wrap: anywhere; }
 .meta .bad { color: var(--danger); }
 .meta .inherited { opacity: .7; }
 .prio { color: var(--warn); font-weight: 700; }
@@ -165,7 +166,7 @@ const RU = {
   "Password": "Пароль", "Sign in": "Войти", "Wrong password": "Неверный пароль", "Sign out": "Выйти", "All done for today": "На сегодня всё",
   "No tasks": "Задач нет", "Nothing found": "Ничего не найдено", "Synced": "Синхронизировано", "Sync failed": "Синхронизация не удалась",
   "waiting": "ожидает отправки", "Deleted": "Удалено", "Undo": "Отменить", "Created": "Создано", "Task completed": "Выполнено", "Moved to the next occurrence": "Перенесено на следующий повтор",
-  "not downloaded yet": "ещё не загружено", "downloading…": "загружается…", "could not download, try later": "не удалось загрузить, попробуйте позже", "Attachments waiting to sync": "Вложения ждут синхронизации", "Download": "Скачать", "Close": "Закрыть", "from": "с", "Delete list": "Удалить список", "Delete this list and move its tasks to the trash?": "Удалить список и отправить его задачи в корзину?",
+  "not downloaded yet": "ещё не загружено", "downloading…": "загружается…", "could not download, try later": "не удалось загрузить, попробуйте позже", "Attachments waiting to sync": "Вложения ждут синхронизации", "Download": "Скачать", "Close": "Закрыть", "Closed": "Закрыто", "Delete list": "Удалить список", "Delete this list and move its tasks to the trash?": "Удалить список и отправить его задачи в корзину?",
   "Sort": "Сортировка", "Manually": "Вручную", "By due date": "По сроку", "By start date": "По дате начала", "By priority": "По приоритету", "By title": "По названию", "Rename": "Переименовать", "time": "время", "Move up": "Переместить выше", "Move down": "Переместить ниже", "Manual order": "Ручной порядок",
   "Sign in with single sign-on": "Войти через единый вход", "Import…": "Импорт…", "tasks": "задач", "attachments": "вложений",
   "Projects": "Проекты", "Filters": "Фильтры", "New filter": "Новый фильтр", "Make it a project": "Сделать проектом", "Turn back into a task": "Сделать обычной задачей", "Complete project": "Выполнить проект", "Project completed": "Проект выполнен",
@@ -209,7 +210,7 @@ const ZH = {
   "Delete completed tasks older than a month for good?": "要永久删除一个月前已完成的任务吗？", "Delete completed tasks older than a year for good?": "要永久删除一年前已完成的任务吗？", "Delete all completed tasks for good?": "要永久删除所有已完成的任务吗？", "Password": "密码", "Sign in": "登录", "Wrong password": "密码错误", "Sign out": "退出登录",
   "All done for today": "今天的都完成了", "No tasks": "没有任务", "Nothing found": "没有找到结果", "Synced": "已同步", "Sync failed": "同步失败", "waiting": "项等待上传", "Deleted": "已删除",
   "Undo": "撤销", "Created": "已创建", "Task completed": "任务已完成", "Moved to the next occurrence": "已移到下一次", "not downloaded yet": "尚未下载", "downloading…": "正在下载…", "could not download, try later": "下载失败，请稍后再试",
-  "Attachments waiting to sync": "等待同步的附件", "Download": "下载", "Close": "关闭", "from": "从", "Delete list": "删除清单", "Delete this list and move its tasks to the trash?": "要删除此清单并把其中的任务移到回收站吗？", "Sort": "排序",
+  "Attachments waiting to sync": "等待同步的附件", "Download": "下载", "Close": "关闭", "Closed": "已关闭", "Delete list": "删除清单", "Delete this list and move its tasks to the trash?": "要删除此清单并把其中的任务移到回收站吗？", "Sort": "排序",
   "Manually": "手动", "By due date": "按到期日", "By start date": "按开始日期", "By priority": "按优先级", "By title": "按标题", "Rename": "重命名", "time": "时间", "Move up": "上移", "Move down": "下移", "Manual order": "手动排序", "Sign in with single sign-on": "使用单点登录",
   "Import…": "导入…", "tasks": "任务", "attachments": "附件", "Projects": "项目", "Filters": "筛选器", "New filter": "新建筛选器", "Make it a project": "转为项目",
   "Turn back into a task": "改回任务", "Complete project": "完成项目", "Project completed": "项目已完成", "Filter": "筛选器", "Date": "日期", "Any": "任意", "The coming days": "未来几天",
@@ -416,7 +417,9 @@ function summary(x, origin) {
   const due = x.effectiveDue, start = x.effectiveStart;
   if (due && !x.due) out.push($("span", { class: !x.done && overdue(due) ? "bad" : "inherited", title: x.parentTitle || "" }, "▸ ", dateLabel(due)));
   else if (due) out.push($("span", { class: !x.done && overdue(due) ? "bad" : "" }, dateLabel(due)));
-  else if (start) out.push($("span", {}, `${t("from")} ${dateLabel(start).toLowerCase()}`));
+  // R167: start and actual closure are independent of the deadline.
+  if (start) out.push($("span", {}, `${t("Start")}: ${dateLabel(start)}`));
+  if (x.done) out.push($("span", {}, `${t(x.wont ? "Closed" : "Done")}: ${dateLabel(dayOf(x.done))}`));
   if (x.repeat) out.push($("span", {}, "↻"));
   if (x.subtasks) out.push($("span", {}, `☑ ${x.subtasksDone}/${x.subtasks}`));
   if (x.attachments) out.push($("span", {}, `📎 ${x.attachments}`));
@@ -424,7 +427,7 @@ function summary(x, origin) {
   // R72: the list in its colour, the Inbox among them, then the project of a task of a project.
   // Only a task of a project has a parent among the rows, so the title after the list is the project's.
   if (origin) {
-    const l = state.overview.lists.find(l => l.id === x.list);
+    const l = !state.search && state.scope === "all" ? null : state.overview.lists.find(l => l.id === x.list);
     const name = l ? $("span", { style: /^#[0-9a-f]{6}$/i.test(l.color) ? `color:${l.color}` : "" }, listName(x.list)) : null;
     if (name || x.parentTitle) out.push($("span", {}, name, x.parentTitle ? (name ? " – " : "") + x.parentTitle : null));
   }

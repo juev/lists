@@ -4,6 +4,8 @@ The apps for macOS and Android and the web interface work on the same data and o
 
 ## Lists and views
 
+Task rows show the start date alongside the due date when both are set, and the day a task was completed or closed as “won’t do”. In mixed views, the list or project tells you where the task belongs. Open the task to read its notes.
+
 A task belongs to one list. Inbox always exists and takes everything that has no list.
 
 People who do not use Inbox can hide it: Settings → General → Show Inbox, on macOS in the Sidebar group. Hiding asks for a list. When Inbox holds open tasks, Move and Hide sends them, with their subtasks, to the end of that list, and Hide Without Moving leaves them where they are. Hiding also sets the list for new tasks to the list used last and makes the chosen list the one used last; Edit → Undo on macOS or Undo in the notice on Android takes all of it back. Hiding needs at least one list that is not archived. The setting syncs to all devices. While Inbox is hidden its row is gone, except when open tasks reach it anyway (from another device, over CalDAV, or after Hide Without Moving): then the row shows with its counter until they are moved out. An import puts tasks without a list into the default list for new tasks. The web interface keeps showing Inbox.

@@ -340,6 +340,8 @@
     <string name="at_time">在 %1$s</string>
     <string name="summary_body">今天到期或已逾期的任务：%1$s</string>
     <string name="start">开始</string>
+    <string name="row_completed">已完成：%1$s</string>
+    <string name="row_closed">已关闭：%1$s</string>
     <string name="new_tasks_setting">新建任务</string>
     <string name="default_list">默认清单</string>
     <string name="last_used_list">上次使用的清单</string>

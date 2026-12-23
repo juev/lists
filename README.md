@@ -7,6 +7,8 @@ A local-first to-do list with native apps for macOS and Android, a self-hosted w
 
 Lists covers the part of 2Do that a single person uses every day. A task has a list, dates, a priority, tags, a repeat, a reminder, notes in Markdown, attachments and subtasks, which are plain lines with a title; tasks group into projects, and saved filters cut across the lists. A task is closed as done or as "won't do", and stays in view for a few seconds before it leaves. Attachments open inside the app, can be saved or shared, and work in the web interface. The apps for macOS and Android show the calendar events of the day in Today, remind with a sound you choose and keep automatic local backups. Everything works offline; edits made on two devices to different fields of the same task are both kept.
 
+Task rows show start and due dates, and the day a task was completed or closed, without opening the task.
+
 Inbox, each list and Today have their own sort mode. The mode and manual order sync across devices.
 
 The interface is in English with Russian and Chinese (Simplified) localizations and follows the system language.
@@ -83,7 +85,7 @@ docker run -d --name lists \
   -v lists-data:/data \
   -e LISTS_WEB_PASSWORD='choose a password' \
   -e LISTS_TRUST_PROXY=1 \
-  ghcr.io/juev/lists:0.8.10
+  ghcr.io/juev/lists:0.8.11
 ```
 
 Open `http://127.0.0.1:8080` on the same machine and sign in with the password. The reverse proxy, sync, OpenID Connect and a Compose file are covered in [docs/self-hosting.md](docs/self-hosting.md). Run the version of the latest [release](https://github.com/juev/lists/releases), the same as the apps: a server older than 0.5.1 stops syncing with a storage the current apps write, as [Sync](#sync) explains. Attachments are streamed to and from the disk and served with byte ranges; the server takes files up to 512 MiB and 2 GiB per task by default, which `LISTS_MAX_FILE_MB` and `LISTS_MAX_TASK_MB` change. Scripts reach it with API tokens made in the web interface; the API is described in [docs/api.md](docs/api.md).
@@ -193,7 +195,7 @@ LISTS_CALDAV_URL=https://example.org/dav/calendars/me/ LISTS_CALDAV_USER=me LIST
 
 ## Status
 
-Version 0.8.10. What is implemented and how each part was checked is listed at the end of [docs/specs/product.md](docs/specs/product.md).
+Version 0.8.11. What is implemented and how each part was checked is listed at the end of [docs/specs/product.md](docs/specs/product.md).
 
 Known gaps:
 
