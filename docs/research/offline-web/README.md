@@ -13,6 +13,24 @@ Use IndexedDB for task data and settings; commit data and, once present, an outb
 - W1. Open and reopen offline after initial install. Browse tasks, add one, edit its title, mark it complete or reopen it, and retain data and settings across reload. No runtime request to a Lists API. Announce a write as successful only after its local transaction completes.
 - W2. Start from a version-1 Lists JSON export into an empty candidate, without altering the old app or replacing the candidate's existing tasks. Reject invalid or unsupported input without writes; no silent removal of fields or attachment metadata. Explicitly explain that a Lists JSON export does not contain attachment bytes or trash. This is an initial migration path, not full I11 re-import behavior or R155 parity.
 
+### Try the candidate locally
+
+From the repository root, run `python3 -m http.server 8765 --bind 127.0.0.1 --directory web/offline` and open `http://localhost:8765/`. Python serves files for the initial load only; it is not an application backend. Wait for the offline-ready indicator before stopping it. Keep the same scheme, host and port when reopening: that origin owns the local data. Use disposable data for this candidate; do not rely on browser storage as the only copy.
+
+The candidate does not read or convert the hosted server database: start with a JSON export from the old client. Do not remove the old database or attachments. No production route, native app, release build, or service is switched by this work.
+
+### Reproduce W1/W2 checks
+
+Use Node 26 and an installed Chrome/Chromium. Playwright is a test dependency only:
+
+```sh
+npm install --prefix "$TEST_DIR" --no-audit --no-fund playwright-core@1.65.0
+PLAYWRIGHT_PATH="$TEST_DIR/node_modules/playwright-core" CHROMIUM="$CHROME_PATH" \
+  node web/offline/tests/browser-test.mjs
+```
+
+Set `TEST_DIR` to a disposable directory and `CHROME_PATH` to the browser executable. In Chromium 158 the test exercised root and subpath launches, unrelated-cache isolation, offline reload and new-tab reopen with zero server hits, persisted appearance and task changes, and concurrent edits without discarding another field or the open draft. It also rejected nine malformed or unsupported inputs without writes, preserved version-1 export fields and attachment metadata, and refused to import into a non-empty candidate. The positive migration input is a synthetic fixture shaped from the Rust exporter contract, not a user database or an attachment-byte migration.
+
 ## DAV feasibility and cutover gates
 
 Browser `fetch` can perform DAV without a Lists proxy if the endpoint is same-origin or permits the web origin through [CORS](https://fetch.spec.whatwg.org/#http-cors-protocol). For cross-origin requests, confirm preflight and actual responses (including errors), the exact methods and headers required by the adapter (`Authorization`, `Depth`, conditional headers, XML content type), and exposed response headers such as `ETag`. DAV redirects, credentials and real provider behavior require their own tests. Without server consent the browser cannot make this a working cross-origin DAV client; no client-side framework or WASM changes that. On failure, keep edits locally and show sync failure without pretending they were sent.
