@@ -180,6 +180,7 @@ import org.evsyukov.lists.EntryPrefs
 import org.evsyukov.lists.LookPrefs
 import org.evsyukov.lists.R
 import org.evsyukov.lists.Repo
+import org.evsyukov.lists.RowMetaEntry
 import org.evsyukov.lists.SystemCalendars
 import org.evsyukov.lists.dateLabel
 import org.evsyukov.lists.dayOf
@@ -189,6 +190,8 @@ import org.evsyukov.lists.marks
 import org.evsyukov.lists.plusDays
 import org.evsyukov.lists.priorities
 import org.evsyukov.lists.rowDate
+import org.evsyukov.lists.rowMetaLabel
+import org.evsyukov.lists.rowMetadataDates
 import org.evsyukov.lists.str
 import org.evsyukov.lists.title
 import org.evsyukov.lists.today

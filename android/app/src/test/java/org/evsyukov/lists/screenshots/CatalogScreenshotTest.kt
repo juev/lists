@@ -48,11 +48,18 @@ class CatalogScreenshotTest {
     }
 
     @Test
-    fun task_rows() {
-        val today = LocalDate.now()
-        shot("rows_today_light") { CatalogPage(dark = false, title = "Today") { TaskRowsCatalog(today, Scope.Today) } }
-        shot("rows_today_dark") { CatalogPage(dark = true, title = "Today") { TaskRowsCatalog(today, Scope.Today) } }
-        shot("rows_list_light") { CatalogPage(dark = false, title = "Работа") { TaskRowsCatalog(today, Scope.List("work")) } }
+    fun task_rows_today_light() {
+        shot("rows_today_light") { CatalogPage(dark = false, title = "Today") { TaskRowsCatalog(LocalDate.now(), Scope.Today) } }
+    }
+
+    @Test
+    fun task_rows_today_dark() {
+        shot("rows_today_dark") { CatalogPage(dark = true, title = "Today") { TaskRowsCatalog(LocalDate.now(), Scope.Today) } }
+    }
+
+    @Test
+    fun task_rows_list_light() {
+        shot("rows_list_light") { CatalogPage(dark = false, title = "Работа") { TaskRowsCatalog(LocalDate.now(), Scope.List("work")) } }
     }
 
     @Test

@@ -316,13 +316,13 @@ final class TaskRowCell: NSTableCellView {
         }
         right -= gap
 
-        // The title and its marks, and under them the list; each is cut at its own width.
+        // Metadata can use the space under the due date, but not the chevron's full-height hit area.
         let marksWidth = marks.arrangedSubviews.isEmpty ? 0 : marks.fittingSize.width
         let room = max(right - x, 0)
         let titleWidth = min(title.fittingSize.width, max(room - (marksWidth > 0 ? marksWidth + gap : 0), 0))
         title.frame = NSRect(x: x, y: titleY, width: titleWidth, height: titleHeight)
         marks.frame = NSRect(x: x + titleWidth + gap, y: titleY, width: min(marksWidth, max(room - titleWidth - gap, 0)), height: titleHeight)
-        meta.frame = NSRect(x: x, y: titleY - 2 - metaHeight, width: max(bounds.width - inset - x, 0), height: metaHeight)
+        meta.frame = NSRect(x: x, y: titleY - 2 - metaHeight, width: max(chevron.frame.minX - gap - x, 0), height: metaHeight)
     }
 
     @objc private func chevronClicked() {
