@@ -766,7 +766,18 @@ async function init() {
     for (const el of [els.newTask, els.addButton, els.appearance, els.importFile, els.exportButton]) el.disabled = false;
     document.documentElement.dataset.ready = "1";
     const panel = $("caldav-panel");
-    import("./caldav-panel.mjs").then(({ mountCaldavPreview }) => mountCaldavPreview(panel))
+    import("./caldav-panel.mjs").then(({ mountCaldavPreview }) => mountCaldavPreview(panel, {
+      onSync: async selection => {
+        const { syncCaldavList } = await import("./caldav-run.mjs");
+        try {
+          return await syncCaldavList(await openDB(), selection);
+        } finally {
+          notifyChanged();
+          if (state.editing) applyLoaded(await readAll());
+          else await load();
+        }
+      },
+    }))
       .catch(() => { panel.textContent = "CalDAV preview unavailable."; });
     registerWorker();
   } catch (err) {
