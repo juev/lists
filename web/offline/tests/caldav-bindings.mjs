@@ -758,6 +758,199 @@ async function testMergedApplyAndIdentity(browser, origin) {
   console.log("PASS ack applies verified merged fields atomically, converts completion locally, and enforces persisted identity");
 }
 
+async function testMergedAckPreservesNewerLocalEdit(browser, origin) {
+  const context = await browser.newContext({ timezoneId: "Europe/Moscow" });
+  const page = await setupPage(context, origin);
+  const result = await page.evaluate(async () => {
+    const { bindings, openV2, read, put, editTask, makeTask } = window.__cw;
+    const { normalizeFields, reconcileVtodo } = await import("/caldav-merge.mjs");
+    const db = await openV2("merged-ack-db");
+    const collection = "https://dav.example/cal/merged-ack/";
+    const created = await bindings.createCaldavBinding(db, {
+      collection, name: "Merged ack",
+    });
+    const listId = created.list.id;
+    const body = (title) => `BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nSUMMARY:${title}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n`;
+    const seedImported = async ({ id, uid, title, notes }) => {
+      const task = makeTask(id, listId, title);
+      task.notes = notes;
+      const baseFields = { title, notes, start: null, due: null, completion: null };
+      const href = `${collection}${uid}.ics`;
+      await put(db, "tasks", task);
+      await put(db, "order", { key: `task:${id}`, value: Date.now() });
+      await put(db, "caldavTasks", {
+        taskId: id, listId, uid, href,
+        baseETag: '"base-etag"', baseFields, revision: 1, dirty: false,
+        completion: null, attempt: null, conflict: null,
+      });
+      return { task, baseFields, href };
+    };
+
+    const mixed = await seedImported({ id: "mixed-task", uid: "mixed-uid", title: "Imported", notes: "Old" });
+    const firstTask = { ...mixed.task, title: "First" };
+    await editTask(db, mixed.task, firstTask);
+    const mixedAttempt = await bindings.recordCaldavAttempt(db, {
+      taskId: mixed.task.id, listId, revision: 2,
+      expectedLocalBase: { baseETag: '"base-etag"', baseFields: mixed.baseFields },
+      attempt: {
+        id: "mixed-attempt", uid: "mixed-uid", href: mixed.href,
+        fields: {
+          title: "First", notes: "Remote", start: null, due: null,
+          completion: "2026-01-02T03:04:05Z",
+        },
+        body: body("First"), baseETag: '"base-etag"', resultEtag: null,
+      },
+    });
+    const secondTask = { ...firstTask, title: "Second" };
+    const secondSidecar = await editTask(db, firstTask, secondTask);
+    const mixedAck = await bindings.applyCaldavAck(db, {
+      taskId: mixed.task.id, listId, attemptId: mixedAttempt.id,
+      etag: '"after-merged"', fields: mixedAttempt.fields,
+    });
+    const mixedTaskAfter = await read(db, "tasks", mixed.task.id);
+    const mixedSidecarAfter = await read(db, "caldavTasks", mixed.task.id);
+    const nextLocal = normalizeFields({
+      title: mixedTaskAfter.title,
+      notes: mixedTaskAfter.notes,
+      start: mixedTaskAfter.start ?? null,
+      due: mixedTaskAfter.due ?? null,
+      completion: mixedSidecarAfter.completion ?? null,
+    });
+    const nextPass = reconcileVtodo({
+      base: mixedSidecarAfter.baseFields,
+      local: nextLocal,
+      remote: mixedSidecarAfter.baseFields,
+    });
+
+    const completion = await seedImported({ id: "completion-task", uid: "completion-uid", title: "Imported", notes: "Old" });
+    const completionFirst = { ...completion.task, title: "First" };
+    await editTask(db, completion.task, completionFirst);
+    const completionAttempt = await bindings.recordCaldavAttempt(db, {
+      taskId: completion.task.id, listId, revision: 2,
+      expectedLocalBase: { baseETag: '"base-etag"', baseFields: completion.baseFields },
+      attempt: {
+        id: "completion-attempt", uid: "completion-uid", href: completion.href,
+        fields: { title: "First", notes: "Remote", start: null, due: null, completion: null },
+        body: body("First"), baseETag: '"base-etag"', resultEtag: null,
+      },
+    });
+    const completedTask = { ...completionFirst, done: "2026-01-05T10:30" };
+    const completedSidecar = await editTask(db, completionFirst, completedTask);
+    const completionAck = await bindings.applyCaldavAck(db, {
+      taskId: completion.task.id, listId, attemptId: completionAttempt.id,
+      etag: '"after-completion"', fields: completionAttempt.fields,
+    });
+    const completionTaskAfter = await read(db, "tasks", completion.task.id);
+    const completionSidecarAfter = await read(db, "caldavTasks", completion.task.id);
+
+    const badTask = makeTask("bad-observed", listId, "Bad observed");
+    const badBaseFields = { title: "Bad observed", notes: "", start: null, due: null, completion: null };
+    const badAttemptFields = { title: "Bad observed", notes: "Remote", start: null, due: null, completion: null };
+    const badHref = `${collection}bad-uid.ics`;
+    const badSidecar = {
+      taskId: "bad-observed", listId, uid: "bad-uid", href: badHref,
+      baseETag: '"bad-base"', baseFields: badBaseFields, revision: 1, dirty: true,
+      completion: null, conflict: null,
+      attempt: {
+        id: "bad-attempt", revision: 1, uid: "bad-uid", href: badHref,
+        fields: badAttemptFields, body: body("Bad observed"), baseETag: '"bad-base"', resultEtag: null,
+        observedLocalFields: { title: 7, notes: "", start: null, due: null, completion: null },
+      },
+    };
+    await put(db, "tasks", badTask);
+    await put(db, "caldavTasks", badSidecar);
+    const badAck = await bindings.applyCaldavAck(db, {
+      taskId: "bad-observed", listId, attemptId: "bad-attempt",
+      etag: '"bad-after"', fields: badAttemptFields,
+    });
+    const badSidecarAfter = await read(db, "caldavTasks", "bad-observed");
+    const badTaskAfter = await read(db, "tasks", "bad-observed");
+
+    const malformed = await seedImported({ id: "malformed-task", uid: "malformed-uid", title: "Malformed", notes: "Old" });
+    const malformedFirst = { ...malformed.task, title: "First" };
+    await editTask(db, malformed.task, malformedFirst);
+    const malformedAttempt = await bindings.recordCaldavAttempt(db, {
+      taskId: malformed.task.id, listId, revision: 2,
+      expectedLocalBase: { baseETag: '"base-etag"', baseFields: malformed.baseFields },
+      attempt: {
+        id: "malformed-attempt", uid: "malformed-uid", href: malformed.href,
+        fields: { title: "First", notes: "Remote", start: null, due: null, completion: null },
+        body: body("First"), baseETag: '"base-etag"', resultEtag: null,
+      },
+    });
+    const malformedSidecarBefore = await read(db, "caldavTasks", malformed.task.id);
+    const brokenTask = { ...malformedFirst, notes: 42 };
+    await put(db, "tasks", brokenTask);
+    const malformedAck = await bindings.applyCaldavAck(db, {
+      taskId: malformed.task.id, listId, attemptId: malformedAttempt.id,
+      etag: '"after-malformed"', fields: malformedAttempt.fields,
+    });
+    const malformedSidecarAfter = await read(db, "caldavTasks", malformed.task.id);
+    const malformedTaskAfter = await read(db, "tasks", malformed.task.id);
+
+    db.close();
+    return {
+      mixedAttempt, secondSidecar, mixedAck, mixedTaskAfter, mixedSidecarAfter,
+      nextLocal, nextPass,
+      completionAttempt, completedSidecar, completionAck, completionTaskAfter, completionSidecarAfter,
+      badAck, badSidecar, badSidecarAfter, badTaskAfter,
+      malformedAttempt, malformedSidecarBefore, malformedAck, malformedSidecarAfter, malformedTaskAfter,
+    };
+  });
+
+  assert.deepEqual(result.mixedAttempt.observedLocalFields, {
+    title: "First", notes: "Old", start: null, due: null, completion: null,
+  }, "attempt records observed local fields, not the prior server baseline");
+  assert.equal(result.secondSidecar.revision, 3);
+  assert.equal(result.secondSidecar.dirty, true);
+  assert.equal(result.secondSidecar.attempt.id, "mixed-attempt");
+  assert.equal(result.mixedAck.applied, true);
+  assert.equal(result.mixedTaskAfter.title, "Second", "newer local title stays pending");
+  assert.equal(result.mixedTaskAfter.notes, "Remote", "verified remote-only notes survive a newer local edit");
+  assert.equal(result.mixedTaskAfter.done, "2026-01-02T06:04", "verified remote completion is applied atomically with done");
+  assert.equal(result.mixedSidecarAfter.baseETag, "\"after-merged\"");
+  assert.deepEqual(result.mixedSidecarAfter.baseFields, {
+    title: "First", notes: "Remote", start: null, due: null, completion: "2026-01-02T03:04:05Z",
+  });
+  assert.equal(result.mixedSidecarAfter.completion, "2026-01-02T03:04:05Z");
+  assert.equal(result.mixedSidecarAfter.dirty, true);
+  assert.equal(result.mixedSidecarAfter.attempt, null);
+  assert.equal(result.mixedSidecarAfter.revision, 3);
+  assert.deepEqual(result.nextLocal, {
+    title: "Second", notes: "Remote", start: null, due: null, completion: "2026-01-02T03:04:05Z",
+  });
+  assert.equal(result.nextPass.status, "merged");
+  assert.deepEqual(result.nextPass.fields, result.nextLocal, "next pass sends only the newer local title");
+  assert.equal(result.nextPass.applyLocal, false);
+  assert.equal(result.nextPass.writeRemote, "update");
+  assert.deepEqual(result.nextPass.conflicts, []);
+
+  assert.equal(result.completionAttempt.observedLocalFields.completion, null);
+  assert.equal(result.completedSidecar.completion, "2026-01-05T07:30:00Z");
+  assert.equal(result.completionAck.applied, true);
+  assert.equal(result.completionTaskAfter.title, "First");
+  assert.equal(result.completionTaskAfter.notes, "Remote");
+  assert.equal(result.completionTaskAfter.done, "2026-01-05T10:30", "newer local completion stays atomic with done");
+  assert.equal(result.completionSidecarAfter.completion, "2026-01-05T07:30:00Z");
+  assert.equal(result.completionSidecarAfter.dirty, true);
+  assert.deepEqual(result.completionSidecarAfter.baseFields, {
+    title: "First", notes: "Remote", start: null, due: null, completion: null,
+  });
+
+  assert.equal(result.badAck.applied, false);
+  assert.equal(result.badAck.reason, "malformed-state");
+  assert.deepEqual(result.badSidecarAfter, result.badSidecar, "malformed attempt state is preserved without clearing");
+  assert.equal(result.badTaskAfter.title, "Bad observed");
+  assert.equal(result.malformedAck.applied, false);
+  assert.equal(result.malformedAck.reason, "malformed-state");
+  assert.deepEqual(result.malformedSidecarAfter, result.malformedSidecarBefore,
+    "malformed local task state preserves the sidecar and pending attempt");
+  assert.equal(result.malformedTaskAfter.notes, 42);
+
+  await context.close();
+  console.log("PASS ack three-way merges verified remote-only fields, keeps newer local edits pending, and refuses malformed state");
+}
+
 async function testTwoConnections(browser, origin) {
   const context = await browser.newContext();
   const pageA = await setupPage(context, origin);
@@ -918,6 +1111,7 @@ async function main() {
     await testSnapshotAndIdentity(browser, origin);
     await testAttemptAndAck(browser, origin);
     await testMergedApplyAndIdentity(browser, origin);
+    await testMergedAckPreservesNewerLocalEdit(browser, origin);
     await testTwoConnections(browser, origin);
     await testActualAppV2(browser, origin);
     assert.deepEqual(pageErrors, []);

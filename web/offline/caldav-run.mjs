@@ -65,6 +65,12 @@ function identityValue(value, field) {
   if (/^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i.test(value)) {
     throw new TypeError(`CalDAV selection ${field} must not contain credentials.`);
   }
+  // Discovery returns a DAV path (pathname plus query). A principal href must
+  // stay a bare path: reject a discovered query/fragment before any request or
+  // binding write so credential-bearing query strings can never be persisted.
+  if (field === "principal" && /[?#]/.test(value)) {
+    throw new TypeError("CalDAV selection principal must not contain a query or fragment.");
+  }
   return value;
 }
 
@@ -72,6 +78,9 @@ function storedIdentity(binding, field) {
   const value = binding?.[field];
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string") throw new TypeError(`Stored CalDAV binding ${field} is invalid.`);
+  if (field === "principal" && /[?#]/.test(value)) {
+    throw new TypeError("Stored CalDAV binding principal is invalid.");
+  }
   return value;
 }
 
@@ -180,13 +189,22 @@ async function withCollectionLock(identity, signal, work) {
   }
 }
 
-async function findBindingForCollection(db, targetIdentity) {
+async function findBindingForCollection(db, targetCollection, targetIdentity) {
   const rows = await runTransaction(db, [BINDINGS], "readonly",
     (tx) => request(tx.objectStore(BINDINGS).getAll()));
   const matches = [];
   for (const row of rows) {
     const canonical = bindingCollection(row);
-    if (collectionIdentity(canonical) === targetIdentity) matches.push({ binding: row, collection: canonical });
+    if (collectionIdentity(canonical) !== targetIdentity) continue;
+    // Decoded identity only detects collisions; a collection alias (for example
+    // cal%3A1 vs cal:1) must never silently redirect REPORT/PUT to the stored
+    // wire URL. Require the exact canonical wire collection before any network.
+    if (canonical !== targetCollection) {
+      const error = new Error("CalDAV binding collection alias does not match the selected collection.");
+      error.code = "collection-mismatch";
+      throw error;
+    }
+    matches.push({ binding: row, collection: canonical });
   }
   if (matches.length > 1) {
     const error = new Error("This decoded CalDAV collection is bound to more than one local list.");
@@ -350,6 +368,9 @@ async function releaseCaldavAttempt(db, options) {
       return { released: false, reason: "identity-mismatch", sidecar: current };
     }
     const stored = current.attempt;
+    if (stored === null || stored === undefined) {
+      return { released: false, reason: "already-released", sidecar: current };
+    }
     if (!isPlainObject(stored) || stored.id !== options.attemptId) {
       return { released: false, reason: "attempt-mismatch", sidecar: current };
     }
@@ -363,6 +384,139 @@ async function releaseCaldavAttempt(db, options) {
     const updated = { ...current, attempt: null };
     await request(store.put(updated));
     return { released: true, reason: null, sidecar: updated };
+  });
+}
+
+// Private result transaction for an acknowledged PUT response: advance only the
+// exact stored attempt's resultEtag under its attempt id and task identity.
+// This happens before verification, so a later read still knows which server
+// revision this attempt produced. Unknown responses perform no update.
+async function updateCaldavAttemptResult(db, options) {
+  if (!isStrongEtag(options.etag)) {
+    throw new TypeError("CalDAV attempt result ETag must be a strong quoted ETag.");
+  }
+  const wantedPrincipal = options.principal ?? null;
+  const wantedUsername = options.username ?? null;
+  return runTransaction(db, [BINDINGS, SIDECARS], "readwrite", async (tx) => {
+    const binding = await request(tx.objectStore(BINDINGS).get(options.listId));
+    if (!binding) throw new Error("CalDAV list is not bound.");
+    const collection = bindingCollection(binding);
+    checkBindingIdentity(binding, collection, options.collection, wantedPrincipal, wantedUsername);
+    const store = tx.objectStore(SIDECARS);
+    const current = await request(store.get(options.taskId));
+    if (!current) return { updated: false, reason: "missing-sidecar", sidecar: null };
+    if (current.taskId !== options.taskId || current.listId !== options.listId) {
+      return { updated: false, reason: "identity-mismatch", sidecar: current };
+    }
+    const stored = current.attempt;
+    if (!isPlainObject(stored) || stored.id !== options.attemptId) {
+      return { updated: false, reason: "attempt-mismatch", sidecar: current };
+    }
+    let storedHref;
+    try { storedHref = validateResourceHref(collection, current.href); } catch {
+      return { updated: false, reason: "identity-mismatch", sidecar: current };
+    }
+    if (stored.uid !== current.uid || stored.href !== storedHref
+      || !Number.isInteger(stored.revision) || stored.revision > current.revision) {
+      return { updated: false, reason: "attempt-mismatch", sidecar: current };
+    }
+    const existing = stored.resultEtag ?? null;
+    if (existing !== null && existing !== options.etag) {
+      return { updated: false, reason: "result-etag-mismatch", sidecar: current };
+    }
+    if (existing === options.etag) {
+      return { updated: true, reason: null, sidecar: current };
+    }
+    const updated = { ...current, attempt: { ...stored, resultEtag: options.etag } };
+    await request(store.put(updated));
+    return { updated: true, reason: null, sidecar: updated };
+  });
+}
+
+// Private convergence transaction for a dirty sidecar whose edit was reverted:
+// clear dirty only under the exact sidecar revision/local-base CAS after
+// re-reading the local task and checking local, remote and base fields all
+// equal the verified synchronized fields. No task row is written and no PUT.
+async function clearCaldavReverted(db, options) {
+  const expectedLocalBase = expectedLocalBaseValue(options.expectedLocalBase);
+  if (!isStrongEtag(options.etag)) {
+    throw new TypeError("CalDAV convergence requires a strong quoted ETag.");
+  }
+  let remoteFields;
+  let mergedFields;
+  try {
+    remoteFields = normalizeFields(options.remoteFields);
+    mergedFields = normalizeFields(options.mergedFields);
+  } catch (error) {
+    throw new TypeError(`CalDAV convergence fields are invalid: ${error.message}`);
+  }
+  if (FIELDS.some((field) => remoteFields[field] !== mergedFields[field])) {
+    return { cleared: false, reason: "fields-not-converged", sidecar: null };
+  }
+  const wantedPrincipal = options.principal ?? null;
+  const wantedUsername = options.username ?? null;
+  return runTransaction(db, ["tasks", BINDINGS, SIDECARS], "readwrite", async (tx) => {
+    const binding = await request(tx.objectStore(BINDINGS).get(options.listId));
+    if (!binding) throw new Error("CalDAV list is not bound.");
+    const collection = bindingCollection(binding);
+    checkBindingIdentity(binding, collection, options.collection, wantedPrincipal, wantedUsername);
+    const sidecarStore = tx.objectStore(SIDECARS);
+    const current = await request(sidecarStore.get(options.taskId));
+    if (!current) return { cleared: false, reason: "missing-sidecar", sidecar: null };
+    if (current.taskId !== options.taskId || current.listId !== options.listId) {
+      return { cleared: false, reason: "identity-mismatch", sidecar: current };
+    }
+    let storedHref;
+    try { storedHref = validateResourceHref(collection, current.href); } catch {
+      return { cleared: false, reason: "identity-mismatch", sidecar: current };
+    }
+    if (current.uid !== options.uid || storedHref !== options.href) {
+      return { cleared: false, reason: "identity-mismatch", sidecar: current };
+    }
+    if (!Number.isInteger(current.revision) || current.revision !== options.revision) {
+      return { cleared: false, reason: "revision-changed", sidecar: current };
+    }
+    if (current.attempt !== null && current.attempt !== undefined) {
+      return { cleared: false, reason: "attempt-present", sidecar: current };
+    }
+    if (!localBaselineMatches(current, expectedLocalBase)) {
+      return { cleared: false, reason: "base-changed", sidecar: current };
+    }
+    if ((current.baseETag ?? null) !== options.etag) {
+      return { cleared: false, reason: "base-changed", sidecar: current };
+    }
+    if (current.baseFields === null || current.baseFields === undefined) {
+      return { cleared: false, reason: "fields-not-converged", sidecar: current };
+    }
+    let baseFields;
+    try { baseFields = normalizeFields(current.baseFields); } catch {
+      return { cleared: false, reason: "fields-not-converged", sidecar: current };
+    }
+    if (FIELDS.some((field) => baseFields[field] !== remoteFields[field])) {
+      return { cleared: false, reason: "fields-not-converged", sidecar: current };
+    }
+    if (current.dirty !== true) {
+      return { cleared: false, reason: "not-dirty", sidecar: current };
+    }
+    const taskStore = tx.objectStore("tasks");
+    const task = await request(taskStore.get(options.taskId));
+    if (!task) throw new Error("CalDAV bound task is missing.");
+    if (task.id !== options.taskId || task.list !== options.listId) {
+      throw new Error("CalDAV bound task identity does not match the requested task and list.");
+    }
+    const localFields = normalizeFields({
+      title: task.title,
+      notes: task.notes,
+      start: task.start ?? null,
+      due: task.due ?? null,
+      completion: current.completion ?? null,
+    });
+    if (FIELDS.some((field) => localFields[field] !== remoteFields[field])) {
+      return { cleared: false, reason: "local-changed", sidecar: current };
+    }
+    const updated = { ...current, dirty: false };
+    await request(sidecarStore.put(updated));
+    return { cleared: true, reason: null, sidecar: updated };
   });
 }
 
@@ -552,9 +706,15 @@ export async function syncCaldavList(db, selection) {
   const wantedPrincipal = selected.principal;
   const wantedUsername = selected.username;
   return withCollectionLock(selected.targetIdentity, selected.signal, async () => {
+    // Validate any existing binding's exact canonical wire collection before
+    // any network request. A decoded-identity alias (for example %3A vs :) is
+    // rejected rather than silently REPORT/PUT to the stored alternate URL.
+    const existing = await findBindingForCollection(
+      db, selected.collection, selected.targetIdentity,
+    );
+    const collection = selected.collection;
     // Strict inventory is always read before creating a binding or changing any
     // unrelated local data. A failed REPORT leaves local storage untouched.
-    let collection = selected.collection;
     let report = await readVtodoReport({
       endpoint: selected.endpoint,
       collection,
@@ -564,25 +724,9 @@ export async function syncCaldavList(db, selection) {
       mode: "inventory",
     });
     let reportCount = 1;
-
-    const existing = await findBindingForCollection(db, selected.targetIdentity);
+    let listId;
     let matched = existing;
     let createdList = false;
-    if (matched && matched.collection !== collection) {
-      // A legacy/canonical alias of the stored binding: keep the stored exact
-      // wire collection for the binding and sync against it.
-      collection = matched.collection;
-      report = await readVtodoReport({
-        endpoint: selected.endpoint,
-        collection,
-        username: wantedUsername ?? undefined,
-        password: selected.password ?? undefined,
-        signal: selected.signal,
-        mode: "inventory",
-      });
-      reportCount += 1;
-    }
-    let listId;
     if (!matched) {
       const options = { collection };
       if (selected.name !== undefined) options.name = selected.name;
@@ -593,6 +737,11 @@ export async function syncCaldavList(db, selection) {
       createdList = true;
       matched = { binding: created.binding, collection };
     } else {
+      if (matched.collection !== collection) {
+        const error = new Error("CalDAV binding collection alias does not match the selected collection.");
+        error.code = "collection-mismatch";
+        throw error;
+      }
       listId = matched.binding.listId;
     }
 
@@ -743,6 +892,7 @@ export async function syncCaldavList(db, selection) {
         completion: sidecar.completion ?? null,
       };
       let savedAttemptId = null;
+      let attemptReleased = false;
       const persistAttempt = async (attempt) => {
         if (writesUsed >= MAX_WRITES_PER_PASS) {
           const error = new Error("CalDAV manual sync write cap reached for this pass.");
@@ -773,6 +923,43 @@ export async function syncCaldavList(db, selection) {
         invalidateReport();
         return saved;
       };
+      // Settle only the exact persisted attempt as soon as the wire response
+      // is known, before verification reads. A sent strong ETag records the
+      // resultEtag; a definite 412 releases that attempt but keeps dirty. A
+      // lost/unknown response performs neither and stays durable.
+      const persistPutResult = async (feedback) => {
+        if (!savedAttemptId || !isPlainObject(feedback)) return;
+        if (feedback.status === "sent") {
+          if (!isStrongEtag(feedback.etag)) return;
+          try {
+            await updateCaldavAttemptResult(db, {
+              taskId: sidecar.taskId,
+              listId,
+              attemptId: savedAttemptId,
+              etag: feedback.etag,
+              collection,
+              principal: wantedPrincipal,
+              username: wantedUsername,
+            });
+          } catch { /* keep the durable attempt unchanged */ }
+          return;
+        }
+        if (feedback.status === "conflict") {
+          try {
+            const released = await releaseCaldavAttempt(db, {
+              taskId: sidecar.taskId,
+              listId,
+              attemptId: savedAttemptId,
+              collection,
+              principal: wantedPrincipal,
+              username: wantedUsername,
+            });
+            if (released?.released === true || released?.reason === "already-released") {
+              attemptReleased = true;
+            }
+          } catch { /* keep the durable attempt for the final release path */ }
+        }
+      };
 
       let result;
       try {
@@ -787,6 +974,7 @@ export async function syncCaldavList(db, selection) {
           dtstamp,
           readInventory,
           persistAttempt,
+          persistPutResult,
         });
       } catch (error) {
         counts.error += 1;
@@ -876,9 +1064,42 @@ export async function syncCaldavList(db, selection) {
         const needsPull = result.applyLocal === true || !sameBase(sidecar, result);
         if (!needsPull) {
           if (sidecar.dirty === true) {
-            counts.partial += 1;
-            detail.outcome = "partial";
-            detail.reason = detail.reason ?? "local-pending";
+            let cleared;
+            try {
+              cleared = await clearCaldavReverted(db, {
+                taskId: sidecar.taskId,
+                listId,
+                collection,
+                uid: sidecar.uid,
+                href: sidecar.href,
+                revision: sidecar.revision,
+                expectedLocalBase: {
+                  baseETag: sidecar.baseETag ?? null,
+                  baseFields: sidecar.baseFields ?? null,
+                },
+                etag: result.baseETag,
+                remoteFields: result.baseFields,
+                mergedFields: result.fields,
+                principal: wantedPrincipal,
+                username: wantedUsername,
+              });
+            } catch (error) {
+              counts.error += 1;
+              detail.outcome = "error";
+              detail.reason = "converge-failed";
+              detail.errorName = error?.name ?? null;
+              details.push(detail);
+              continue;
+            }
+            if (cleared?.cleared === true) {
+              counts.completed += 1;
+              detail.outcome = "completed";
+            } else {
+              counts.partial += 1;
+              detail.outcome = "partial";
+              detail.reason = detail.reason
+                ?? (cleared?.reason ? `revert-${cleared.reason}` : "local-pending");
+            }
           } else {
             counts.completed += 1;
             detail.outcome = "completed";
@@ -931,7 +1152,7 @@ export async function syncCaldavList(db, selection) {
         }
       } else if (result.status === "conflict") {
         if (result.clearAttempt === true && result.attempt) {
-          if (savedAttemptId) {
+          if (savedAttemptId && !attemptReleased) {
             try {
               const released = await releaseCaldavAttempt(db, {
                 taskId: sidecar.taskId,
@@ -941,11 +1162,18 @@ export async function syncCaldavList(db, selection) {
                 principal: wantedPrincipal,
                 username: wantedUsername,
               });
-              detail.released = released?.released === true;
-              if (!released?.released) detail.releaseReason = released?.reason ?? "unknown";
+              if (released?.released === true || released?.reason === "already-released") {
+                detail.released = true;
+                attemptReleased = true;
+              } else {
+                detail.released = false;
+                detail.releaseReason = released?.reason ?? "unknown";
+              }
             } catch (error) {
               detail.releaseError = error?.name ?? null;
             }
+          } else if (attemptReleased) {
+            detail.released = true;
           }
         }
         counts.conflict += 1;
@@ -978,8 +1206,8 @@ export async function syncCaldavList(db, selection) {
                 principal: wantedPrincipal,
                 username: wantedUsername,
               });
-              detail.released = released?.released === true;
-              if (!released?.released) detail.releaseReason = released?.reason ?? "unknown";
+              detail.released = released?.released === true || released?.reason === "already-released";
+              if (!detail.released) detail.releaseReason = released?.reason ?? "unknown";
             } catch (error) {
               detail.releaseError = error?.name ?? null;
             }

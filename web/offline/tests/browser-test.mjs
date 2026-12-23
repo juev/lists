@@ -114,6 +114,20 @@ async function submitEdit(page) {
   await page.locator(".edit-form").evaluate(form => form.requestSubmit());
   await waitToast(page, "Task saved");
 }
+async function submitEditExpectError(page, pattern) {
+  await page.locator(".edit-form").evaluate(form => form.requestSubmit());
+  await page.waitForFunction(() => (document.querySelector(".form-error")?.textContent || "").trim().length > 0);
+  const message = await page.locator(".form-error").textContent();
+  if (pattern) assert.match(message, pattern);
+  return message;
+}
+async function broadcastChanged(page) {
+  await page.evaluate(() => {
+    const changeChannel = new BroadcastChannel("lists-offline");
+    changeChannel.postMessage({ type: "changed" });
+    changeChannel.close();
+  });
+}
 const toggleTask = (page, title) => findTask(page, title, ".check");
 const checkLabel = (page, title) => page.evaluate(t => {
   const article = [...document.querySelectorAll("#tasks .task")]
@@ -297,6 +311,78 @@ async function testConcurrentEdits(browser, origin) {
   db = await readDB(a);
   assert.match(db.tasks.find(row => row.title === "Title from B").done, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
   console.log("PASS stale Complete sets done explicitly instead of reopening latest");
+  await context.close();
+}
+
+async function testStaleEditorConflicts(browser, origin) {
+  console.log("== W6 regressions: stale editor refuses same-field overwrite, converges equal value, keeps drafts ==");
+  const context = await browser.newContext();
+  const a = await openPage(context, origin);
+  await addTask(a, "Stale title task");
+  const b = await openPage(context, origin);
+
+  await openEdit(a, "Stale title task");
+  await a.locator('.edit-form input[name="title"]').fill("Draft title from A");
+  await openEdit(b, "Stale title task");
+  await b.locator('.edit-form input[name="title"]').fill("Remote title from B");
+  await submitEdit(b);
+  await a.waitForTimeout(300);
+  assert.equal(await a.locator('.edit-form input[name="title"]').inputValue(), "Draft title from A");
+  const beforeTitleConflict = await readAllDB(a);
+  const titleMessage = await submitEditExpectError(a, /Title changed in another tab or sync/);
+  assert.match(titleMessage, /draft/i);
+  assert.match(titleMessage, /Cancel|match|review/i);
+  assert.equal(await a.locator('.edit-form input[name="title"]').inputValue(), "Draft title from A");
+  const afterTitleConflict = await readAllDB(a);
+  assert.deepEqual(afterTitleConflict, beforeTitleConflict, "title conflict writes nothing atomically");
+  assert.equal(afterTitleConflict.tasks.find(row => row.title === "Remote title from B").title, "Remote title from B");
+  await a.locator(".edit-form .link", { hasText: "Cancel" }).click();
+  console.log("PASS real second tab same-title edit refuses stale overwrite, keeps draft/editor, writes nothing");
+
+  await addTask(a, "Converge task");
+  await b.waitForFunction(t => [...document.querySelectorAll("#tasks .title-text")].some(el => el.textContent === t), "Converge task");
+  await openEdit(a, "Converge task");
+  await a.locator('.edit-form input[name="title"]').fill("Same new title");
+  await openEdit(b, "Converge task");
+  await b.locator('.edit-form input[name="title"]').fill("Same new title");
+  await submitEdit(b);
+  await a.waitForTimeout(300);
+  assert.equal(await a.locator('.edit-form input[name="title"]').inputValue(), "Same new title");
+  await submitEdit(a);
+  let db = await readAllDB(a);
+  assert.deepEqual(db.tasks.filter(row => row.title === "Same new title").map(row => row.title), ["Same new title"]);
+  assert.equal(db.tasks.some(row => row.title === "Converge task"), false);
+  console.log("PASS stale draft matching the remote value converges and saves without conflict");
+
+  await addTask(a, "Stale notes task");
+  await b.waitForFunction(t => [...document.querySelectorAll("#tasks .title-text")].some(el => el.textContent === t), "Stale notes task");
+  await openEdit(a, "Stale notes task");
+  await a.locator('.edit-form textarea[name="notes"]').fill("Draft notes from A");
+  const notesRow = (await readAllDB(a)).tasks.find(row => row.title === "Stale notes task");
+  await putRecord(b, "tasks", { ...notesRow, notes: "Remote notes from B" });
+  await broadcastChanged(b);
+  await a.waitForTimeout(300);
+  assert.equal(await a.locator('.edit-form textarea[name="notes"]').inputValue(), "Draft notes from A");
+  const beforeNotesConflict = await readAllDB(a);
+  const notesMessage = await submitEditExpectError(a, /Notes changed in another tab or sync/);
+  assert.match(notesMessage, /draft/i);
+  assert.equal(await a.locator('.edit-form textarea[name="notes"]').inputValue(), "Draft notes from A");
+  const afterNotesConflict = await readAllDB(a);
+  assert.deepEqual(afterNotesConflict, beforeNotesConflict, "notes conflict writes nothing atomically");
+  assert.equal(afterNotesConflict.tasks.find(row => row.title === "Stale notes task").notes, "Remote notes from B");
+  await a.locator(".edit-form .link", { hasText: "Cancel" }).click();
+  console.log("PASS remote IndexedDB note write + broadcast conflicts, retains note draft, writes nothing");
+
+  await putRecord(b, "tasks", task("crlf-task", { title: "CRLF task", notes: "line1\r\nline2" }));
+  await broadcastChanged(b);
+  await a.waitForFunction(() => [...document.querySelectorAll("#tasks .title-text")].some(el => el.textContent === "CRLF task"));
+  await openEdit(a, "CRLF task");
+  assert.equal(await a.locator('.edit-form textarea[name="notes"]').inputValue(), "line1\nline2");
+  await a.locator('.edit-form textarea[name="notes"]').fill("line1\nline2 changed");
+  await submitEdit(a);
+  db = await readAllDB(a);
+  assert.equal(db.tasks.find(row => row.id === "crlf-task").notes, "line1\nline2 changed");
+  console.log("PASS editing notes from a CRLF record saves without a false conflict");
   await context.close();
 }
 
@@ -1094,6 +1180,7 @@ async function main() {
   try {
     await testWorkerAndOffline(browser, origin, started.requests);
     await testConcurrentEdits(browser, origin);
+    await testStaleEditorConflicts(browser, origin);
     await testImport(browser, origin, started.requests);
     await testMobileFirst(browser, origin, started.requests);
     await testMobileLongListAndFocus(browser, origin);

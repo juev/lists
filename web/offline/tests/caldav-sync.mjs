@@ -466,6 +466,41 @@ async function runLoopback(origin, server) {
   assert.equal(server.resources.get(targetPath).data.includes("SUMMARY:Mine"), true);
   console.log("PASS loopback 412 same-fields race: conservative refusal to ack");
 
+  for (const conflict of [false, true]) {
+    server.reset();
+    const base = server.nextEtag();
+    server.resources.set(targetPath, { data: todoIcs({ title: "Base" }), etag: base });
+    if (conflict) server.armRace({ data: todoIcs({ title: "Mine" }) });
+    let response;
+    let stored;
+    let reads = 0;
+    const sidecar = makeSidecar(origin, { baseETag: base, baseFields: fields({ title: "Base" }), revision: 3 });
+    const first = await syncVtodo({
+      ...baseOptions, sidecar, local: fields({ title: "Mine" }),
+      persistAttempt: value => { stored = value; },
+      persistPutResult: async value => {
+        assert.equal(reads, 1, "result must be committed before verification");
+        response = value;
+        stored = conflict ? null : { ...stored, resultEtag: value.etag };
+      },
+      readInventory: args => {
+        if (++reads === 1) return reader(args);
+        throw new Error("lost verification response");
+      },
+    });
+    assert.equal(response?.status, conflict ? "conflict" : "sent");
+    assert.equal(first.clearAttempt, conflict);
+    assert.equal(first.status, conflict ? "conflict" : "unverified");
+    if (conflict) continue;
+    assert.equal(stored.resultEtag, server.resources.get(targetPath).etag);
+    server.resources.get(targetPath).etag = server.nextEtag();
+    const recovered = await syncVtodo({ ...baseOptions, sidecar: { ...sidecar, attempt: stored } });
+    assert.equal(recovered.ack?.ack, false, "same fields at a newer unknown ETag do not acknowledge a known response");
+    assert.equal(recovered.reason, "newer-revision");
+    assert.equal(server.log.put.length, 1);
+  }
+  console.log("PASS definitive PUT result persists before failed verification; rejected or superseded attempts are not acknowledged");
+
   // Existing known object missing on remote stays untouched.
   server.reset();
   persisted = [];

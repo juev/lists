@@ -168,6 +168,27 @@ function localBaselineMatches(sidecar, expected) {
   return FIELDS.every((field) => normalized[field] === expected.baseFields[field]);
 }
 
+function localFieldsFromTask(task, sidecar) {
+  if (!isPlainObject(task)) return null;
+  let fields;
+  try {
+    fields = normalizeFields({
+      title: task.title,
+      notes: task.notes,
+      start: task.start ?? null,
+      due: task.due ?? null,
+      completion: sidecar?.completion ?? null,
+    });
+  } catch {
+    return null;
+  }
+  const done = task.done;
+  const open = done === null || done === undefined || done === false || done === "";
+  if (typeof done !== "string" && !open) return null;
+  if (open !== (fields.completion === null)) return null;
+  return fields;
+}
+
 function completionToLocalDone(existingDone, previousCompletion, nextCompletion) {
   const previous = previousCompletion ?? null;
   const next = nextCompletion ?? null;
@@ -311,7 +332,7 @@ export async function recordCaldavAttempt(db, options) {
   const wantedPrincipal = requestedIdentity(options.principal, "principal");
   const wantedUsername = requestedIdentity(options.username, "username");
 
-  return runTransaction(db, [BINDINGS, SIDECARS], "readwrite", async (tx) => {
+  return runTransaction(db, ["tasks", BINDINGS, SIDECARS], "readwrite", async (tx) => {
     const bindingRow = await request(tx.objectStore(BINDINGS).get(options.listId));
     if (!bindingRow) throw new Error("CalDAV list is not bound.");
     const collection = bindingCollection(bindingRow);
@@ -339,6 +360,16 @@ export async function recordCaldavAttempt(db, options) {
       throw new Error("A CalDAV attempt is already recorded for this task.");
     }
 
+    const task = await request(tx.objectStore("tasks").get(options.taskId));
+    if (!task) throw new Error("CalDAV bound task is missing.");
+    if (task.id !== options.taskId || task.list !== options.listId) {
+      throw new Error("CalDAV bound task identity does not match the requested task and list.");
+    }
+    const observedLocalFields = localFieldsFromTask(task, current);
+    if (!observedLocalFields) {
+      throw new TypeError("CalDAV task local fields are malformed.");
+    }
+
     const attempt = {
       id,
       revision: current.revision,
@@ -348,6 +379,7 @@ export async function recordCaldavAttempt(db, options) {
       body,
       baseETag,
       resultEtag,
+      observedLocalFields,
     };
     await request(store.put({ ...current, attempt }));
     return attempt;
@@ -419,33 +451,56 @@ export async function applyCaldavAck(db, options) {
       }
     }
 
-    const newer = current.revision > stored.revision;
+    let observedLocalFields;
+    try {
+      observedLocalFields = normalizeFields(stored.observedLocalFields);
+    } catch {
+      return { applied: false, reason: "malformed-state", sidecar: current };
+    }
+    if (!Number.isInteger(current.revision) || current.revision < 1) {
+      return { applied: false, reason: "malformed-state", sidecar: current };
+    }
+
+    const taskStore = tx.objectStore("tasks");
+    const task = await request(taskStore.get(options.taskId));
+    if (!task) return { applied: false, reason: "identity-mismatch", sidecar: current };
+    if (task.id !== options.taskId || task.list !== options.listId) {
+      return { applied: false, reason: "identity-mismatch", sidecar: current };
+    }
+    const actualLocalFields = localFieldsFromTask(task, current);
+    if (!actualLocalFields) {
+      return { applied: false, reason: "malformed-state", sidecar: current };
+    }
+
+    // Three-way acknowledgement: carry each verified remote-only field when
+    // the local side still matches what the attempt observed; keep newer local
+    // values and leave them pending against the advanced remote baseline.
+    const mergedFields = {};
+    let pendingLocal = false;
+    for (const field of FIELDS) {
+      const localValue = actualLocalFields[field];
+      const value = localValue === observedLocalFields[field] ? ackFields[field] : localValue;
+      mergedFields[field] = value;
+      if (value !== ackFields[field]) pendingLocal = true;
+    }
+    const done = completionToLocalDone(task.done, actualLocalFields.completion, mergedFields.completion);
+    const updatedTask = {
+      ...task,
+      title: mergedFields.title,
+      notes: mergedFields.notes,
+      start: mergedFields.start,
+      due: mergedFields.due,
+      done,
+    };
+    await request(taskStore.put(updatedTask));
     const updated = {
       ...current,
       baseETag: options.etag,
       baseFields: ackFields,
       attempt: null,
+      completion: mergedFields.completion,
+      dirty: pendingLocal,
     };
-    if (!newer) {
-      const taskStore = tx.objectStore("tasks");
-      const task = await request(taskStore.get(options.taskId));
-      if (!task) throw new Error("CalDAV bound task is missing.");
-      if (task.id !== options.taskId || task.list !== options.listId) {
-        throw new Error("CalDAV bound task identity does not match the requested task and list.");
-      }
-      const done = completionToLocalDone(task.done, current.completion, ackFields.completion);
-      const updatedTask = {
-        ...task,
-        title: ackFields.title,
-        notes: ackFields.notes,
-        start: ackFields.start,
-        due: ackFields.due,
-        done,
-      };
-      await request(taskStore.put(updatedTask));
-      updated.dirty = false;
-      updated.completion = ackFields.completion;
-    }
     await request(store.put(updated));
     return { applied: true, reason: null, sidecar: updated };
   });

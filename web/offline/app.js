@@ -153,7 +153,17 @@ async function addTask(title, listId) {
     throw err;
   }
 }
-async function updateTask(id, apply) {
+class TaskConflictError extends Error {
+  constructor(fields) {
+    const names = fields.map(field => field === "title" ? "Title" : field === "notes" ? "Notes" : field);
+    const label = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0];
+    super(`${label} changed in another tab or sync. Nothing was saved; your draft is still here. Match the latest value and save again, or copy your draft and Cancel to review the task.`);
+    this.name = "TaskConflictError";
+    this.fields = fields;
+  }
+}
+async function updateTask(id, apply, options = {}) {
+  const expected = options.expected || null;
   const db = await openDB();
   const tx = db.transaction(taskTransactionStores(), "readwrite");
   const done = txDone(tx);
@@ -161,6 +171,11 @@ async function updateTask(id, apply) {
     const current = await requestPromise(tx.objectStore("tasks").get(id));
     if (!current) throw new Error("This task no longer exists.");
     const updated = apply(current);
+    if (expected) {
+      const conflicts = Object.keys(expected).filter(field =>
+        current[field] !== expected[field] && updated[field] !== current[field]);
+      if (conflicts.length) throw new TaskConflictError(conflicts);
+    }
     tx.objectStore("tasks").put(updated);
     await caldavStore.recordCaldavEdit(tx, current, updated);
     await done;
@@ -276,10 +291,13 @@ function renderEditForm(editing) {
       render();
       return;
     }
+    const expected = {};
+    if ("title" in patch) expected.title = editing.observed.title;
+    if ("notes" in patch) expected.notes = editing.observed.notes;
     error.textContent = "";
     save.disabled = true;
     try {
-      await updateTask(editing.id, current => ({ ...current, ...patch }));
+      await updateTask(editing.id, current => ({ ...current, ...patch }), { expected });
       state.editing = null;
       notifyChanged();
       await load();
@@ -327,7 +345,11 @@ function renderTasks() {
       type: "button", class: "link edit-btn", "aria-label": `Edit ${task.title}`, text: "Edit",
       onclick: () => {
         const notes = normalizeText(task.notes);
-        state.editing = { id: task.id, baseTitle: task.title, baseNotes: notes, title: task.title, notes };
+        state.editing = {
+          id: task.id, baseTitle: task.title, baseNotes: notes,
+          observed: { title: task.title, notes: task.notes },
+          title: task.title, notes,
+        };
         render();
         const input = els.tasks.querySelector('.edit-form input[name="title"]');
         if (input) input.focus();

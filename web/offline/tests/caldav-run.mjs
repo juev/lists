@@ -119,6 +119,8 @@ function createDavServer(appOrigin) {
   let loseNextPut = false;
   let failVerifyAfterLost = false;
   let failNextReports = 0;
+  let failReportsAfterPut = 0;
+  let delayNextReportMs = 0;
   let raceNextPut = null;
   let putDelayMs = 0;
   let delayNextPut = false;
@@ -168,6 +170,11 @@ function createDavServer(appOrigin) {
       headers: { ...req.headers }, body,
     });
     if (req.method === "REPORT") {
+      if (delayNextReportMs > 0) {
+        const wait = delayNextReportMs;
+        delayNextReportMs = 0;
+        await sleep(wait);
+      }
       if (failNextReports > 0) {
         failNextReports -= 1;
         send(res, 500, "text/plain", "temporary report failure");
@@ -177,6 +184,10 @@ function createDavServer(appOrigin) {
       return;
     }
     if (req.method === "PUT") {
+      if (failReportsAfterPut > 0) {
+        failNextReports += failReportsAfterPut;
+        failReportsAfterPut = 0;
+      }
       if (delayNextPut) {
         delayNextPut = false;
         await sleep(putDelayMs);
@@ -247,6 +258,8 @@ function createDavServer(appOrigin) {
     armLost(value = true) { loseNextPut = value; },
     armFailVerifyAfterLost(value = true) { failVerifyAfterLost = value; },
     armFailReports(count = 1) { failNextReports = count; },
+    armFailReportAfterPut(count = 1) { failReportsAfterPut = count; },
+    armDelayNextReport(ms = 100) { delayNextReportMs = ms; },
     armRace(data) { raceNextPut = { data }; },
     armPutDelay(ms) { putDelayMs = ms; delayNextPut = true; },
     reset() {
@@ -256,6 +269,8 @@ function createDavServer(appOrigin) {
       loseNextPut = false;
       failVerifyAfterLost = false;
       failNextReports = 0;
+      failReportsAfterPut = 0;
+      delayNextReportMs = 0;
       raceNextPut = null;
       putDelayMs = 0;
       delayNextPut = false;
@@ -1016,6 +1031,268 @@ async function testTwoContextSameFieldClash(browser, appOrigin, dav) {
   console.log("PASS two-context same-field clash reports conflict and overwrites neither side");
 }
 
+async function testCollectionAliasRejected(browser, appOrigin, dav) {
+  console.log("== bound collection alias rejected before REPORT/PUT; exact canonical still syncs");
+  dav.reset();
+  const canonical = `${davOrigin}/dav/cal:1/`;
+  const alias = `${davOrigin}/dav/cal%3A1/`;
+  const pathname = "/dav/cal:1/alias.ics";
+  const seededData = todoIcs({ uid: "alias-uid", title: "Alias base" });
+  dav.seed(pathname, seededData);
+  const { context, page } = await freshScenario(browser, appOrigin);
+  const initial = await page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, canonical));
+  assert.equal(initial.createdList, true);
+  assert.equal(initial.collection, canonical);
+  assert.equal(initial.counts.completed, 1);
+
+  await page.evaluate(async () => {
+    const db = await window.__cr.openDb();
+    try { await window.__cr.editTask(db, "alias-uid", { title: "Local edit" }); }
+    finally { db.close(); }
+  });
+  const before = await readStores(page);
+  dav.log.length = 0;
+  const rejected = await page.evaluate(async (selection) => {
+    try { return { ok: true, value: await window.__cr.sync(selection) }; }
+    catch (error) { return { ok: false, name: error?.name ?? null, code: error?.code ?? null, message: error?.message ?? null }; }
+  }, makeSelection(davOrigin, alias));
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, "collection-mismatch");
+  assert.equal(dav.log.length, 0, "collection alias must not issue REPORT or PUT to either URL");
+  assert.equal(dav.log.filter((item) => item.method === "PUT").length, 0);
+  assert.deepEqual(await readStores(page), before, "alias rejection mutates no local row");
+  assert.equal(dav.get(pathname).data, seededData, "alias rejection leaves remote object untouched");
+
+  dav.log.length = 0;
+  const exact = await page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, canonical));
+  assert.equal(exact.createdList, false);
+  assert.equal(exact.collection, canonical);
+  assert.equal(exact.writes, 1);
+  assert.equal(dav.log.filter((item) => item.method === "PUT").length, 1);
+  assert.equal(dav.log.find((item) => item.method === "PUT").path, pathname);
+  assert.match(dav.get(pathname).data, /SUMMARY:Local edit/);
+  await context.close();
+  console.log("PASS decoded-identity alias is rejected conservatively; exact canonical wire URL still writes");
+}
+
+async function testRevertedEditClearsOnlyConverged(browser, appOrigin, dav) {
+  console.log("== reverted edit clears pending on converged CAS; concurrent newer edit stays pending");
+  dav.reset();
+  const collection = `${davOrigin}/dav/cal/`;
+  const pathname = "/dav/cal/revert.ics";
+  const baseData = todoIcs({ uid: "revert-uid", title: "Base" });
+  const baseEtag = dav.seed(pathname, baseData);
+  const first = await freshScenario(browser, appOrigin);
+  await first.page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection));
+  await first.page.evaluate(async () => {
+    const db = await window.__cr.openDb();
+    try {
+      await window.__cr.editTask(db, "revert-uid", { title: "Changed" });
+      await window.__cr.editTask(db, "revert-uid", { title: "Base" });
+    } finally { db.close(); }
+  });
+  let stores = await readStores(first.page);
+  assert.equal(sidecarFor(stores, "revert-uid").dirty, true);
+  assert.equal(sidecarFor(stores, "revert-uid").revision, 3);
+
+  dav.log.length = 0;
+  const reverted = await first.page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection));
+  assert.equal(reverted.writes, 0, "reverted edit needs no PUT");
+  assert.equal(reverted.counts.completed, 1);
+  assert.equal(reverted.counts.partial, 0);
+  assert.equal(reverted.counts.pending, 0);
+  assert.equal(reverted.counts.error, 0);
+  assert.equal(dav.log.filter((item) => item.method === "PUT").length, 0);
+  assert.equal(dav.log.filter((item) => item.method === "REPORT").length, 1);
+  stores = await readStores(first.page);
+  const cleanSidecar = sidecarFor(stores, "revert-uid");
+  assert.equal(cleanSidecar.dirty, false, "converged reverted edit is no longer pending");
+  assert.equal(cleanSidecar.revision, 3);
+  assert.equal(cleanSidecar.attempt, null);
+  assert.equal(cleanSidecar.baseETag, baseEtag);
+  assert.deepEqual(cleanSidecar.baseFields, {
+    title: "Base", notes: "", start: null, due: null, completion: null,
+  });
+  assert.equal(taskFor(stores, "revert-uid").title, "Base");
+  assert.equal(dav.get(pathname).data, baseData);
+  await first.context.close();
+
+  // Concurrent newer edit during the pass: the stale snapshot must not clear it.
+  dav.reset();
+  const collection2 = `${davOrigin}/dav/cal/`;
+  dav.seed("/dav/cal/a-write.ics", todoIcs({ uid: "a-write", title: "Base A" }));
+  dav.seed("/dav/cal/z-revert.ics", todoIcs({ uid: "z-revert", title: "Base Z" }));
+  const second = await freshScenario(browser, appOrigin);
+  const initial = await second.page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection2));
+  assert.equal(initial.counts.completed, 2);
+  await second.page.evaluate(async () => {
+    const db = await window.__cr.openDb();
+    try {
+      await window.__cr.editTask(db, "a-write", { title: "Changed A" });
+      await window.__cr.editTask(db, "z-revert", { title: "Tmp" });
+      await window.__cr.editTask(db, "z-revert", { title: "Base Z" });
+    } finally { db.close(); }
+  });
+  dav.log.length = 0;
+  dav.armPutDelay(350);
+  await second.page.evaluate((selection) => window.__cr.startSync(selection),
+    makeSelection(davOrigin, collection2));
+  await waitFor(() => dav.log.some((item) => item.method === "PUT"));
+  await second.page.evaluate(async () => {
+    const db = await window.__cr.openDb();
+    try { await window.__cr.editTask(db, "z-revert", { title: "Newer Z" }); }
+    finally { db.close(); }
+  });
+  const raced = await second.page.evaluate(() => window.__runSync);
+  assert.equal(raced.writes, 1);
+  assert.equal(raced.counts.partial, 1);
+  assert.equal(raced.counts.pending, 1);
+  assert.equal(raced.counts.error, 0);
+  stores = await readStores(second.page);
+  const racedSidecar = sidecarFor(stores, "z-revert");
+  assert.equal(racedSidecar.dirty, true, "newer revision is not cleared by stale convergence CAS");
+  assert.equal(racedSidecar.revision, 4);
+  assert.equal(taskFor(stores, "z-revert").title, "Newer Z");
+  assert.equal(racedSidecar.baseFields.title, "Base Z");
+  assert.ok(!racedSidecar.dirty || racedSidecar.attempt === null);
+
+  dav.log.length = 0;
+  const next = await second.page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection2));
+  assert.equal(next.writes, 1);
+  assert.equal(next.counts.pending, 0);
+  assert.equal(dav.log.filter((item) => item.method === "PUT").length, 1);
+  stores = await readStores(second.page);
+  assert.equal(sidecarFor(stores, "z-revert").dirty, false);
+  assert.match(dav.get("/dav/cal/z-revert.ics").data, /SUMMARY:Newer Z/);
+  await second.context.close();
+  console.log("PASS reverted dirty clears only when local/remote/base converge under exact CAS without a write");
+}
+
+async function testPrincipalQueryRejected(browser, appOrigin, dav) {
+  console.log("== discovered principal with query/fragment is rejected before network or binding persistence");
+  dav.reset();
+  const collection = `${davOrigin}/dav/cal/`;
+  dav.seed("/dav/cal/principal.ics", todoIcs({ uid: "principal-uid", title: "Principal" }));
+  const { context, page } = await freshScenario(browser, appOrigin);
+  const badPrincipals = [
+    `/principals/probe/?token=${PASSWORD}`,
+    "/principals/probe/?auth=Bearer%20secret",
+    "/principals/probe/#fragment",
+  ];
+  for (const principal of badPrincipals) {
+    const rejected = await page.evaluate(async (selection) => {
+      try { return { ok: true, value: await window.__cr.sync(selection) }; }
+      catch (error) { return { ok: false, name: error?.name ?? null, message: error?.message ?? null }; }
+    }, makeSelection(davOrigin, collection, { principal }));
+    assert.equal(rejected.ok, false, `principal ${principal} must be rejected`);
+    assert.equal(rejected.name, "TypeError");
+    assert.match(rejected.message, /principal/i);
+    assert.equal(dav.log.length, 0, "rejected principal performs no network request");
+  }
+  const stores = await readStores(page);
+  assert.equal(stores.caldavBindings.length, 0);
+  assert.equal(stores.tasks.length, 0);
+  const serialized = JSON.stringify(stores);
+  assert.equal(serialized.includes(PASSWORD), false, "no credential-bearing query persisted");
+  assert.equal(serialized.includes("token="), false);
+  assert.equal(serialized.includes("auth="), false);
+  await context.close();
+  console.log("PASS discovered principal query/fragment rejected at runner boundary; nothing persisted");
+}
+
+async function testPersistedPutResultAnd412FailedReport(browser, appOrigin, dav) {
+  console.log("== put result persists before failed verification; 412 releases once and stays conflict");
+  dav.reset();
+  const collection = `${davOrigin}/dav/cal/`;
+  const pathname = "/dav/cal/result.ics";
+  const etag1 = dav.seed(pathname, todoIcs({ uid: "result-uid", title: "Base" }));
+  const { context, page } = await freshScenario(browser, appOrigin);
+  await page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection));
+  await page.evaluate(async () => {
+    const db = await window.__cr.openDb();
+    try { await window.__cr.editTask(db, "result-uid", { title: "Sent title" }); }
+    finally { db.close(); }
+  });
+  dav.log.length = 0;
+  dav.armFailReportAfterPut(1);
+  const unverified = await page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection));
+  assert.equal(unverified.writes, 1);
+  assert.equal(unverified.counts.error, 1);
+  assert.equal(unverified.counts.pending, 1);
+  assert.equal(dav.log.filter((item) => item.method === "PUT").length, 1);
+  const etag2 = dav.get(pathname).etag;
+  assert.notEqual(etag2, etag1);
+  assert.match(dav.get(pathname).data, /SUMMARY:Sent title/);
+  let stores = await readStores(page);
+  let sidecar = sidecarFor(stores, "result-uid");
+  assert.equal(sidecar.dirty, true);
+  assert.equal(sidecar.attempt.resultEtag, etag2,
+    "strong response ETag is committed to the exact attempt before verification");
+  assert.equal(sidecar.attempt.baseETag, etag1);
+  assert.equal(sidecar.baseETag, etag1);
+
+  const etag3 = dav.update(pathname, dav.get(pathname).data);
+  assert.notEqual(etag3, etag2);
+  dav.log.length = 0;
+  const later = await page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection));
+  assert.equal(later.writes, 0);
+  assert.equal(later.counts.conflict, 1, "known response ETag does not acknowledge a later ETag");
+  assert.equal(later.counts.pending, 1);
+  assert.equal(later.counts.error, 0);
+  assert.equal(dav.log.filter((item) => item.method === "PUT").length, 0);
+  stores = await readStores(page);
+  sidecar = sidecarFor(stores, "result-uid");
+  assert.equal(sidecar.dirty, true);
+  assert.equal(sidecar.attempt.resultEtag, etag2);
+  assert.equal(taskFor(stores, "result-uid").title, "Sent title");
+  await context.close();
+
+  // 412 with failed verification REPORT: attempt was already released once
+  // before the read; final conflict path tolerates that and still counts conflict.
+  dav.reset();
+  const fourPath = "/dav/cal/four.ics";
+  dav.seed(fourPath, todoIcs({ uid: "four-uid", title: "Base four" }));
+  const second = await freshScenario(browser, appOrigin);
+  await second.page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection));
+  await second.page.evaluate(async () => {
+    const db = await window.__cr.openDb();
+    try { await window.__cr.editTask(db, "four-uid", { title: "Mine four" }); }
+    finally { db.close(); }
+  });
+  dav.log.length = 0;
+  dav.armRace(todoIcs({ uid: "four-uid", title: "Other four" }));
+  dav.armFailReportAfterPut(1);
+  const conflicted = await second.page.evaluate((selection) => window.__cr.sync(selection),
+    makeSelection(davOrigin, collection));
+  assert.equal(conflicted.writes, 1);
+  assert.equal(conflicted.counts.conflict, 1, "definite 412 remains a conflict even if verification fails");
+  assert.equal(conflicted.counts.error, 0);
+  assert.equal(conflicted.counts.pending, 1);
+  assert.equal(conflicted.counts.completed, 0);
+  assert.equal(dav.log.filter((item) => item.method === "PUT").length, 1);
+  assert.match(dav.get(fourPath).data, /SUMMARY:Other four/);
+  stores = await readStores(second.page);
+  sidecar = sidecarFor(stores, "four-uid");
+  assert.equal(sidecar.attempt, null, "exact 412 attempt released before failed verification");
+  assert.equal(sidecar.dirty, true);
+  assert.equal(taskFor(stores, "four-uid").title, "Mine four");
+  assert.equal(sidecar.baseFields.title, "Base four");
+  const conflictDetail = conflicted.details.find((item) => item.taskId === "four-uid");
+  assert.equal(conflictDetail.released, true, "already released attempt is tolerated without false error");
+  await second.context.close();
+  console.log("PASS response result persists exactly; 412 released once before failed read still counts conflict");
+}
+
 // --- Optional real Radicale 3.9.4 -------------------------------------------
 
 async function freePort() {
@@ -1202,6 +1479,10 @@ async function main() {
     await testWriteCapPending(browser, appOrigin, dav);
     await testLocksAndTwoPages(browser, appOrigin, dav);
     await testTwoContextSameFieldClash(browser, appOrigin, dav);
+    await testCollectionAliasRejected(browser, appOrigin, dav);
+    await testRevertedEditClearsOnlyConverged(browser, appOrigin, dav);
+    await testPrincipalQueryRejected(browser, appOrigin, dav);
+    await testPersistedPutResultAnd412FailedReport(browser, appOrigin, dav);
     await testRealRadicale(browser, appOrigin);
     assert.deepEqual(pageErrors, []);
     console.log("ALL CHECKS PASSED");

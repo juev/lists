@@ -596,14 +596,26 @@ export async function syncVtodo(options = {}) {
     putInfo = { status: resultKind, httpStatus: Number.isInteger(error?.status) ? error.status : null, etag: null };
   }
 
+  if (resultKind !== "lost" && opts.persistPutResult) {
+    try {
+      await opts.persistPutResult(putInfo);
+    } catch (error) {
+      return outcome({
+        status: "unverified", action: mode, wrote: true, requests, uid, href: expectedHref,
+        reason: "put-result-not-persisted", baseETag: rawBaseETag, baseFields, fresh,
+        attempt, put: putInfo, clearAttempt: resultKind === "conflict", error: errorInfo(error),
+      });
+    }
+  }
+
   let verifyReport;
   try {
     verifyReport = await read();
   } catch (error) {
     return outcome({
-      status: "unverified", action: mode, wrote: true, requests, uid, href: expectedHref,
-      reason: "verification-read-failed", baseETag: rawBaseETag, baseFields, fresh,
-      attempt, put: putInfo, clearAttempt: false, error: errorInfo(error),
+      status: resultKind === "conflict" ? "conflict" : "unverified", action: mode, wrote: true, requests, uid, href: expectedHref,
+      reason: resultKind === "conflict" ? "precondition-failed" : "verification-read-failed", baseETag: rawBaseETag, baseFields, fresh,
+      attempt, put: putInfo, clearAttempt: resultKind === "conflict", error: errorInfo(error),
     });
   }
   const verifiedTarget = resolveInventoryTarget(verifyReport, identity);
