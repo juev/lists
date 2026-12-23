@@ -1,0 +1,16 @@
+{"v":2,"device":"1472e9d06223","seq":2,"count":15}
+{"k":"task","i":"01a2a4ce-fe9d-75ab-998b-984baf5a2764","f":"title","v":"Call electrician about outlets","t":"01a2a4cefee3-0000-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fe8e-7236-b4cd-abd1e0feb25b","f":"due","v":"2026-12-29T18:00","t":"01a2a4cefee4-0000-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fea2-7074-9be3-fd28492c6756","f":"notes","v":"Read sections 2 and 4.\n\n> Check the delivery dates against the contract.\n\nAsk about the revised schedule.","t":"01a2a4cefee5-0000-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fea2-7074-9be3-fd28492c6756","f":"tag:urgent","v":true,"t":"01a2a4cefee5-0001-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee6-7619-bf90-f84fbfd8ce5a","f":"parent","v":"01a2a4ce-fe8e-7236-b4cd-abd1e0feb25b","t":"01a2a4cefee6-0000-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee6-7619-bf90-f84fbfd8ce5a","f":"list","v":"inbox","t":"01a2a4cefee6-0001-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee6-7619-bf90-f84fbfd8ce5a","f":"pos","v":"V","t":"01a2a4cefee6-0002-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee6-7619-bf90-f84fbfd8ce5a","f":"title","v":"Compare prices","t":"01a2a4cefee6-0003-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-feb7-72b6-bbff-28d66063408f","f":"priority","v":2,"t":"01a2a4cefee7-0000-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee8-73f7-980c-9e00f60edfb0","f":"list","v":"01a2a4ce-fe89-7480-b50d-ce2b59ab569a","t":"01a2a4cefee8-0000-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee8-73f7-980c-9e00f60edfb0","f":"pos","v":"07","t":"01a2a4cefee8-0001-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee8-73f7-980c-9e00f60edfb0","f":"title","v":"Buy sandpaper","t":"01a2a4cefee8-0002-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee8-73f7-980c-9e00f60edfb0","f":"due","v":"2026-12-29","t":"01a2a4cefee8-0003-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee8-73f7-980c-9e00f60edfb0","f":"priority","v":2,"t":"01a2a4cefee8-0004-1472e9d06223"}
+{"k":"task","i":"01a2a4ce-fee8-73f7-980c-9e00f60edfb0","f":"tag:renovate","v":true,"t":"01a2a4cefee8-0005-1472e9d06223"}
