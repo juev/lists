@@ -50,6 +50,8 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       NDK_VERSION: 28.2.13676358
+      ANDROID_CARGO_NDK_VERSION: 4.1.2
+      LISTS_ANDROID_ABIS: arm64-v8a x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,7 +99,7 @@ jobs:
         with:
           workspaces: core
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version 4.1.2 --locked
+        run: cargo install cargo-ndk --version "$ANDROID_CARGO_NDK_VERSION" --locked
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       # Robolectric fetches its android-all jars at test time, hundreds of megabytes from
       # Maven Central, and rate limits there (HTTP 429) fail the tests (#477). Gradle's own
@@ -106,8 +108,48 @@ jobs:
         with:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ runner.os }}-${{ hashFiles('android/app/build.gradle.kts') }}
+      # Hash native inputs (including the API level in the build script), not the Kotlin app.
+      - name: Compute the Android core cache key
+        id: native-key
+        shell: bash
+        run: |
+          tree="$(git ls-tree -r HEAD -- core scripts/build-android.sh rust-toolchain.toml)"
+          compiler="$(rustc -vV)"
+          platform="$(uname -sm)"
+          inputs="$(printf '%s\n' "$tree" "$compiler" "$platform" \
+            "$NDK_VERSION" "$ANDROID_CARGO_NDK_VERSION" "$LISTS_ANDROID_ABIS" | sha256sum | cut -d ' ' -f 1)"
+          echo "key=android-core-v1-$inputs" >> "$GITHUB_OUTPUT"
+      - name: Restore the generated Android core
+        id: native-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            android/app/src/main/jniLibs
+            android/app/src/main/java/uniffi
+          key: ${{ steps.native-key.outputs.key }}
+      - name: Build the Android core unless the cache is complete
+        env:
+          CACHE_HIT: ${{ steps.native-cache.outputs.cache-hit }}
+        run: |
+          app="android/app/src/main"
+          complete=false
+          if [[ "$CACHE_HIT" == 'true' && -s "$app/java/uniffi/lists_core/lists_core.kt" ]]; then
+            complete=true
+            read -ra abis <<< "$LISTS_ANDROID_ABIS"
+            for abi in "${abis[@]}"; do
+              [[ -s "$app/jniLibs/$abi/liblists_core.so" ]] || complete=false
+            done
+          fi
+          if [[ "$complete" == 'true' ]]; then
+            echo 'Using the cached generated Android core'
+          else
+            rm -rf "$app/jniLibs" "$app/java/uniffi"
+            ./scripts/build-android.sh
+          fi
       - name: Build the debug APK
-        run: make android
+        run: |
+          cd android
+          ./gradlew --quiet testDebugUnitTest -Proborazzi.test.verify=true assembleDebug
       - name: Upload Android screenshot differences
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
