@@ -1,4 +1,3 @@
-// Temporary CI control: Kotlin-only change.
 package org.evsyukov.lists
 
 import android.annotation.SuppressLint
