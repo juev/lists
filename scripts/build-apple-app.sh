@@ -29,10 +29,22 @@ else
     export LISTS_TEAM_ID="" LISTS_SIGN_IDENTITY="-"
 fi
 
-phase=$SECONDS
-"$root/scripts/build-apple.sh"
-if [ -n "${LISTS_PROFILE:-}" ]; then
-    echo "profile: native-total $((SECONDS - phase))s"
+if [ "${LISTS_SKIP_NATIVE_BUILD:-}" = '1' ]; then
+    for file in lists_core.swift lists_coreFFI.h module.modulemap lib/liblists_core.a; do
+        if [ ! -s "$root/apple/Generated/$file" ]; then
+            echo "apple: apple/Generated/$file is missing or empty" >&2
+            exit 1
+        fi
+    done
+    if [ -n "${LISTS_PROFILE:-}" ]; then
+        echo "profile: native-skip 0s"
+    fi
+else
+    phase=$SECONDS
+    "$root/scripts/build-apple.sh"
+    if [ -n "${LISTS_PROFILE:-}" ]; then
+        echo "profile: native-total $((SECONDS - phase))s"
+    fi
 fi
 phase=$SECONDS
 (cd "$root/apple" && xcodegen generate --quiet)

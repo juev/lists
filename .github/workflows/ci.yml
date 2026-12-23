@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_native_cache:
+        description: Restore and save the macOS native artifact cache
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -211,9 +216,52 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
+      # Cache the exact native build outputs for the tracked inputs and toolchain that make them.
+      - name: Compute the macOS native cache key
+        id: native-key
+        shell: bash
+        run: |
+          tree="$(git ls-tree -r HEAD -- core scripts/build-apple.sh rust-toolchain.toml)"
+          compiler="$(rustc -vV)"
+          platform="$(uname -sm)"
+          xcode="$(xcodebuild -version)"
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+          sdk_build="$(xcrun --sdk macosx --show-sdk-build-version)"
+          clang="$(xcrun --sdk macosx clang --version)"
+          inputs="$(printf '%s\n' "$tree" "$compiler" "$platform" \
+            "$xcode" "$sdk" "$sdk_version" "$sdk_build" "$clang" | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "key=macos-native-v1-$inputs" >> "$GITHUB_OUTPUT"
+      - name: Restore the generated macOS native outputs
+        id: native-cache
+        if: github.event_name != 'workflow_dispatch' || inputs.macos_native_cache == true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/Generated
+          key: ${{ steps.native-key.outputs.key }}
+      - name: Build the macOS core unless the cache is complete
+        env:
+          CACHE_HIT: ${{ steps.native-cache.outputs.cache-hit }}
+        run: |
+          out=apple/Generated
+          complete=false
+          if [[ "$CACHE_HIT" == 'true' && -s "$out/lists_core.swift" && -s "$out/lists_coreFFI.h" && \
+            -s "$out/module.modulemap" && -s "$out/lib/liblists_core.a" ]]; then
+            complete=true
+          fi
+          if [[ "$complete" == 'true' ]]; then
+            echo 'Using the cached macOS native outputs'
+          else
+            rm -rf "$out"
+            ./scripts/build-apple.sh
+          fi
       - name: Build the app
+        env:
+          LISTS_SKIP_NATIVE_BUILD: '1'
         run: make apple
       - name: Run the Swift tests
+        env:
+          LISTS_SKIP_NATIVE_BUILD: '1'
         run: make apple-test
       # A build that compiles can still stop at launch, as 0.3.1 did (#239, #240).
       - name: Start the app
@@ -222,6 +270,12 @@ jobs:
         run: ./scripts/check-card-dismissal.sh apple/build/Build/Products/Debug/Lists.app
       - name: Check that the build changed no tracked file
         run: ./scripts/check-clean-tree.sh
+      - name: Save the generated macOS native outputs
+        if: (github.event_name != 'workflow_dispatch' || inputs.macos_native_cache == true) && steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/Generated
+          key: ${{ steps.native-key.outputs.key }}
 
   docker:
     name: Docker image
