@@ -63,19 +63,25 @@ async function cancel(response) {
   try { await response.body?.cancel(); } catch { /* closed or locked */ }
 }
 
-async function readBounded(response) {
+async function readBounded(response, { fatalUtf8 = false } = {}) {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > MAX_BYTES) {
     await cancel(response);
     throw fail("response-too-large", `CalDAV response exceeds ${MAX_BYTES} bytes`);
   }
   if (!response.body) {
-    const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > MAX_BYTES) throw fail("response-too-large", "Response too large");
-    return text;
+    if (!fatalUtf8) {
+      const text = await response.text();
+      if (new TextEncoder().encode(text).byteLength > MAX_BYTES) throw fail("response-too-large", "Response too large");
+      return text;
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > MAX_BYTES) throw fail("response-too-large", "Response too large");
+    try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+    catch { throw fail("invalid-utf8", "CalDAV response is not valid UTF-8"); }
   }
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = fatalUtf8 ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }) : new TextDecoder();
   let total = 0;
   let text = "";
   try {
@@ -87,9 +93,17 @@ async function readBounded(response) {
         try { await reader.cancel(); } catch { /* already closed */ }
         throw fail("response-too-large", `CalDAV response exceeds ${MAX_BYTES} bytes`);
       }
-      text += decoder.decode(value, { stream: true });
+      try { text += decoder.decode(value, { stream: true }); }
+      catch {
+        try { await reader.cancel(); } catch { /* already closed */ }
+        throw fail("invalid-utf8", "CalDAV response is not valid UTF-8");
+      }
     }
-    return text + decoder.decode();
+    try { return text + decoder.decode(); }
+    catch {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      throw fail("invalid-utf8", "CalDAV response is not valid UTF-8");
+    }
   } finally {
     try { reader.releaseLock(); } catch { /* already released */ }
   }
@@ -124,7 +138,7 @@ async function exchange(url, { signal, ...init }, handle) {
   }
 }
 
-async function request(url, method, depth, body, auth, signal) {
+async function request(url, method, depth, body, auth, signal, { fatalUtf8 = false } = {}) {
   const headers = { Accept: "application/xml, text/xml", "Content-Type": "application/xml; charset=utf-8", Depth: depth };
   if (auth) headers.Authorization = auth;
   return exchange(url, { method, headers, body, signal }, async (response) => {
@@ -132,7 +146,7 @@ async function request(url, method, depth, body, auth, signal) {
       await cancel(response);
       throw fail("http-status", `Unexpected HTTP ${response.status}`, { status: response.status });
     }
-    return await readBounded(response);
+    return await readBounded(response, { fatalUtf8 });
   });
 }
 
@@ -140,6 +154,7 @@ const elements = (node, ns, name) => [...node.children]
   .filter((el) => el.namespaceURI === ns && el.localName === name);
 const textOf = (node) => node?.textContent?.trim() || null;
 const pathOf = (url) => url.pathname + url.search;
+const hasQuery = (url) => Boolean(url.search) || url.href.includes("?");
 
 function parseStatus(raw) {
   if (typeof raw !== "string" || !raw) return null;
@@ -177,7 +192,8 @@ function parseMultistatus(xml) {
   }
   const responses = elements(doc.documentElement, DAV, "response");
   if (responses.length > MAX_ITEMS) throw fail("too-many-items", `DAV response exceeds ${MAX_ITEMS} entries`);
-  return responses.map((response) => {
+  const topLevelErrors = elements(doc.documentElement, DAV, "error").length;
+  const parsedResponses = responses.map((response) => {
     const hrefElements = elements(response, DAV, "href");
     const responseStatusElements = elements(response, DAV, "status");
     const hrefElement = hrefElements[0] ?? null;
@@ -227,6 +243,8 @@ function parseMultistatus(xml) {
       props,
     };
   });
+  parsedResponses.topLevelErrors = topLevelErrors;
+  return parsedResponses;
 }
 
 function splitLine(line) {
@@ -351,14 +369,14 @@ export async function putVtodo({
   const endpointUrl = validateEndpoint(endpoint);
   if (typeof collection !== "string" || !collection.trim()) throw fail("invalid-href", "Selected collection href is required");
   const collectionUrl = sameOrigin(endpointUrl, collection);
-  if (!collectionUrl.pathname.endsWith("/") || collectionUrl.search) {
+  if (!collectionUrl.pathname.endsWith("/") || hasQuery(collectionUrl)) {
     throw fail("invalid-href", "Selected collection href must be a collection path without a query");
   }
   if (typeof href !== "string" || !href.trim() || href.includes("#")) {
     throw fail("invalid-href", "Missing or invalid target href");
   }
   const targetUrl = sameOrigin(collectionUrl, href);
-  if (targetUrl.origin !== endpointUrl.origin || targetUrl.search) {
+  if (targetUrl.origin !== endpointUrl.origin || hasQuery(targetUrl)) {
     throw fail("invalid-target", "Target must be a direct child on the endpoint origin without a query");
   }
   if (!targetUrl.pathname.startsWith(collectionUrl.pathname)) {
@@ -414,7 +432,7 @@ function inventoryTarget(collectionUrl, rawHref) {
     throw fail("invalid-target", "Target must be a direct child of the selected collection");
   }
   const url = sameOrigin(collectionUrl, rawHref);
-  if (url.origin !== collectionUrl.origin || url.search) {
+  if (url.origin !== collectionUrl.origin || hasQuery(url)) {
     throw fail("invalid-target", "Target must be a direct child on the endpoint origin without a query");
   }
   if (!url.pathname.startsWith(collectionUrl.pathname)) {
@@ -448,7 +466,7 @@ function validateInventoryProperties(response) {
 
 function inventoryStatus(response) {
   const statuses = [];
-  if (response.status) statuses.push(response.status);
+  if (response.statusCount > 0) statuses.push(response.status);
   for (const propstat of response.propstats) statuses.push(propstat.status);
   if (!statuses.length) throw fail("invalid-response-status", "DAV response is missing a status");
   for (const status of statuses) {
@@ -473,13 +491,16 @@ export async function readVtodoReport({ endpoint, collection, username, password
   const endpointUrl = validateEndpoint(endpoint);
   if (typeof collection !== "string" || !collection.trim()) throw fail("invalid-href", "Selected collection href is required");
   const collectionUrl = sameOrigin(endpointUrl, collection);
-  if (inventory && (collectionUrl.search || !collectionUrl.pathname.endsWith("/"))) {
+  if (inventory && (hasQuery(collectionUrl) || !collectionUrl.pathname.endsWith("/"))) {
     throw fail("invalid-href", "Selected collection href must be a collection path without a query");
   }
-  const xml = await request(collectionUrl.href, "REPORT", "1", REPORT_BODY, authHeader(username, password), signal);
+  const xml = await request(collectionUrl.href, "REPORT", "1", REPORT_BODY, authHeader(username, password), signal,
+    { fatalUtf8: inventory });
+  const responses = parseMultistatus(xml);
+  if (inventory && responses.topLevelErrors) throw fail("dav-error", "DAV multistatus reports a top-level error");
   const items = [];
   const hrefCounts = new Map();
-  for (const response of parseMultistatus(xml)) {
+  for (const response of responses) {
     if (!response.href) throw fail("malformed-xml", "DAV response is missing an href");
     if (inventory) validateInventoryResponse(response);
     const target = inventory ? inventoryTarget(collectionUrl, response.href) : null;

@@ -182,7 +182,29 @@ const strictRejectReports = {
       `<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("leaf-data"))}<D:foo/></C:calendar-data>`,
     )}</D:response>`,
   ),
+  "/local/home/strict-toperror/": ms(
+    "<D:error><C:supported-calendar-data/></D:error>"
+    + row("/local/home/strict-toperror/a.ics", "\"e\"", todo("toperror")),
+  ),
+  "/local/home/strict-emptystatus-response/": ms(
+    "<D:response><D:href>/local/home/strict-emptystatus-response/a.ics</D:href><D:status/>"
+    + `${ok(`<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("emptystatus"))}</C:calendar-data>`)}</D:response>`,
+  ),
+  "/local/home/strict-whitespace-status-response/": ms(
+    "<D:response><D:href>/local/home/strict-whitespace-status-response/a.ics</D:href><D:status>   </D:status>"
+    + `${ok(`<D:getetag>"e"</D:getetag><C:calendar-data>${esc(todo("emptystatusws"))}</C:calendar-data>`)}</D:response>`,
+  ),
+  "/local/home/strict-queryempty/": ms(
+    row("/local/home/strict-queryempty/a.ics?", "\"e\"", todo("queryempty")),
+  ),
 };
+
+const strictBadUtf8Body = Buffer.from(ms(
+  row("/local/home/strict-badutf8/a.ics", "\"u\"", todo("bad-utf8", ["SUMMARY:Bad \u0001 byte"])),
+), "utf8");
+const strictBadUtf8Index = strictBadUtf8Body.indexOf(Buffer.from([0x01]));
+assert.ok(strictBadUtf8Index > 0);
+strictBadUtf8Body[strictBadUtf8Index] = 0xff;
 
 async function startAppServer() {
   const requests = [];
@@ -221,6 +243,7 @@ async function startAppServer() {
     if (pathname === "/local/home/tasks/") return sendXml(res, reportXml);
     if (pathname === "/local/home/strict/") return sendXml(res, strictReportXml);
     if (strictRejectReports[pathname]) return sendXml(res, strictRejectReports[pathname]);
+    if (pathname === "/local/home/strict-badutf8/") return send(res, 207, XML_TYPE, strictBadUtf8Body);
     if (pathname === "/local/home/empty/") return sendXml(res, ms(""));
     if (pathname === "/local/home/crossitem/") return sendXml(res, ms(row("https://evil.invalid/x.ics", "\"e\"", todo("x"))));
     if (pathname === "/local/badxml/") return sendXml(res, "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response>");
@@ -366,6 +389,27 @@ async function testLocal(page, origin, localLog) {
   });
   assert.equal(previewFirstPropstat.ok, true, JSON.stringify(previewFirstPropstat));
   assert.equal(previewFirstPropstat.result.items[0].etag, "\"e1\"");
+  const previewBadUtf8 = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/strict-badutf8/", mode: "preview",
+  });
+  assert.equal(previewBadUtf8.ok, true, JSON.stringify(previewBadUtf8));
+  assert.equal(previewBadUtf8.result.items[0].preview.summary, "Bad \uFFFD byte");
+  expectError(await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/strict-badutf8/", mode: "inventory",
+  }), "invalid-utf8");
+  expectError(await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/tasks/?", mode: "inventory",
+  }), "invalid-href");
+  localLog.length = 0;
+  expectError(await moduleCall(page, "putVtodo", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/tasks/?", href: "/local/home/tasks/a.ics",
+    mode: "create", calendarData: todo("collection-query"),
+  }), "invalid-href");
+  expectError(await moduleCall(page, "putVtodo", {
+    endpoint: `${origin}/local/root/`, collection: "/local/home/tasks/", href: "/local/home/tasks/a.ics?",
+    mode: "create", calendarData: todo("target-query"),
+  }), "invalid-target");
+  assert.equal(localLog.length, 0);
 
   const strictRejects = [
     ["/local/home/tasks/", "invalid-response-status"],
@@ -396,6 +440,10 @@ async function testLocal(page, origin, localLog) {
     ["/local/home/strict-leaf-status/", "malformed-xml"],
     ["/local/home/strict-leaf-etag/", "malformed-xml"],
     ["/local/home/strict-leaf-data/", "malformed-xml"],
+    ["/local/home/strict-toperror/", "dav-error"],
+    ["/local/home/strict-emptystatus-response/", "invalid-response-status"],
+    ["/local/home/strict-whitespace-status-response/", "invalid-response-status"],
+    ["/local/home/strict-queryempty/", "invalid-target"],
     ["/local/home/crossitem/", "invalid-href"],
     ["/local/badxml/", "malformed-xml"],
   ];
