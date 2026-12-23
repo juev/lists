@@ -2,7 +2,6 @@
 //! and quick-entry parsing. The apps reach it through the UniFFI bindings
 //! generated from this crate.
 
-// Temporary CI control: Rust input change.
 uniffi::setup_scaffolding!();
 
 mod backup;

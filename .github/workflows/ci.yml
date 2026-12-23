@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       NDK_VERSION: 28.2.13676358
-      CARGO_NDK_VERSION: 4.1.2
+      ANDROID_CARGO_NDK_VERSION: 4.1.2
       LISTS_ANDROID_ABIS: arm64-v8a x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +97,7 @@ jobs:
         with:
           workspaces: core
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+        run: cargo install cargo-ndk --version "$ANDROID_CARGO_NDK_VERSION" --locked
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       # Robolectric fetches its android-all jars at test time, hundreds of megabytes from
       # Maven Central, and rate limits there (HTTP 429) fail the tests (#477). Gradle's own
@@ -115,7 +115,7 @@ jobs:
           compiler="$(rustc -vV)"
           platform="$(uname -sm)"
           inputs="$(printf '%s\n' "$tree" "$compiler" "$platform" \
-            "$NDK_VERSION" "$CARGO_NDK_VERSION" "$LISTS_ANDROID_ABIS" | sha256sum | cut -d ' ' -f 1)"
+            "$NDK_VERSION" "$ANDROID_CARGO_NDK_VERSION" "$LISTS_ANDROID_ABIS" | sha256sum | cut -d ' ' -f 1)"
           echo "key=android-core-v1-$inputs" >> "$GITHUB_OUTPUT"
       - name: Restore the generated Android core
         id: native-cache
