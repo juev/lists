@@ -78,6 +78,38 @@ fun rowDate(due: String?, open: Boolean, dayInHeading: Boolean, label: (String) 
     return if (hasTime(due)) due.takeLast(5) to late else null
 }
 
+/** R167: which date a secondary label of a row names. */
+enum class RowMetaKind { Start, Completed, Closed }
+
+/** R167: one date of the secondary metadata of a row: its kind and the formatted day. */
+data class RowMetaEntry(val kind: RowMetaKind, val date: String)
+
+/**
+ * R167: the effective start of a task and, once it is closed, the day it was completed or closed as
+ * "won't do". A record of a repeat carries its own completion moment, so history needs no special case.
+ */
+fun rowMetadataDates(
+    effectiveStart: String?,
+    done: String?,
+    wont: Boolean,
+    label: (String) -> String = ::dateLabel,
+): List<RowMetaEntry> = buildList {
+    effectiveStart?.takeIf { it.isNotEmpty() }?.let { add(RowMetaEntry(RowMetaKind.Start, label(it))) }
+    done?.takeIf { it.isNotEmpty() }?.let {
+        add(RowMetaEntry(if (wont) RowMetaKind.Closed else RowMetaKind.Completed, label(dayOf(it))))
+    }
+}
+
+/** R167: the short label of a row date, in the language of the app. */
+fun rowMetaLabel(kind: RowMetaKind, date: String): String = str(
+    when (kind) {
+        RowMetaKind.Start -> R.string.start_at
+        RowMetaKind.Completed -> R.string.row_completed
+        RowMetaKind.Closed -> R.string.row_closed
+    },
+    date,
+)
+
 /** Section title for a day in the Upcoming view. */
 fun dayHeading(day: String): String {
     val date = runCatching { LocalDate.parse(day) }.getOrNull() ?: return day

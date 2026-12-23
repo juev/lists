@@ -855,7 +855,8 @@ enum DebugScript {
                         // The cell of the task table, in a light window that is never shown.
                         let model = AppModel.shared
                         let origin = model.mixesLists ? model.origin(of: task) : nil
-                        let size = NSSize(width: 320, height: TaskTableMetrics.taskRow(origin: origin != nil, spacing: model.rowSpacing))
+                        let state = TaskRowState(task: task, origin: origin, dayInHeading: model.dayInHeading(task), open: false)
+                        let size = NSSize(width: 320, height: TaskTableMetrics.taskRow(metadata: state.hasMetadata, spacing: model.rowSpacing))
                         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: true)
                         window.isReleasedWhenClosed = false
                         window.appearance = NSAppearance(named: .aqua)
@@ -864,7 +865,7 @@ enum DebugScript {
                         page.color = .white
                         page.addSubview(cell)
                         window.contentView = page
-                        cell.configure(TaskRowState(task: task, origin: origin, dayInHeading: model.dayInHeading(task), open: false), model: model)
+                        cell.configure(state, model: model)
                         cell.layoutSubtreeIfNeeded()
                         if let image = NSBitmapImageRep(
                             bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 8, pixelsHigh: Int(size.height) * 8, bitsPerSample: 8,

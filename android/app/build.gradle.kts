@@ -31,8 +31,8 @@ android {
         applicationId = "org.evsyukov.lists"
         minSdk = 26
         targetSdk = 36
-        versionCode = 41
-        versionName = "0.8.10"
+        versionCode = 42
+        versionName = "0.8.11"
     }
 
     signingConfigs {

@@ -12,6 +12,9 @@ struct TaskRowState: Equatable {
     var depth = 0
     /// What an open card shows of its subtasks (R10, R38).
     var lines: CardLines?
+
+    /// R72, R167: whether the row has a second line of secondary metadata.
+    var hasMetadata: Bool { origin != nil || RowMetadata.hasDates(start: task.effectiveStart, done: task.done) }
 }
 
 /// The subtasks of an open card as the card draws them.
@@ -443,7 +446,7 @@ struct TaskTable: NSViewRepresentable {
             case .events(let events): TaskTableMetrics.events(events.count)
             case .heading: TaskTableMetrics.heading()
             case .task(let state) where state.open: card(state).height(width: tableView.tableColumns.first?.width ?? tableView.bounds.width)
-            case .task(let state): TaskTableMetrics.taskRow(origin: state.origin != nil, spacing: model.rowSpacing)
+            case .task(let state): TaskTableMetrics.taskRow(metadata: state.hasMetadata, spacing: model.rowSpacing)
             case .found: TaskTableMetrics.foundRow()
             case .newChild: TaskTableMetrics.newChildRow()
             case .draft(let draft): draftCard(draft).height(width: tableView.tableColumns.first?.width ?? tableView.bounds.width)

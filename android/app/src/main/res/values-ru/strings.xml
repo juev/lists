@@ -340,6 +340,8 @@
     <string name="at_time">В %1$s</string>
     <string name="summary_body">Задач на сегодня и просроченных: %1$s</string>
     <string name="start">Начало</string>
+    <string name="row_completed">Выполнено: %1$s</string>
+    <string name="row_closed">Закрыто: %1$s</string>
     <string name="new_tasks_setting">Новые задачи</string>
     <string name="default_list">Список по умолчанию</string>
     <string name="last_used_list">Последний использованный</string>

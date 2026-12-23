@@ -24,6 +24,8 @@ Both Rust workspaces use Jiff for calendar arithmetic and time zone conversion. 
 
 The Rust core orders tasks and assigns them to Overdue and Today. It uses the same bundled Unicode collation for task titles on each client.
 
+Task-row metadata is presentation only (R167): clients format the existing effective dates and the stored completion or closure moment, without changing storage or sync.
+
 The core is connected to both shells through UniFFI: it generates Swift and Kotlin bindings from annotations in the Rust code.
 
 On macOS, while the task table is attached to the window, it watches left mouse-down events in that window for clicks that close an open card (R44). The table handles its own clicks. Scrollbars and popovers keep their own event handling.

@@ -456,3 +456,5 @@
 "Hide" = "隐藏";
 "To hide Inbox, create a list first." = "要隐藏收件箱，请先创建一个清单。";
 "OK" = "确定";
+"Completed: %@" = "已完成：%@";
+"Closed: %@" = "已关闭：%@";
