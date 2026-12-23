@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2f6fed">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Lists">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Lists</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <header>
+    <button type="button" id="menu-button" aria-expanded="false" aria-controls="sidebar">Menu</button>
+    <h1 id="view-title">Inbox</h1>
+    <span id="offline-status" role="status" aria-live="polite">Starting…</span>
+  </header>
+  <aside id="sidebar" aria-label="Sidebar">
+    <div class="brand">Lists</div>
+    <nav id="views" aria-label="Views">
+      <button type="button" class="nav" data-view="inbox">Inbox</button>
+      <button type="button" class="nav" data-view="all">All</button>
+      <button type="button" class="nav" data-view="completed">Completed</button>
+    </nav>
+    <div id="lists-section">
+      <h2 class="side-title" id="lists-heading">Lists</h2>
+      <nav id="lists" aria-labelledby="lists-heading"></nav>
+    </div>
+    <h2 class="side-title">Settings</h2>
+    <div class="setting">
+      <label for="appearance">Appearance</label>
+      <select id="appearance" disabled>
+        <option value="system">Same as the system</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </div>
+    <h2 class="side-title">Data</h2>
+    <div class="setting">
+      <button type="button" id="export-button" disabled>Download Lists JSON</button>
+      <p id="export-help" class="help">Downloads a version-1 Lists JSON copy from this browser, including offline. It keeps all stored list, task and filter fields and attachment metadata, but no attachment bytes, no trash, no sync credentials and no device settings: this is a portable data export, not a full device backup.</p>
+      <p id="export-status" class="import-status" role="status" aria-live="polite"></p>
+    </div>
+    <div class="setting">
+      <label for="import-file">Import Lists JSON</label>
+      <input id="import-file" type="file" accept=".json,application/json" disabled>
+      <p id="import-help" class="help">Imports a version-1 Lists JSON export (up to 5 MB) into an empty candidate. The export does not contain attachment bytes or the trash; attachment metadata is kept, but files are not downloaded.</p>
+      <p id="import-status" class="import-status" role="status" aria-live="polite"></p>
+      <div id="import-meta" class="import-meta"></div>
+    </div>
+    <div id="caldav-panel" class="setting"></div>
+  </aside>
+  <main id="main">
+    <section id="tasks" aria-label="Tasks" aria-live="polite"></section>
+    <form id="add-form">
+      <label for="new-task">New task</label>
+      <input id="new-task" name="title" type="text" autocomplete="off" enterkeyhint="done" required disabled>
+      <button type="submit" id="add-button" disabled>Add</button>
+    </form>
+  </main>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js" defer></script>
+</body>
+</html>

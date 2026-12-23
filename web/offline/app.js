@@ -1,0 +1,812 @@
+"use strict";
+
+const DB_NAME = "lists-offline";
+const DB_VERSION = 2;
+const ALL_STORES = ["lists", "tasks", "filters", "settings", "imports", "order"];
+const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+
+const state = {
+  lists: [], tasks: [], settings: {}, importMeta: null, order: new Map(),
+  view: "inbox", editing: null,
+};
+const els = {};
+let dbPromise = null;
+let caldavStore = null;
+let channel = null;
+let fieldCounter = 0;
+let orderCounter = Math.floor(Math.random() * 1000);
+let toastTimer = null;
+let menuOpen = false;
+const mobileQuery = window.matchMedia("(max-width: 720px)");
+
+const $ = id => document.getElementById(id);
+const pad = n => String(n).padStart(2, "0");
+const localDate = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const localDateTime = (d = new Date()) => `${localDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const normalizeText = value => String(value ?? "").replace(/\r\n?/g, "\n");
+
+function defaultInbox() {
+  return {
+    id: "inbox", name: "", color: "", icon: "", archived: false, sort: "due",
+    showDone: false, defaultPriority: "none", defaultDueToday: false,
+  };
+}
+
+function node(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") el.className = value;
+    else if (key === "text") el.textContent = value;
+    else if (key === "dataset") Object.assign(el.dataset, value);
+    else if (key === "style") el.style.cssText = value;
+    else if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (key in el) el[key] = value;
+    else el.setAttribute(key, value);
+  }
+  for (const child of children.flat()) {
+    if (child !== null && child !== undefined && child !== false) el.append(child);
+  }
+  return el;
+}
+
+function toast(text) {
+  const el = $("toast");
+  el.textContent = String(text);
+  el.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = "none"; }, 4000);
+}
+
+/* IndexedDB */
+
+async function loadCaldavStore() {
+  if (caldavStore) return caldavStore;
+  const module = await import("./caldav-store.mjs");
+  if (!Array.isArray(module.CALDAV_STORES) || typeof module.createCaldavStores !== "function" ||
+    typeof module.recordCaldavEdit !== "function") {
+    throw new Error("CalDAV local bookkeeping is unavailable.");
+  }
+  caldavStore = module;
+  return caldavStore;
+}
+function taskTransactionStores() {
+  return ["tasks", "order", ...caldavStore.CALDAV_STORES];
+}
+
+function openDB() {
+  if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = event => {
+      const db = req.result;
+      const stores = { lists: "id", tasks: "id", filters: "id", settings: "key", imports: "id", order: "key" };
+      for (const [name, keyPath] of Object.entries(stores)) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath });
+      }
+      caldavStore.createCaldavStores(db);
+      if (event.oldVersion === 0) {
+        const tx = req.transaction;
+        tx.objectStore("lists").put(defaultInbox());
+        tx.objectStore("order").put({ key: "list:inbox", value: 0 });
+      }
+    };
+    req.onsuccess = () => { req.result.onversionchange = () => req.result.close(); resolve(req.result); };
+    req.onerror = () => reject(req.error || new Error("Could not open local storage."));
+    req.onblocked = () => reject(new Error("Local storage is blocked by another open tab."));
+  });
+  return dbPromise;
+}
+
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("Local storage transaction failed."));
+    tx.onabort = () => reject(tx.error || new Error("Local storage transaction was aborted."));
+  });
+}
+function requestPromise(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Local storage request failed."));
+  });
+}
+
+async function readAll() {
+  const db = await openDB();
+  const tx = db.transaction(ALL_STORES, "readonly");
+  const done = txDone(tx);
+  const values = await Promise.all(ALL_STORES.map(name => requestPromise(tx.objectStore(name).getAll())));
+  await done;
+  const [lists, tasks, filters, settings, imports, order] = values;
+  return { lists, tasks, filters, settings, imports, order };
+}
+const isPriority = value => ["none", "low", "medium", "high"].includes(value);
+async function saveSetting(key, value) {
+  const db = await openDB();
+  const tx = db.transaction("settings", "readwrite");
+  const done = txDone(tx);
+  tx.objectStore("settings").put({ key, value });
+  await done;
+}
+async function addTask(title, listId) {
+  const list = state.lists.find(entry => entry.id === listId) || defaultInbox();
+  const task = {
+    id: crypto.randomUUID ? crypto.randomUUID() : `task-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    list: list.id, parent: null, title, notes: "", start: null,
+    due: list.defaultDueToday ? localDate() : null, remind: null,
+    priority: isPriority(list.defaultPriority) ? list.defaultPriority : "none",
+    tags: [], repeat: null, done: null, wontDo: false, project: false, attachments: [],
+  };
+  const db = await openDB();
+  const tx = db.transaction(taskTransactionStores(), "readwrite");
+  const done = txDone(tx);
+  try {
+    tx.objectStore("tasks").put(task);
+    tx.objectStore("order").put({ key: `task:${task.id}`, value: Date.now() * 1000000 + (orderCounter++ % 1000000) });
+    await caldavStore.recordCaldavEdit(tx, null, task);
+    await done;
+    return task;
+  } catch (err) {
+    try { tx.abort(); } catch {}
+    await done.catch(() => {});
+    throw err;
+  }
+}
+class TaskConflictError extends Error {
+  constructor(fields) {
+    const names = fields.map(field => field === "title" ? "Title" : field === "notes" ? "Notes" : field);
+    const label = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0];
+    super(`${label} changed in another tab or sync. Nothing was saved; your draft is still here. Match the latest value and save again, or copy your draft and Cancel to review the task.`);
+    this.name = "TaskConflictError";
+    this.fields = fields;
+  }
+}
+async function updateTask(id, apply, options = {}) {
+  const expected = options.expected || null;
+  const db = await openDB();
+  const tx = db.transaction(taskTransactionStores(), "readwrite");
+  const done = txDone(tx);
+  try {
+    const current = await requestPromise(tx.objectStore("tasks").get(id));
+    if (!current) throw new Error("This task no longer exists.");
+    const updated = apply(current);
+    if (expected) {
+      const conflicts = Object.keys(expected).filter(field =>
+        current[field] !== expected[field] && updated[field] !== current[field]);
+      if (conflicts.length) throw new TaskConflictError(conflicts);
+    }
+    tx.objectStore("tasks").put(updated);
+    await caldavStore.recordCaldavEdit(tx, current, updated);
+    await done;
+    return updated;
+  } catch (err) {
+    try { tx.abort(); } catch {}
+    await done.catch(() => {});
+    throw err;
+  }
+}
+const setDone = (id, value) => updateTask(id, current => ({ ...current, done: value, wontDo: false }));
+function notifyChanged() {
+  try { if (channel) channel.postMessage({ type: "changed" }); } catch {}
+}
+
+/* Rendering */
+
+function listName(list) {
+  if (!list) return "";
+  return list.id === "inbox" ? "Inbox" : list.name || "Untitled list";
+}
+const orderOf = key => state.order.has(key) ? state.order.get(key) : Number.MAX_SAFE_INTEGER;
+function applyAppearance(value) {
+  const mode = value === "light" || value === "dark" ? value : "system";
+  document.documentElement.classList.toggle("light", mode === "light");
+  document.documentElement.classList.toggle("dark", mode === "dark");
+  if (els.appearance.value !== mode) els.appearance.value = mode;
+}
+
+function renderNav() {
+  for (const button of els.views.querySelectorAll(".nav")) {
+    const active = state.view === button.dataset.view;
+    button.classList.toggle("on", active);
+    if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
+  }
+  const lists = state.lists
+    .filter(list => list.id !== "inbox" && !list.archived)
+    .sort((a, b) => orderOf(`list:${a.id}`) - orderOf(`list:${b.id}`) || listName(a).localeCompare(listName(b)));
+  els.listsSection.hidden = lists.length === 0;
+  els.lists.replaceChildren(...lists.map(list => {
+    const active = state.view === `list:${list.id}`;
+    return node("button", {
+      type: "button", class: "nav" + (active ? " on" : ""), dataset: { view: `list:${list.id}` },
+      "aria-current": active ? "page" : null, onclick: () => setView(`list:${list.id}`),
+    },
+    node("span", {
+      class: "dot", style: /^#[0-9a-fA-F]{6}$/.test(list.color) ? `background-color:${list.color}` : "",
+    }), node("span", { text: listName(list) }));
+  }));
+}
+
+function visibleTasks(listsById) {
+  if (state.view === "all") return state.tasks.slice();
+  if (state.view === "completed") return state.tasks.filter(task => task.done);
+  if (state.view !== "inbox" && !state.view.startsWith("list:")) return [];
+  const id = state.view === "inbox" ? "inbox" : state.view.slice(5);
+  const list = listsById.get(id);
+  return state.tasks.filter(task => task.list === id && (!list || list.showDone || !task.done));
+}
+
+function renderMeta(task, listsById, tasksById, showList) {
+  const parts = [];
+  if (showList) {
+    const list = listsById.get(task.list);
+    parts.push(node("span", {
+      text: listName(list) || task.list,
+      style: list && /^#[0-9a-fA-F]{6}$/.test(list.color) ? `color:${list.color}` : "",
+    }));
+  }
+  const add = (text, cls = "") => parts.push(node("span", { class: cls, text }));
+  if (task.parent) add(`Parent: ${(tasksById.get(task.parent) || {}).title || task.parent}`);
+  if (task.priority && task.priority !== "none") add(`Priority: ${task.priority}`,
+    task.priority === "high" ? "prio-high" : task.priority === "medium" ? "prio-medium" : "");
+  if (task.due) add(`Due: ${task.due}`);
+  if (task.done) add(`${task.wontDo ? "Closed" : "Done"}: ${task.done}`);
+  for (const tag of Array.isArray(task.tags) ? task.tags : []) add(`#${tag}`);
+  if (Array.isArray(task.attachments) && task.attachments.length) add(`Attachments: ${task.attachments.length} (metadata only)`);
+  return parts.length ? node("div", { class: "meta" }, parts) : null;
+}
+
+function renderEditForm(editing) {
+  const titleId = `edit-title-${++fieldCounter}`;
+  const notesId = `edit-notes-${++fieldCounter}`;
+  const title = node("input", {
+    type: "text", id: titleId, name: "title", required: true, autocomplete: "off", value: editing.title,
+  });
+  const notes = node("textarea", { id: notesId, name: "notes", rows: 3, value: editing.notes });
+  const error = node("p", { class: "form-error", role: "alert" });
+  const save = node("button", { type: "submit", class: "link", text: "Save" });
+  const cancel = node("button", { type: "button", class: "link", text: "Cancel",
+    onclick: () => { state.editing = null; render(); } });
+  title.addEventListener("input", () => { editing.title = title.value; });
+  notes.addEventListener("input", () => { editing.notes = notes.value; });
+  const form = node("form", { class: "edit-form" },
+    node("label", { htmlFor: titleId, text: "Title" }), title,
+    node("label", { htmlFor: notesId, text: "Notes" }), notes,
+    node("div", { class: "edit-actions" }, save, cancel), error);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const patch = {};
+    if (title.value !== editing.baseTitle) {
+      const nextTitle = title.value.trim();
+      if (!nextTitle) {
+        error.textContent = "Title cannot be empty.";
+        title.focus();
+        return;
+      }
+      patch.title = nextTitle;
+    }
+    if (notes.value !== editing.baseNotes) patch.notes = notes.value;
+    if (!Object.keys(patch).length) {
+      state.editing = null;
+      render();
+      return;
+    }
+    const expected = {};
+    if ("title" in patch) expected.title = editing.observed.title;
+    if ("notes" in patch) expected.notes = editing.observed.notes;
+    error.textContent = "";
+    save.disabled = true;
+    try {
+      await updateTask(editing.id, current => ({ ...current, ...patch }), { expected });
+      state.editing = null;
+      notifyChanged();
+      await load();
+      toast("Task saved");
+    } catch (err) {
+      error.textContent = err.message || "Could not save task.";
+      save.disabled = false;
+    }
+  });
+  return form;
+}
+
+function renderTasks() {
+  const listsById = new Map(state.lists.map(list => [list.id, list]));
+  const tasksById = new Map(state.tasks.map(task => [task.id, task]));
+  const viewTitles = { inbox: "Inbox", all: "All", completed: "Completed" };
+  els.viewTitle.textContent = viewTitles[state.view] || listName(listsById.get(state.view.slice(5))) || "List";
+  const tasks = visibleTasks(listsById).sort((a, b) =>
+    orderOf(`task:${a.id}`) - orderOf(`task:${b.id}`) || String(a.id).localeCompare(String(b.id)));
+  if (!tasks.length) {
+    els.tasks.replaceChildren(node("div", { class: "empty", text: "No tasks" }));
+    return;
+  }
+  const showList = state.view === "all" || state.view === "completed";
+  els.tasks.replaceChildren(...tasks.map(task => {
+    const check = node("button", {
+      type: "button", class: "check" + (task.done ? " done" : ""),
+      "aria-label": `${task.done ? "Reopen" : "Complete"} ${task.title}`,
+      "aria-pressed": task.done ? "true" : "false",
+    }, node("span", { class: "check-box", text: task.done ? "✓" : "" }));
+    check.addEventListener("click", async () => {
+      check.disabled = true;
+      const nextDone = task.done ? null : localDateTime();
+      try {
+        const updated = await setDone(task.id, nextDone);
+        notifyChanged();
+        await load();
+        toast(updated.done ? "Task completed" : "Task reopened");
+      } catch (err) {
+        toast(err.message || "Could not update task.");
+        check.disabled = false;
+      }
+    });
+    const edit = node("button", {
+      type: "button", class: "link edit-btn", "aria-label": `Edit ${task.title}`, text: "Edit",
+      onclick: () => {
+        const notes = normalizeText(task.notes);
+        state.editing = {
+          id: task.id, baseTitle: task.title, baseNotes: notes,
+          observed: { title: task.title, notes: task.notes },
+          title: task.title, notes,
+        };
+        render();
+        const input = els.tasks.querySelector('.edit-form input[name="title"]');
+        if (input) input.focus();
+      },
+    });
+    return node("article", { class: "task", dataset: { taskId: task.id, done: task.done ? "true" : "false" } },
+      node("div", { class: "row" }, check,
+        node("div", { class: "title" }, node("span", {
+          class: "title-text" + (task.done ? " done" : ""), text: task.title,
+        })), edit),
+      renderMeta(task, listsById, tasksById, showList),
+      state.editing && state.editing.id === task.id ? renderEditForm(state.editing) : null);
+  }));
+}
+
+function renderImportMeta() {
+  const meta = state.importMeta;
+  if (!meta) {
+    els.importMeta.textContent = "No import yet.";
+    return;
+  }
+  const counts = meta.counts || {};
+  const lines = [
+    `Imported from ${meta.sourceName || "JSON file"}`,
+    `Exported: ${meta.exported || "not given"} · Imported at: ${meta.importedAt || "unknown"}`,
+    `${counts.lists || 0} lists, ${counts.tasks || 0} tasks, ${counts.filters || 0} filters, ${counts.attachments || 0} attachment metadata entries.`,
+  ];
+  if (counts.attachments > 0) {
+    lines.push("Attachment files are not included in a Lists JSON export; only their metadata was kept.");
+  }
+  els.importMeta.textContent = lines.join("\n");
+}
+
+function render() {
+  renderNav();
+  renderTasks();
+  renderImportMeta();
+}
+function setMenuOpen(open, { focusToggle = false } = {}) {
+  menuOpen = Boolean(open) && mobileQuery.matches;
+  if (els.sidebar) els.sidebar.classList.toggle("open", menuOpen);
+  if (els.menuButton) els.menuButton.setAttribute("aria-expanded", menuOpen ? "true" : "false");
+  if (!menuOpen && mobileQuery.matches) $("caldav-panel").querySelector("details[open]")?.removeAttribute("open");
+  if (focusToggle && mobileQuery.matches && els.menuButton) els.menuButton.focus();
+}
+function setView(view) {
+  state.view = view;
+  state.editing = null;
+  const closeMenu = menuOpen;
+  if (closeMenu) setMenuOpen(false);
+  render();
+  if (closeMenu) els.menuButton.focus();
+}
+function applyLoaded(data) {
+  state.lists = data.lists;
+  state.tasks = data.tasks;
+  state.order = new Map(data.order.map(entry => [entry.key, entry.value]));
+  state.settings = Object.fromEntries(data.settings.map(entry => [entry.key, entry.value]));
+  state.importMeta = data.imports.find(entry => entry.id === "latest") || null;
+  if (state.view.startsWith("list:") && !state.lists.some(list => list.id === state.view.slice(5))) {
+    state.view = "inbox";
+  }
+}
+async function load() {
+  applyLoaded(await readAll());
+  applyAppearance(state.settings.appearance || "system");
+  render();
+}
+function targetListId() {
+  if (state.view.startsWith("list:")) {
+    const id = state.view.slice(5);
+    if (state.lists.some(list => list.id === id)) return id;
+  }
+  return "inbox";
+}
+
+/* Import: minimal v1 graph validation; opaque metadata stays untouched. */
+
+function validateImport(root) {
+  const fail = message => { throw new Error(`Import rejected: ${message}`); };
+  const check = (ok, message) => { if (!ok) fail(message); };
+  const optionalString = value => value === undefined || value === null || typeof value === "string";
+  const optionalDate = value => {
+    if (value == null) return true;
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(value)) return false;
+    const minute = value.length === 10 ? `${value}T00:00` : value;
+    const date = new Date(`${minute}:00Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 16) === minute;
+  };
+  check(isObject(root), "the file must contain a JSON object.");
+  check(root.format === "lists", 'not a Lists export (format must be "lists").');
+  check(Number.isInteger(root.version), "version must be an integer.");
+  check(root.version <= 1, `this file uses Lists JSON version ${root.version}; this offline candidate supports version 1 only.`);
+  check(root.version === 1, `unsupported Lists JSON version ${root.version}; only version 1 is supported.`);
+  check(Array.isArray(root.lists), "lists must be an array.");
+  check(Array.isArray(root.tasks), "tasks must be an array.");
+  check(root.filters === undefined || Array.isArray(root.filters), "filters must be an array when present.");
+
+  const byId = (rows, kind) => {
+    const map = new Map();
+    rows.forEach((row, index) => {
+      check(isObject(row) && typeof row.id === "string" && row.id, `${kind}[${index}].id must be a non-empty string.`);
+      check(!map.has(row.id), `duplicate ${kind} id "${row.id}".`);
+      map.set(row.id, row);
+    });
+    return map;
+  };
+  const lists = byId(root.lists, "lists");
+  root.lists.forEach((list, index) => {
+    check((list.name === undefined || typeof list.name === "string") &&
+      (list.color === undefined || typeof list.color === "string") &&
+      (list.archived === undefined || typeof list.archived === "boolean") &&
+      (list.showDone === undefined || typeof list.showDone === "boolean"),
+    `lists[${index}] has an invalid field shape.`);
+  });
+
+  const tasks = byId(root.tasks, "tasks");
+  for (const [index, item] of root.tasks.entries()) {
+    const path = `tasks[${index}]`;
+    check(typeof item.list === "string" && (item.list === "inbox" || lists.has(item.list)),
+      `${path}.list must refer to a list in the file or "inbox".`);
+    check(optionalString(item.parent) && typeof item.title === "string" && item.title.trim(),
+      `${path} needs a nonempty title and a null or string parent.`);
+    check(item.notes === undefined || typeof item.notes === "string", `${path}.notes must be a string.`);
+    check(item.priority === undefined || isPriority(item.priority),
+      `${path}.priority must be none, low, medium, or high.`);
+    check(["start", "due", "remind", "done"].every(field => optionalDate(item[field])),
+      `${path} has an invalid date field.`);
+    check(["wontDo", "project"].every(field => item[field] === undefined || typeof item[field] === "boolean"),
+      `${path} has an invalid boolean field.`);
+    check(!(item.wontDo === true && !item.done), `${path}.wontDo requires a done date.`);
+    check(item.tags === undefined || (Array.isArray(item.tags) && item.tags.every(tag => typeof tag === "string")),
+      `${path}.tags must be an array of strings.`);
+    if (item.attachments !== undefined) {
+      check(Array.isArray(item.attachments), `${path}.attachments must be an array.`);
+      item.attachments.forEach((attachment, attachmentIndex) => {
+        const at = `${path}.attachments[${attachmentIndex}]`;
+        check(isObject(attachment), `${at} must be an object.`);
+        check(typeof attachment.name === "string" && attachment.name.length > 0 &&
+          typeof attachment.mime === "string" && typeof attachment.sha256 === "string" &&
+          /^[0-9a-f]{64}$/i.test(attachment.sha256), `${at} has invalid attachment metadata.`);
+        check(Number.isSafeInteger(attachment.size) && attachment.size > 0,
+          `${at}.size must be a positive safe integer.`);
+      });
+    }
+  }
+  root.tasks.forEach((item, index) => {
+    let parent = item.parent;
+    const seen = new Set([item.id]);
+    while (parent !== undefined && parent !== null) {
+      const row = tasks.get(parent);
+      check(row, `tasks[${index}].parent must refer to another task in the file.`);
+      check(!seen.has(parent), `tasks[${index}].parent creates a cycle.`);
+      seen.add(parent);
+      parent = row.parent;
+    }
+  });
+  byId(root.filters || [], "filters");
+  for (const [index, filter] of (root.filters || []).entries()) {
+    check(filter.name === undefined || typeof filter.name === "string", `filters[${index}].name must be a string.`);
+    check(isObject(filter.spec), `filters[${index}].spec must be an object.`);
+  }
+  return root;
+}
+
+async function importIntoEmpty(root, sourceName) {
+  const db = await openDB();
+  const bindingStore = caldavStore.CALDAV_STORES[0];
+  const tx = db.transaction(["lists", "tasks", "filters", "imports", "order", bindingStore], "readwrite");
+  const done = txDone(tx);
+  const [listsStore, tasksStore, filtersStore, importsStore, orderStore] =
+    ["lists", "tasks", "filters", "imports", "order"].map(name => tx.objectStore(name));
+  const bindingsStore = tx.objectStore(bindingStore);
+  try {
+    const [lists, tasks, filters, imports, bindings] = await Promise.all(
+      [listsStore, tasksStore, filtersStore, importsStore, bindingsStore].map(store => requestPromise(store.getAll())));
+    if (tasks.length || filters.length || imports.length || bindings.length || lists.some(list => list.id !== "inbox")) {
+      await done;
+      throw new Error("Import requires an empty candidate: this app already has local tasks, imported data, or a CalDAV binding. Nothing was changed.");
+    }
+    const hasInbox = lists.some(list => list.id === "inbox");
+    const fileInbox = root.lists.find(list => list.id === "inbox");
+    if (fileInbox) listsStore.put(fileInbox); else if (!hasInbox) listsStore.put(defaultInbox());
+    if (!hasInbox) orderStore.put({ key: "list:inbox", value: 0 });
+    const putOrdered = (store, prefix, rows) => rows.forEach((row, index) => {
+      if (prefix === "list:" && row.id === "inbox") return;
+      store.put(row);
+      orderStore.put({ key: prefix + row.id, value: index + 1 });
+    });
+    const rootFilters = root.filters || [];
+    putOrdered(listsStore, "list:", root.lists);
+    putOrdered(tasksStore, "task:", root.tasks);
+    putOrdered(filtersStore, "filter:", rootFilters);
+    const meta = {
+      id: "latest", sourceName: String(sourceName), importedAt: new Date().toISOString(),
+      exported: typeof root.exported === "string" ? root.exported : null,
+      format: root.format, version: root.version,
+      counts: {
+        lists: root.lists.filter(list => list.id !== "inbox").length,
+        inboxTasks: root.tasks.filter(item => item.list === "inbox").length,
+        tasks: root.tasks.length, filters: rootFilters.length,
+        attachments: root.tasks.reduce((total, item) =>
+          total + (Array.isArray(item.attachments) ? item.attachments.length : 0), 0),
+      },
+    };
+    const known = ["format", "version", "exported", "lists", "tasks", "filters"];
+    const extra = Object.fromEntries(Object.entries(root).filter(([key]) => !known.includes(key)));
+    if (Object.keys(extra).length) meta.extraRoot = extra;
+    importsStore.put(meta);
+    await done;
+    return meta;
+  } catch (err) {
+    try { tx.abort(); } catch {}
+    throw err;
+  }
+}
+
+function setImportStatus(text, kind) {
+  els.importStatus.textContent = text;
+  els.importStatus.className = "import-status" + (kind ? ` ${kind}` : "");
+}
+async function handleImport(file) {
+  setImportStatus("Importing…", "");
+  try {
+    if (file.size > MAX_IMPORT_BYTES) throw new Error("Import rejected: file is too large (limit 5 MB).");
+    let bytes;
+    try { bytes = await file.arrayBuffer(); } catch { throw new Error("Import rejected: the file could not be read."); }
+    if (bytes.byteLength > MAX_IMPORT_BYTES) throw new Error("Import rejected: file is too large (limit 5 MB).");
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    catch { throw new Error("Import rejected: file is not valid UTF-8."); }
+    let parsed;
+    try { parsed = JSON.parse(text); } catch (err) {
+      throw new Error(`Import rejected: invalid JSON (${err && err.message ? err.message : "could not parse file"}).`);
+    }
+    const meta = await importIntoEmpty(validateImport(parsed), file.name);
+    notifyChanged();
+    await load();
+    setImportStatus(
+      `Imported from ${meta.sourceName}: ${meta.counts.lists} lists, ${meta.counts.tasks} tasks, ${meta.counts.filters} filters, ${meta.counts.attachments} attachment metadata entries.`,
+      "ok");
+  } catch (err) {
+    setImportStatus(err.message || "Import failed; nothing was changed.", "error");
+  }
+}
+
+/* Portable version-1 JSON export: fresh readonly snapshot, stable order, raw records. */
+
+function orderValue(orderMap, key) {
+  return orderMap.has(key) ? orderMap.get(key) : Number.MAX_SAFE_INTEGER;
+}
+function orderedRows(rows, prefix, orderMap) {
+  return rows.slice().sort((a, b) =>
+    orderValue(orderMap, prefix + a.id) - orderValue(orderMap, prefix + b.id) ||
+    String(a.id).localeCompare(String(b.id)));
+}
+function orderedExportTasks(tasks, orderMap) {
+  const sorted = orderedRows(tasks, "task:", orderMap);
+  const byId = new Map(sorted.map(task => [task.id, task]));
+  const children = new Map();
+  const roots = [];
+  for (const task of sorted) {
+    const parent = task.parent;
+    if (typeof parent === "string" && parent !== task.id && byId.has(parent)) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(task);
+    } else roots.push(task);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const root of [...roots, ...sorted]) {
+    const pending = [root];
+    while (pending.length) {
+      const task = pending.pop();
+      if (seen.has(task.id)) continue;
+      seen.add(task.id);
+      out.push(task);
+      const descendants = children.get(task.id) || [];
+      for (let i = descendants.length - 1; i >= 0; i--) pending.push(descendants[i]);
+    }
+  }
+  return out;
+}
+function buildExport(data, now = new Date()) {
+  const orderMap = new Map(data.order.map(entry => [entry.key, entry.value]));
+  return {
+    format: "lists",
+    version: 1,
+    exported: localDateTime(now),
+    lists: orderedRows(data.lists, "list:", orderMap),
+    tasks: orderedExportTasks(data.tasks, orderMap),
+    filters: orderedRows(data.filters, "filter:", orderMap),
+  };
+}
+function formatSize(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+function downloadText(fileName, text) {
+  const blob = new Blob([text], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return blob.size;
+}
+async function handleExport() {
+  els.exportButton.disabled = true;
+  try {
+    const payload = buildExport(await readAll());
+    const text = `${JSON.stringify(payload, null, 2)}\n`;
+    const fileName = `lists-export-${localDate()}.json`;
+    const bytes = downloadText(fileName, text);
+    if (bytes > MAX_IMPORT_BYTES) {
+      els.exportStatus.className = "import-status error";
+      els.exportStatus.textContent = `Downloaded ${fileName} (${formatSize(bytes)}), but the copy is too large for the current browser importer (5 MB limit); this browser cannot import it. Keep the file as your data copy.`;
+    } else {
+      els.exportStatus.className = "import-status ok";
+      els.exportStatus.textContent = `Downloaded ${fileName} (${formatSize(bytes)}). This is a portable copy: attachment bytes, the trash, sync credentials and device settings are not included; it is not a full device backup.`;
+    }
+  } catch (err) {
+    els.exportStatus.className = "import-status error";
+    els.exportStatus.textContent = err.message || "Could not export local data.";
+  } finally {
+    els.exportButton.disabled = false;
+  }
+}
+
+/* Service worker and UI wiring */
+
+async function registerWorker() {
+  if (!("serviceWorker" in navigator)) {
+    els.offlineStatus.textContent = "Offline mode unavailable";
+    return;
+  }
+  els.offlineStatus.textContent = "Caching app files…";
+  try {
+    await navigator.serviceWorker.register("./sw.js");
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise(resolve => navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true }));
+    }
+    els.offlineStatus.textContent = navigator.serviceWorker.controller ? "Ready offline" : "Offline ready after reload";
+  } catch {
+    els.offlineStatus.textContent = "Offline mode unavailable";
+  }
+}
+
+function bindUI() {
+  Object.assign(els, {
+    menuButton: $("menu-button"), sidebar: $("sidebar"),
+    views: $("views"), listsSection: $("lists-section"), lists: $("lists"),
+    appearance: $("appearance"), importFile: $("import-file"),
+    importStatus: $("import-status"), importMeta: $("import-meta"),
+    exportButton: $("export-button"), exportStatus: $("export-status"),
+    viewTitle: $("view-title"), offlineStatus: $("offline-status"),
+    tasks: $("tasks"), addForm: $("add-form"), newTask: $("new-task"), addButton: $("add-button"),
+  });
+  els.menuButton.addEventListener("click", () => setMenuOpen(!menuOpen));
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && menuOpen) {
+      event.preventDefault();
+      setMenuOpen(false, { focusToggle: true });
+    }
+  });
+  const onBreakpointChange = () => setMenuOpen(false);
+  if (mobileQuery.addEventListener) mobileQuery.addEventListener("change", onBreakpointChange);
+  else if (mobileQuery.addListener) mobileQuery.addListener(onBreakpointChange);
+  els.views.addEventListener("click", event => {
+    const button = event.target.closest("button[data-view]");
+    if (button) setView(button.dataset.view);
+  });
+  els.addForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const title = els.newTask.value.trim();
+    if (!title) return els.newTask.focus();
+    els.addButton.disabled = true;
+    try {
+      await addTask(title, targetListId());
+      notifyChanged();
+      els.newTask.value = "";
+      await load();
+      toast("Task added");
+    } catch (err) {
+      toast(err.message || "Could not add task.");
+    } finally {
+      els.addButton.disabled = false;
+      els.newTask.focus();
+    }
+  });
+  els.appearance.addEventListener("change", async () => {
+    const value = els.appearance.value;
+    try {
+      await saveSetting("appearance", value);
+      state.settings.appearance = value;
+      applyAppearance(value);
+      notifyChanged();
+      toast("Settings saved");
+    } catch (err) {
+      els.appearance.value = state.settings.appearance || "system";
+      toast(err.message || "Could not save settings.");
+    }
+  });
+  els.importFile.addEventListener("change", async () => {
+    const file = els.importFile.files && els.importFile.files[0];
+    if (!file) return;
+    els.importFile.value = "";
+    await handleImport(file);
+  });
+  els.exportButton.addEventListener("click", handleExport);
+}
+
+async function init() {
+  bindUI();
+  if ("BroadcastChannel" in window) {
+    try {
+      channel = new BroadcastChannel("lists-offline");
+      channel.onmessage = async () => {
+        try {
+          if (state.editing) {
+            applyLoaded(await readAll());
+            applyAppearance(state.settings.appearance || "system");
+          } else await load();
+        } catch {}
+      };
+    } catch { channel = null; }
+  }
+  try {
+    await loadCaldavStore();
+    await openDB();
+    await load();
+    for (const el of [els.newTask, els.addButton, els.appearance, els.importFile, els.exportButton]) el.disabled = false;
+    document.documentElement.dataset.ready = "1";
+    const panel = $("caldav-panel");
+    import("./caldav-panel.mjs").then(({ mountCaldavPreview }) => mountCaldavPreview(panel, {
+      onSync: async selection => {
+        const { syncCaldavList } = await import("./caldav-run.mjs");
+        try {
+          return await syncCaldavList(await openDB(), selection);
+        } finally {
+          notifyChanged();
+          if (state.editing) applyLoaded(await readAll());
+          else await load();
+        }
+      },
+    }))
+      .catch(() => { panel.textContent = "CalDAV preview unavailable."; });
+    registerWorker();
+  } catch (err) {
+    els.tasks.replaceChildren(node("div", { class: "empty", text: err.message || "Could not open local storage." }));
+    els.offlineStatus.textContent = "Local storage unavailable";
+    document.documentElement.dataset.ready = "error";
+  }
+}
+
+init();

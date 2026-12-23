@@ -116,3 +116,13 @@ The tests are in `core/tests/caldav.rs`, the server in `core/tests/common/dav.rs
 - C26: the right password → the connection works, only `PROPFIND` requests went to the server, and no calendars appeared; the collection is named through `calendar-home-set` → the connection works; a wrong password → an error with 401; no collection → the address is not found.
 - C30: on A a task with an attachment is deleted for good, another is in the Trash → after the run A has no content of the first and still has the content of the second. The Trash is not shared (a known limitation), so on B both tasks are in the Trash and the content of both is in place; after the Trash is emptied on B, the content is gone.
 - C17: a sync without edits rebuilds no tasks; an edit of one task on a device or by a foreign client rebuilds only that task; a subtask moves to another calendar after its parent.
+
+## Offline browser candidate (#521)
+
+This is a limited browser contract, not a replacement for the native rules above.
+
+- WC1. Discovery and preview are read-only. Confirming sync for a selected VTODO calendar creates a dedicated local list on first use; existing lists are never replaced. Passwords are held for the open panel only. A cross-origin endpoint must explicitly allow the app origin and browser DAV requests.
+- WC2. Local edits and their pending state commit atomically. Manual sync compares the last shared values with local and remote values; disjoint edits merge, distinct edits to the same field do not overwrite either side. Missing known resources and unsupported objects, including native `X-LISTS-STATE`, recurrence and attachments, are not overwritten, recreated or deleted.
+- WC3. Before a conditional write, commit the exact attempt. Verify its identity and contents through a fresh read before clearing it. An uncertain attempt is not blindly resent, and acknowledging an older revision does not clear a newer pending edit. Each pass attempts at most five writes; it reports pending and conflict counts. No remote deletions, calendar creation or background sync.
+
+Browser checks for WC1–WC3 are documented in [the offline Web research notes](../research/offline-web/README.md).
