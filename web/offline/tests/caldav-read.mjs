@@ -1,0 +1,394 @@
+// Public API checks for read-only CalDAV: local normalized fixture + real Chromium/Radicale.
+// Test-only Playwright and Radicale; loopback only; synthetic unsigned fixtures.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = path.resolve(__dirname, "..");
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_PATH || "playwright-core");
+const chromiumPath = [process.env.CHROMIUM, "/opt/hermes/tools/chromium-1254/chrome-linux64/chrome", "/usr/bin/chromium"]
+  .filter(Boolean).find((candidate) => { try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch { return false; } });
+if (!chromiumPath) throw new Error("Chromium not found. Set CHROMIUM.");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const XML_TYPE = "application/xml; charset=utf-8";
+const USER = "probe";
+const PASSWORD = "dummy-secret-521"; // synthetic loopback credential, test-only
+const AUTH_VALUE = `Basic ${Buffer.from(`${USER}:${PASSWORD}`).toString("base64")}`;
+
+const esc = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const ms = (body) => `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">${body}</D:multistatus>`;
+const ok = (prop) => `<D:propstat><D:prop>${prop}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>`;
+const row = (href, etag, data, status = "200 OK") => `<D:response><D:href>${esc(href)}</D:href><D:propstat><D:prop>`
+  + `${etag === null ? "" : `<D:getetag>${esc(etag)}</D:getetag>`}`
+  + `${data === null ? "" : `<C:calendar-data>${esc(data)}</C:calendar-data>`}</D:prop><D:status>HTTP/1.1 ${status}</D:status></D:propstat></D:response>`;
+const propfindRoot = (principal) => ms(`<D:response><D:href>/local/root/</D:href>${ok(
+  `<D:current-user-principal><D:href>${esc(principal)}</D:href></D:current-user-principal><D:resourcetype><D:collection/></D:resourcetype>`,
+)}</D:response>`);
+const propfindPrincipal = (home) => ms(`<D:response><D:href>/local/principal/</D:href>${ok(
+  `<D:resourcetype><D:principal/></D:resourcetype><D:displayname>probe</D:displayname><C:calendar-home-set><D:href>${esc(home)}</D:href></C:calendar-home-set>`,
+)}</D:response>`);
+const propfindHome = (entries) => ms(entries.map(({ href, name, comps }) => `<D:response><D:href>${esc(href)}</D:href>${ok(
+  `<D:resourcetype><D:collection/>${comps !== null ? "<C:calendar/>" : ""}</D:resourcetype><D:displayname>${esc(name)}</D:displayname>`
+  + (comps ? `<C:supported-calendar-component-set>${comps.map((comp) => `<C:comp name="${comp}"/>`).join("")}</C:supported-calendar-component-set>` : ""),
+)}${comps === undefined ? '<D:propstat><D:prop><C:supported-calendar-component-set/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>' : ""}</D:response>`).join(""));
+const todo = (uid, extra = []) => ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//EN", "BEGIN:VTODO",
+  `UID:${uid}`, "DTSTAMP:20260101T000000Z", ...extra, "END:VTODO", "END:VCALENDAR", ""].join("\r\n");
+
+const localIcs = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//EN", "BEGIN:VTODO", "UID:local-task-1",
+  "SUMMARY:Buy m", " ilk\\, now", "DESCRIPTION:Line one\\nLine two", "  with fold", "BEGIN:VALARM",
+  "DESCRIPTION:Ignored alarm", "STATUS:COMPLETED", "UID:decoy-alarm", "END:VALARM", "STATUS:NEEDS-ACTION",
+  "END:VTODO", "BEGIN:VEVENT", "UID:decoy-event", "SUMMARY:Decoy event", "END:VEVENT", "END:VCALENDAR", ""].join("\r\n");
+const eventIcs = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//EN", "BEGIN:VEVENT",
+  "UID:local-event-1", "SUMMARY:Event only", "END:VEVENT", "END:VCALENDAR", ""].join("\r\n");
+const multiIcs = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//EN", "BEGIN:VTODO", "UID:first", "END:VTODO",
+  "BEGIN:VTODO", "UID:second", "END:VTODO", "END:VCALENDAR", ""].join("\r\n");
+const reportXml = ms([
+  `<D:response><D:href>/local/home/tasks/a.ics</D:href>${ok(
+    `<X:getetag xmlns:X="urn:wrong">"wrong-ns"</X:getetag><D:getetag>"etag-a"</D:getetag><C:calendar-data>${esc(localIcs)}</C:calendar-data>`,
+  )}<D:propstat><D:prop><D:getetag>"ignored-404"</D:getetag></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>`,
+  row("/local/home/tasks/event.ics", "\"etag-event\"", eventIcs),
+  row("/local/home/tasks/dup-u1.ics", "\"e1\"", todo("dup-uid")),
+  row("/local/home/tasks/dup-u2.ics", "\"e2\"", todo("dup-uid")),
+  row("/local/home/tasks/dupe.ics", "\"d1\"", todo("dupe-one")),
+  row("/local/home/tasks/dupe.ics", "\"d2\"", todo("dupe-two")),
+  row("/local/home/tasks/missing.ics", "\"decoy\"", "IGNORED", "404 Not Found"),
+  row("/local/home/tasks/missing-uid.ics", "\"e3\"", todo("", ["SUMMARY:No uid"])),
+  row("/local/home/tasks/multi.ics", "\"e4\"", multiIcs),
+  row("/local/home/tasks/broken.ics", "\"e5\"", "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:a\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+  row("/local/home/tasks/notcalendar.ics", "\"e6\"", "BEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\n"),
+].join(""));
+
+async function startAppServer() {
+  const requests = [];
+  const localLog = [];
+  const send = (res, status, type, body, extra = {}) => {
+    res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...extra });
+    res.end(body);
+  };
+  const sendXml = (res, body, status = 207) => send(res, status, XML_TYPE, body);
+  const server = http.createServer(async (req, res) => {
+    const pathname = new URL(req.url || "/", "http://localhost").pathname;
+    requests.push({ method: req.method, path: pathname });
+    if (pathname === "/") return send(res, 200, "text/html; charset=utf-8", "<!doctype html><meta charset=\"utf-8\"><title>caldav</title>");
+    if (pathname === "/favicon.ico") return send(res, 204, "text/plain", "");
+    if (pathname === "/offline/caldav.mjs") return send(res, 200, "text/javascript; charset=utf-8", await fsp.readFile(path.join(APP_ROOT, "caldav.mjs")));
+    if (!pathname.startsWith("/local/")) return send(res, 404, "text/plain", "not found");
+    let body = "";
+    for await (const chunk of req) body += chunk.toString("utf8");
+    localLog.push({
+      method: req.method, path: pathname, depth: req.headers.depth ?? null,
+      authorization: req.headers.authorization ?? null, contentType: req.headers["content-type"] ?? null, body,
+    });
+    if (pathname === "/local/root/") return sendXml(res, propfindRoot("../principal/"));
+    if (pathname === "/local/principal/") return sendXml(res, propfindPrincipal("../home/"));
+    if (pathname === "/local/home/") {
+      return sendXml(res, propfindHome([
+        { href: "/local/home/", name: "Home", comps: null },
+        { href: "/local/home/tasks/", name: "Tasks", comps: ["VTODO"] },
+        { href: "/local/home/notes/", name: "Notes", comps: ["VEVENT"] },
+        { href: "/local/home/unrestricted/", name: "Unrestricted" },
+      ]));
+    }
+    if (pathname === "/local/home/unrestricted/") {
+      return sendXml(res, propfindHome([{ href: pathname, name: "Unrestricted" }]));
+    }
+    if (pathname === "/local/home/tasks/") return sendXml(res, reportXml);
+    if (pathname === "/local/home/empty/") return sendXml(res, ms(""));
+    if (pathname === "/local/home/crossitem/") return sendXml(res, ms(row("https://evil.invalid/x.ics", "\"e\"", todo("x"))));
+    if (pathname === "/local/badxml/") return sendXml(res, "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response>");
+    if (pathname === "/local/unauthorized/") return send(res, 401, "text/plain", "no", { "WWW-Authenticate": "Basic realm=\"test\"" });
+    if (pathname === "/local/cross/") return sendXml(res, propfindRoot("https://evil.invalid/principal/"));
+    if (pathname === "/local/novtodo/") return sendXml(res, propfindRoot("/local/novtodo/principal/"));
+    if (pathname === "/local/novtodo/principal/") return sendXml(res, propfindPrincipal("/local/novtodo/home/"));
+    if (pathname === "/local/novtodo/home/") return sendXml(res, propfindHome([{ href: "/local/novtodo/cal/", name: "Events", comps: ["VEVENT"] }]));
+    if (pathname === "/local/huge/") return sendXml(res, `${propfindRoot("/local/principal/")}${" ".repeat(1024 * 1024 + 10)}`);
+    if (pathname === "/local/many/") return sendXml(res, ms(Array.from({ length: 1001 }, () => `<D:response><D:href>/x</D:href></D:response>`).join("")));
+    if (pathname === "/local/redirect/") {
+      res.writeHead(302, { Location: "/local/root/", "Cache-Control": "no-store" });
+      return res.end();
+    }
+    return send(res, 404, "text/plain", "not found");
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  return { server, requests, localLog, port: server.address().port };
+}
+
+async function moduleCall(page, method, args) {
+  return page.evaluate(async ({ method, args }) => {
+    const mod = await import("/offline/caldav.mjs");
+    try { return { ok: true, result: await mod[method](args) }; } catch (error) {
+      return { ok: false, error: { code: error?.code ?? null, status: error?.status ?? null, causeName: error?.causeName ?? null } };
+    }
+  }, { method, args });
+}
+function expectError(response, code, extra = {}) {
+  assert.equal(response.ok, false, `expected ${code}`);
+  assert.equal(response.error.code, code, JSON.stringify(response.error));
+  for (const [key, value] of Object.entries(extra)) assert.equal(response.error[key], value);
+}
+
+async function testLocal(page, origin, localLog) {
+  for (const endpoint of ["http://dav.example.test/", "ftp://dav.example.test/", "https://u:p@dav.example.test/", "/relative/", "https://dav.example.test/#x"]) {
+    expectError(await moduleCall(page, "discoverCaldav", { endpoint }), "invalid-endpoint");
+  }
+  localLog.length = 0;
+  const discovery = await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/root/`, username: "alice", password: "secret" });
+  assert.equal(discovery.ok, true, JSON.stringify(discovery));
+  assert.deepEqual([discovery.result.endpoint, discovery.result.principalHref, discovery.result.homeHref],
+    [`${origin}/local/root/`, "/local/principal/", "/local/home/"]);
+  assert.deepEqual(discovery.result.collections.map((item) => [item.href, item.components]), [
+    ["/local/home/tasks/", ["VTODO"]], ["/local/home/notes/", ["VEVENT"]],
+    ["/local/home/unrestricted/", null],
+  ]);
+  assert.deepEqual(discovery.result.vtodoCollections.map((item) => item.href), ["/local/home/tasks/", "/local/home/unrestricted/"]);
+  const report = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${origin}/local/root/`, collection: discovery.result.vtodoCollections[0].href, username: "alice", password: "secret",
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  const result = report.result;
+  assert.equal(result.collection.href, "/local/home/tasks/");
+  assert.equal(result.items.length, 11);
+  assert.equal(result.skippedCount, 10);
+  const first = result.items[0];
+  assert.deepEqual([first.href, first.etag, first.calendarData],
+    ["/local/home/tasks/a.ics", "\"etag-a\"", localIcs.replace(/\r\n/g, "\n")]);
+  assert.deepEqual(first.preview, { uid: "local-task-1", summary: "Buy milk, now", description: "Line one\nLine two with fold", status: "NEEDS-ACTION" });
+  assert.equal(result.items[1].skipped, "no-vtodo");
+  assert.match(result.items[1].calendarData, /BEGIN:VEVENT/);
+  assert.deepEqual([
+    result.items[2].skipped, result.items[3].skipped, result.items[4].skipped, result.items[5].skipped,
+    result.items[7].skipped, result.items[8].skipped, result.items[9].skipped, result.items[10].skipped,
+  ], ["duplicate-uid", "duplicate-uid", "duplicate-href", "duplicate-href",
+    "missing-uid", "multiple-vtodo", "malformed-ics", "not-vcalendar"]);
+  assert.deepEqual([result.items[6].etag, result.items[6].calendarData, result.items[6].skipped],
+    [null, null, "missing-calendar-data"]);
+  assert.deepEqual(localLog.map((item) => [item.method, item.path, item.depth]), [
+    ["PROPFIND", "/local/root/", "0"], ["PROPFIND", "/local/principal/", "0"],
+    ["PROPFIND", "/local/home/", "1"], ["REPORT", "/local/home/tasks/", "1"],
+  ]);
+  const alice = `Basic ${Buffer.from("alice:secret").toString("base64")}`;
+  assert.ok(localLog.every((item) => item.authorization === alice && item.contentType === XML_TYPE));
+  assert.match(localLog[3].body, /<C:comp-filter name="VTODO"\/>/);
+
+  localLog.length = 0;
+  const anonymous = await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/root/` });
+  assert.equal(anonymous.ok, true);
+  assert.ok(localLog.every((item) => item.authorization === null));
+  const empty = await moduleCall(page, "readVtodoReport", { endpoint: `${origin}/local/root/`, collection: "/local/home/empty/" });
+  assert.equal(empty.ok, true);
+  assert.deepEqual([empty.result.items.length, empty.result.skippedCount], [0, 0]);
+
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/badxml/` }), "malformed-xml");
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/unauthorized/`, username: "a", password: "b" }), "unauthorized", { status: 401 });
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/novtodo/` }), "missing-vtodo");
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/cross/` }), "invalid-href");
+  expectError(await moduleCall(page, "readVtodoReport", { endpoint: `${origin}/local/root/`, collection: "/local/home/crossitem/" }), "invalid-href");
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/huge/` }), "response-too-large");
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/many/` }), "too-many-items");
+  localLog.length = 0;
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${origin}/local/redirect/` }), "network-or-cors");
+  assert.equal(localLog.length, 1);
+  console.log("PASS local discovery/REPORT, auth, skipped/duplicate/empty distinction, bounds and errors");
+}
+
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+async function waitPort(port, child, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error("Radicale exited during startup");
+    const connected = await new Promise((resolve) => {
+      const socket = net.createConnection({ host: "127.0.0.1", port });
+      const done = (value) => { socket.destroy(); resolve(value); };
+      socket.setTimeout(200, () => done(false));
+      socket.once("connect", () => done(true));
+      socket.once("error", () => done(false));
+    });
+    if (connected) return;
+    await sleep(50);
+  }
+  throw new Error("Radicale did not start");
+}
+async function startRadicale({ dir, appOrigin, cors }) {
+  const port = await freePort();
+  const storage = path.join(dir, "storage");
+  const users = path.join(dir, "users");
+  fs.mkdirSync(storage, { recursive: true });
+  fs.writeFileSync(users, `${USER}:${PASSWORD}\n`);
+  const headers = cors ? `[headers]\nAccess-Control-Allow-Origin = ${appOrigin}\n`
+    + "Access-Control-Allow-Methods = OPTIONS, PROPFIND, REPORT, PUT, GET, DELETE, MKCALENDAR\n"
+    + "Access-Control-Allow-Headers = Authorization, Depth, Content-Type, If-Match, If-None-Match\n"
+    + "Access-Control-Expose-Headers = DAV, ETag, Location, WWW-Authenticate\n\n" : "";
+  const config = path.join(dir, "config");
+  fs.writeFileSync(config, `[server]\nhosts = 127.0.0.1:${port}\n\n[storage]\nfilesystem_folder = ${storage}\n\n`
+    + `[auth]\ntype = htpasswd\nhtpasswd_filename = ${users}\nhtpasswd_encryption = plain\ndelay = 0\n\n${headers}`
+    + "[logging]\nlevel = info\n");
+  const command = process.env.RADICALE_PYTHON || process.env.RADICALE_BIN || "radicale";
+  const prefix = process.env.RADICALE_PYTHON ? ["-m", "radicale"] : [];
+  const child = spawn(command, [...prefix, "--config", config], {
+    cwd: dir, env: { ...process.env, PYTHONUNBUFFERED: "1" }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let log = "";
+  child.stdout.on("data", (chunk) => { log += chunk.toString(); });
+  child.stderr.on("data", (chunk) => { log += chunk.toString(); });
+  await waitPort(port, child);
+  const kill = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGTERM");
+    await Promise.race([exited, sleep(2000)]);
+    if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await Promise.race([exited, sleep(1000)]); }
+  };
+  return { origin: `http://localhost:${port}`, seedOrigin: `http://127.0.0.1:${port}`, storage, log: () => log, kill };
+}
+function parseLog(text) {
+  const requests = [];
+  const responses = [];
+  const actions = "OPTIONS|PROPFIND|REPORT|PUT|GET|MKCALENDAR|DELETE|MKCOL";
+  const prefix = "\\[(?:INFO|NOTICE|WARNING|ERROR|DEBUG|TRACE)\\]";
+  for (const line of String(text).split(/\r?\n/)) {
+    let match = line.match(new RegExp(`${prefix} (${actions}) request for '([^']*)'`));
+    if (match) { requests.push({ method: match[1], path: match[2] }); continue; }
+    match = line.match(new RegExp(`${prefix} (${actions}) response status for '([^']*)'.*: (\\d{3}) `));
+    if (match) responses.push({ method: match[1], path: match[2], status: Number(match[3]) });
+  }
+  return { requests, responses };
+}
+function snapshotDir(root) {
+  const files = {};
+  for (const entry of fs.readdirSync(root, { withFileTypes: true, recursive: true })) {
+    const full = path.join(entry.parentPath ?? root, entry.name);
+    if (!entry.isDirectory()) files[path.relative(root, full)] = fs.readFileSync(full).toString("base64");
+  }
+  return files;
+}
+async function seed(url, method, body, headers = {}) {
+  const response = await fetch(url, { method, headers: { Authorization: AUTH_VALUE, ...headers }, body });
+  return { status: response.status, etag: response.headers.get("etag"), text: await response.text() };
+}
+const mkcalendar = (name, comp) => `<?xml version="1.0"?><C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop><D:displayname>${name}</D:displayname><C:supported-calendar-component-set><C:comp name="${comp}"/></C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>`;
+
+async function testReal(page, context, app, exact, noCors) {
+  const tasks = `${exact.seedOrigin}/probe/tasks/`;
+  assert.equal((await seed(tasks, "MKCALENDAR", mkcalendar("Tasks", "VTODO"), { "Content-Type": XML_TYPE })).status, 201);
+  assert.equal((await seed(`${exact.seedOrigin}/probe/events/`, "MKCALENDAR", mkcalendar("Events", "VEVENT"), { "Content-Type": XML_TYPE })).status, 201);
+  const fixtures = {
+    "task-1.ics": { uid: "lists-task-1", summary: "Buy milk", status: "NEEDS-ACTION", description: "Synthetic unsigned fixture" },
+    "task-2.ics": { uid: "lists-task-2", summary: "Send report", status: "IN-PROCESS", description: "Second synthetic fixture" },
+  };
+  for (const [file, fixture] of Object.entries(fixtures)) {
+    const put = await seed(`${tasks}${file}`, "PUT", todo(fixture.uid, [`SUMMARY:${fixture.summary}`, `STATUS:${fixture.status}`, `DESCRIPTION:${fixture.description}`]),
+      { "Content-Type": "text/calendar; charset=utf-8", "If-None-Match": "*" });
+    assert.equal(put.status, 201, put.text);
+    assert.match(put.etag ?? "", /^"[^"]+"$/);
+    fixture.etag = put.etag;
+  }
+  const eventPut = await seed(`${exact.seedOrigin}/probe/events/event-1.ics`, "PUT",
+    ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//EN", "BEGIN:VEVENT", "UID:event-1",
+      "SUMMARY:Event fixture", "DTSTART:20270101T120000Z", "DTEND:20270101T130000Z", "END:VEVENT", "END:VCALENDAR", ""].join("\r\n"),
+    { "Content-Type": "text/calendar; charset=utf-8", "If-None-Match": "*" });
+  assert.equal(eventPut.status, 201, eventPut.text);
+
+  await sleep(100);
+  const storageBefore = snapshotDir(exact.storage);
+  const logStart = exact.log().length;
+  const appStart = app.requests.length;
+  const snapshot = () => page.evaluate(async () => ({
+    local: Object.keys(localStorage).length, session: Object.keys(sessionStorage).length,
+    cookie: document.cookie, dbs: (await indexedDB.databases()).map((entry) => entry.name),
+  }));
+  const pageBefore = await snapshot();
+  const discovery = await moduleCall(page, "discoverCaldav", { endpoint: `${exact.origin}/`, username: USER, password: PASSWORD });
+  assert.equal(discovery.ok, true, JSON.stringify(discovery));
+  assert.deepEqual([discovery.result.principalHref, discovery.result.homeHref], ["/probe/", "/probe/"]);
+  assert.deepEqual(discovery.result.vtodoCollections.map((item) => item.href), ["/probe/tasks/"]);
+  assert.deepEqual(discovery.result.collections.find((item) => item.href === "/probe/events/").components, ["VEVENT"]);
+  const selected = discovery.result.vtodoCollections[0];
+  assert.equal(selected.displayName, "Tasks");
+  const report = await moduleCall(page, "readVtodoReport", {
+    endpoint: `${exact.origin}/`, collection: selected.href, username: USER, password: PASSWORD,
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.deepEqual([report.result.items.length, report.result.skippedCount], [2, 0]);
+  for (const item of report.result.items) {
+    const fixture = fixtures[item.href.split("/").pop()];
+    assert.equal(item.etag, fixture.etag);
+    assert.match(item.calendarData, /BEGIN:VTODO/);
+    assert.deepEqual(item.preview, { uid: fixture.uid, summary: fixture.summary, description: fixture.description, status: fixture.status });
+  }
+  const serialized = JSON.stringify(report.result);
+  assert.equal(serialized.includes(PASSWORD) || serialized.includes(AUTH_VALUE.slice(6)), false);
+  assert.deepEqual(await snapshot(), pageBefore);
+  assert.deepEqual(await context.cookies(), []);
+  assert.deepEqual(snapshotDir(exact.storage), storageBefore);
+  assert.equal(app.requests.length, appStart);
+  const traffic = parseLog(exact.log().slice(logStart));
+  assert.equal(traffic.requests.some((item) => ["PUT", "GET", "DELETE", "MKCALENDAR", "MKCOL"].includes(item.method)), false);
+  assert.ok(traffic.requests.some((item) => item.method === "REPORT" && item.path === "/probe/tasks/"));
+  assert.ok(traffic.responses.every((item) => (item.method === "OPTIONS" ? item.status === 200 : item.status === 207)));
+
+  const wrongStart = exact.log().length;
+  await sleep(50);
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${exact.origin}/`, username: USER, password: "wrong" }), "unauthorized", { status: 401 });
+  assert.ok(parseLog(exact.log().slice(wrongStart)).responses.some((item) => item.method === "PROPFIND" && item.status === 401));
+
+  const noCorsStart = noCors.log().length;
+  const noCorsApp = app.requests.length;
+  await sleep(50);
+  expectError(await moduleCall(page, "discoverCaldav", { endpoint: `${noCors.origin}/`, username: USER, password: PASSWORD }), "network-or-cors", { causeName: "TypeError" });
+  assert.equal(app.requests.length, noCorsApp);
+  const blocked = parseLog(noCors.log().slice(noCorsStart));
+  assert.ok(blocked.requests.some((item) => item.method === "OPTIONS"));
+  assert.equal(blocked.requests.some((item) => ["PROPFIND", "REPORT"].includes(item.method)), false);
+  assert.deepEqual(snapshotDir(exact.storage), storageBefore);
+  console.log("PASS real Chromium/Radicale exact-CORS discovery/REPORT, 401 distinction, no-CORS control, no proxy/mutation");
+}
+
+async function main() {
+  const app = await startAppServer();
+  const origin = `http://localhost:${app.port}`;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "caldav-read-"));
+  let exact = null, noCors = null, browser = null;
+  try {
+    exact = await startRadicale({ dir: path.join(tempDir, "exact"), appOrigin: origin, cors: true });
+    noCors = await startRadicale({ dir: path.join(tempDir, "no-cors"), appOrigin: origin, cors: false });
+    console.log(`App=${origin} exact=${exact.origin} noCors=${noCors.origin}`);
+    browser = await chromium.launch({
+      executablePath: chromiumPath, headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--host-resolver-rules=MAP localhost 127.0.0.1"],
+    });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`${origin}/`, { waitUntil: "load" });
+    await testLocal(page, origin, app.localLog);
+    await testReal(page, context, app, exact, noCors);
+    assert.deepEqual(pageErrors, []);
+    console.log("ALL CHECKS PASSED");
+    await context.close();
+  } finally {
+    if (browser) await browser.close();
+    await Promise.all([exact, noCors].filter(Boolean).map((server) => server.kill()));
+    await new Promise((resolve) => app.server.close(resolve));
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+main().catch((error) => {
+  console.error("TEST FAILED:", error?.stack ?? String(error));
+  process.exitCode = 1;
+});
