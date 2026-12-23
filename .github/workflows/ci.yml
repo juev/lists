@@ -5,11 +5,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      gradle-task-cache:
-        description: Enable the Gradle task cache for the Android experiment
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -106,9 +101,6 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version "$ANDROID_CARGO_NDK_VERSION" --locked
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        with:
-          # Trial only: same workflow and ref for baseline and cache runs.
-          cache-read-only: ${{ github.ref != 'refs/heads/hermes/android-gradle-build-cache' || !inputs.gradle-task-cache }}
       # Robolectric fetches its android-all jars at test time, hundreds of megabytes from
       # Maven Central, and rate limits there (HTTP 429) fail the tests (#477). Gradle's own
       # cache does not hold the local Maven repository, so the jars are cached here.
@@ -155,13 +147,9 @@ jobs:
             ./scripts/build-android.sh
           fi
       - name: Build the debug APK
-        env:
-          EXPERIMENT_BUILD_CACHE: ${{ inputs.gradle-task-cache }}
         run: |
           cd android
-          cache=--no-build-cache
-          if [[ "$EXPERIMENT_BUILD_CACHE" == 'true' ]]; then cache=--build-cache; fi
-          ./gradlew "$cache" --console=plain testDebugUnitTest -Proborazzi.test.verify=true assembleDebug
+          ./gradlew --build-cache --console=plain testDebugUnitTest -Proborazzi.test.verify=true assembleDebug
       - name: Upload Android screenshot differences
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -174,15 +162,14 @@ jobs:
             android/app/src/test/screenshots/**/*_compare.png
       # The release goes through R8, and a rule missing from proguard-rules.pro is a crash at run
       # time, not a build error. The APK is built as published, but for the x86_64 emulator and
-      # signed with the debug key; the tag workflow builds the signed arm64 one. The Gradle
-      # task cache is not enabled here: the release smoke APK is rebuilt on every run.
+      # signed with the debug key; the tag workflow builds the signed arm64 one.
       - name: Build the release APK for the emulator
         if: steps.release.outputs.check == 'true'
         working-directory: android
         env:
           LISTS_ANDROID_ABIS: x86_64
           LISTS_RELEASE_DEBUG_SIGNING: '1'
-        run: ./gradlew --no-build-cache --console=plain assembleRelease
+        run: ./gradlew --quiet assembleRelease
       - name: Enable KVM
         if: steps.release.outputs.check == 'true'
         run: |

@@ -90,9 +90,6 @@ if (providers.environmentVariable("CI").orNull == "true") {
     tasks.withType<Test>().configureEach {
         outputs.cacheIf { false }
         outputs.upToDateWhen { false }
-        testLogging {
-            events("passed", "skipped", "failed")
-        }
     }
 }
 
