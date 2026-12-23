@@ -1,4 +1,4 @@
-// Public API checks for read-only CalDAV: local normalized fixture + real Chromium/Radicale.
+// Public API checks for read-only CalDAV and conditional VTODO PUT: local fixture + real Chromium/Radicale.
 // Test-only Playwright and Radicale; loopback only; synthetic unsigned fixtures.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -135,6 +135,10 @@ function expectError(response, code, extra = {}) {
   assert.equal(response.error.code, code, JSON.stringify(response.error));
   for (const [key, value] of Object.entries(extra)) assert.equal(response.error[key], value);
 }
+const snapshotPage = (page) => page.evaluate(async () => ({
+  local: Object.keys(localStorage).length, session: Object.keys(sessionStorage).length,
+  cookie: document.cookie, dbs: (await indexedDB.databases()).map((entry) => entry.name),
+}));
 
 async function testLocal(page, origin, localLog) {
   for (const endpoint of ["http://dav.example.test/", "ftp://dav.example.test/", "https://u:p@dav.example.test/", "/relative/", "https://dav.example.test/#x"]) {
@@ -307,11 +311,7 @@ async function testReal(page, context, app, exact, noCors) {
   const storageBefore = snapshotDir(exact.storage);
   const logStart = exact.log().length;
   const appStart = app.requests.length;
-  const snapshot = () => page.evaluate(async () => ({
-    local: Object.keys(localStorage).length, session: Object.keys(sessionStorage).length,
-    cookie: document.cookie, dbs: (await indexedDB.databases()).map((entry) => entry.name),
-  }));
-  const pageBefore = await snapshot();
+  const pageBefore = await snapshotPage(page);
   const discovery = await moduleCall(page, "discoverCaldav", { endpoint: `${exact.origin}/`, username: USER, password: PASSWORD });
   assert.equal(discovery.ok, true, JSON.stringify(discovery));
   assert.deepEqual([discovery.result.principalHref, discovery.result.homeHref], ["/probe/", "/probe/"]);
@@ -332,7 +332,7 @@ async function testReal(page, context, app, exact, noCors) {
   }
   const serialized = JSON.stringify(report.result);
   assert.equal(serialized.includes(PASSWORD) || serialized.includes(AUTH_VALUE.slice(6)), false);
-  assert.deepEqual(await snapshot(), pageBefore);
+  assert.deepEqual(await snapshotPage(page), pageBefore);
   assert.deepEqual(await context.cookies(), []);
   assert.deepEqual(snapshotDir(exact.storage), storageBefore);
   assert.equal(app.requests.length, appStart);
@@ -358,6 +358,142 @@ async function testReal(page, context, app, exact, noCors) {
   console.log("PASS real Chromium/Radicale exact-CORS discovery/REPORT, 401 distinction, no-CORS control, no proxy/mutation");
 }
 
+async function testRealWrites(page, context, app, exact) {
+  const endpoint = `${exact.origin}/`;
+  const collection = "/probe/tasks/";
+  const target = "/probe/tasks/write-1.ics";
+  const auth = { username: USER, password: PASSWORD };
+  const pageBefore = await snapshotPage(page);
+  const appStart = app.requests.length;
+  await sleep(100);
+  const logStart = exact.log().length;
+
+  const created = await moduleCall(page, "putVtodo", {
+    endpoint, collection, href: target, mode: "create", ...auth,
+    calendarData: todo("lists-write-1", ["SUMMARY:Created via transport", "STATUS:NEEDS-ACTION", "DESCRIPTION:Create body"]),
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  assert.equal(created.result.status, 201);
+  assert.match(created.result.etag ?? "", /^"[^"]+"$/);
+  const etag1 = created.result.etag;
+  const createdReport = await moduleCall(page, "readVtodoReport", { endpoint, collection, ...auth });
+  assert.equal(createdReport.ok, true, JSON.stringify(createdReport));
+  const createdItem = createdReport.result.items.find((item) => item.href === target);
+  assert.ok(createdItem);
+  assert.equal(createdItem.etag, etag1);
+  assert.deepEqual(createdItem.preview,
+    { uid: "lists-write-1", summary: "Created via transport", description: "Create body", status: "NEEDS-ACTION" });
+
+  const updated = await moduleCall(page, "putVtodo", {
+    endpoint, collection, href: target, mode: "update", etag: etag1, ...auth,
+    calendarData: todo("lists-write-1", ["SUMMARY:Winning writer", "STATUS:COMPLETED", "DESCRIPTION:Winner body"]),
+  });
+  assert.equal(updated.ok, true, JSON.stringify(updated));
+  assert.equal(updated.result.status, 204);
+  assert.match(updated.result.etag ?? "", /^"[^"]+"$/);
+  assert.notEqual(updated.result.etag, etag1);
+  const etag2 = updated.result.etag;
+
+  await sleep(100);
+  const staleStart = exact.log().length;
+  const stale = await moduleCall(page, "putVtodo", {
+    endpoint, collection, href: target, mode: "update", etag: etag1, ...auth,
+    calendarData: todo("lists-write-1", ["SUMMARY:Stale writer", "STATUS:CANCELLED", "DESCRIPTION:Stale body"]),
+  });
+  expectError(stale, "conflict", { status: 412 });
+  await sleep(100);
+  const staleTraffic = parseLog(exact.log().slice(staleStart));
+  assert.deepEqual(staleTraffic.requests.filter((item) => item.method === "PUT"), [{ method: "PUT", path: target }]);
+  assert.ok(staleTraffic.responses.some((item) => item.method === "PUT" && item.path === target && item.status === 412));
+  assert.equal(staleTraffic.requests.some((item) => ["GET", "DELETE"].includes(item.method)), false);
+
+  const afterStale = await moduleCall(page, "readVtodoReport", { endpoint, collection, ...auth });
+  assert.equal(afterStale.ok, true, JSON.stringify(afterStale));
+  const winnerItem = afterStale.result.items.find((item) => item.href === target);
+  assert.ok(winnerItem);
+  assert.equal(winnerItem.etag, etag2);
+  assert.deepEqual(winnerItem.preview,
+    { uid: "lists-write-1", summary: "Winning writer", description: "Winner body", status: "COMPLETED" });
+  assert.match(winnerItem.calendarData, /SUMMARY:Winning writer/);
+  assert.doesNotMatch(winnerItem.calendarData, /Stale writer/);
+
+  await sleep(100);
+  const existingStart = exact.log().length;
+  const existing = await moduleCall(page, "putVtodo", {
+    endpoint, collection, href: target, mode: "create", ...auth,
+    calendarData: todo("lists-write-1", ["SUMMARY:Create overwrite attempt", "STATUS:NEEDS-ACTION"]),
+  });
+  expectError(existing, "conflict", { status: 412 });
+  await sleep(100);
+  const existingTraffic = parseLog(exact.log().slice(existingStart));
+  assert.deepEqual(existingTraffic.requests.filter((item) => item.method === "PUT"), [{ method: "PUT", path: target }]);
+  assert.ok(existingTraffic.responses.some((item) => item.method === "PUT" && item.path === target && item.status === 412));
+  assert.equal(existingTraffic.requests.some((item) => ["GET", "DELETE"].includes(item.method)), false);
+
+  await sleep(100);
+  const invalidStart = exact.log().length;
+  for (const etag of [undefined, null, "", "*", "etag2", `W/${etag2}`, etag2.slice(1, -1), `${etag2} `]) {
+    expectError(await moduleCall(page, "putVtodo", {
+      endpoint, collection, href: target, mode: "update", etag, ...auth,
+      calendarData: todo("lists-write-1", ["SUMMARY:Unconditional attempt"]),
+    }), "invalid-etag");
+  }
+  expectError(await moduleCall(page, "putVtodo", {
+    endpoint, collection, href: target, mode: "create", etag: etag2, ...auth,
+    calendarData: todo("lists-write-1", ["SUMMARY:Create with etag"]),
+  }), "invalid-etag");
+  expectError(await moduleCall(page, "putVtodo", {
+    endpoint, collection, href: target, mode: "replace", etag: etag2, ...auth,
+    calendarData: todo("lists-write-1", ["SUMMARY:Bad mode"]),
+  }), "invalid-mode");
+  expectError(await moduleCall(page, "putVtodo", {
+    endpoint, collection, href: target, mode: "create", calendarData: "", ...auth,
+  }), "invalid-ics");
+  await sleep(100);
+  assert.equal(parseLog(exact.log().slice(invalidStart)).requests.some((item) => ["PUT", "OPTIONS"].includes(item.method)), false);
+
+  await sleep(100);
+  const refusedStart = exact.log().length;
+  const refused = [
+    [`${exact.seedOrigin}/probe/tasks/write-1.ics`, "invalid-href"],
+    ["https://evil.invalid/probe/tasks/write-1.ics", "invalid-href"],
+    ["/probe/tasks/", "invalid-target"],
+    ["/probe/tasks/sub/write-1.ics", "invalid-target"],
+    ["/probe/events/event-1.ics", "invalid-target"],
+    ["/probe/tasks/../events/event-1.ics", "invalid-target"],
+    [`${target}?x=1`, "invalid-target"],
+    ["/probe/tasks/%2e%2e", "invalid-target"],
+    ["", "invalid-href"],
+  ];
+  for (const [href, code] of refused) {
+    expectError(await moduleCall(page, "putVtodo", {
+      endpoint, collection, href, mode: "create", ...auth,
+      calendarData: todo("lists-write-1", ["SUMMARY:Refused target"]),
+    }), code);
+  }
+  await sleep(100);
+  assert.equal(parseLog(exact.log().slice(refusedStart)).requests.some((item) => ["PUT", "OPTIONS"].includes(item.method)), false);
+
+  const finalReport = await moduleCall(page, "readVtodoReport", { endpoint, collection, ...auth });
+  assert.equal(finalReport.ok, true, JSON.stringify(finalReport));
+  const finalItem = finalReport.result.items.find((item) => item.href === target);
+  assert.ok(finalItem);
+  assert.equal(finalItem.etag, etag2);
+  assert.deepEqual(finalItem.preview,
+    { uid: "lists-write-1", summary: "Winning writer", description: "Winner body", status: "COMPLETED" });
+  assert.deepEqual(await snapshotPage(page), pageBefore);
+  assert.deepEqual(await context.cookies(), []);
+  assert.equal(app.requests.length, appStart);
+  const writeTraffic = parseLog(exact.log().slice(logStart));
+  assert.equal(writeTraffic.requests.some((item) => ["GET", "DELETE", "MKCALENDAR", "MKCOL"].includes(item.method)), false);
+  assert.ok(writeTraffic.requests.every((item) => ["OPTIONS", "PUT", "REPORT"].includes(item.method)));
+  assert.deepEqual(writeTraffic.requests.filter((item) => item.method === "PUT").map((item) => item.path),
+    [target, target, target, target]);
+  assert.deepEqual(writeTraffic.responses.filter((item) => item.method === "PUT").map((item) => item.status),
+    [201, 204, 412, 412]);
+  console.log("PASS real Chromium/Radicale conditional PUT create/update/412, refused targets, no fallback/storage/proxy");
+}
+
 async function main() {
   const app = await startAppServer();
   const origin = `http://localhost:${app.port}`;
@@ -378,6 +514,7 @@ async function main() {
     await page.goto(`${origin}/`, { waitUntil: "load" });
     await testLocal(page, origin, app.localLog);
     await testReal(page, context, app, exact, noCors);
+    await testRealWrites(page, context, app, exact);
     assert.deepEqual(pageErrors, []);
     console.log("ALL CHECKS PASSED");
     await context.close();

@@ -95,16 +95,14 @@ async function readBounded(response) {
   }
 }
 
-async function request(url, method, depth, body, auth) {
-  const headers = { Accept: "application/xml, text/xml", "Content-Type": "application/xml; charset=utf-8", Depth: depth };
-  if (auth) headers.Authorization = auth;
+async function exchange(url, init, handle) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     let response;
     try {
       response = await fetch(url, {
-        method, headers, body, redirect: "error", credentials: "omit", cache: "no-store", signal: controller.signal,
+        ...init, redirect: "error", credentials: "omit", cache: "no-store", signal: controller.signal,
       });
     } catch (error) {
       throw fail("network-or-cors", "Network, CORS or blocked redirect (cannot distinguish)", { causeName: error?.name });
@@ -113,17 +111,25 @@ async function request(url, method, depth, body, auth) {
       await cancel(response);
       throw fail("unauthorized", "CalDAV server rejected credentials", { status: 401 });
     }
-    if (response.status !== 207) {
-      await cancel(response);
-      throw fail("http-status", `Unexpected HTTP ${response.status}`, { status: response.status });
-    }
-    return await readBounded(response);
+    return await handle(response);
   } catch (error) {
     if (error instanceof CaldavError) throw error;
     throw fail("network-or-cors", "CalDAV request failed (network, CORS, timeout or redirect)", { causeName: error?.name });
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function request(url, method, depth, body, auth) {
+  const headers = { Accept: "application/xml, text/xml", "Content-Type": "application/xml; charset=utf-8", Depth: depth };
+  if (auth) headers.Authorization = auth;
+  return exchange(url, { method, headers, body }, async (response) => {
+    if (response.status !== 207) {
+      await cancel(response);
+      throw fail("http-status", `Unexpected HTTP ${response.status}`, { status: response.status });
+    }
+    return await readBounded(response);
+  });
 }
 
 const kid = (node, ns, name) => [...node.children].find((el) => el.namespaceURI === ns && el.localName === name) ?? null;
@@ -289,6 +295,67 @@ export async function discoverCaldav({ endpoint, username, password } = {}) {
     collections,
     vtodoCollections,
   };
+}
+
+const isStrongEtag = (value) => typeof value === "string" && /^"[\x21\x23-\x7e\x80-\xff]+"$/.test(value);
+
+export async function putVtodo({
+  endpoint, collection, href, calendarData, mode, etag, username, password,
+} = {}) {
+  const endpointUrl = validateEndpoint(endpoint);
+  if (typeof collection !== "string" || !collection.trim()) throw fail("invalid-href", "Selected collection href is required");
+  const collectionUrl = sameOrigin(endpointUrl, collection);
+  if (!collectionUrl.pathname.endsWith("/") || collectionUrl.search) {
+    throw fail("invalid-href", "Selected collection href must be a collection path without a query");
+  }
+  if (typeof href !== "string" || !href.trim() || href.includes("#")) {
+    throw fail("invalid-href", "Missing or invalid target href");
+  }
+  const targetUrl = sameOrigin(collectionUrl, href);
+  if (targetUrl.origin !== endpointUrl.origin || targetUrl.search) {
+    throw fail("invalid-target", "Target must be a direct child on the endpoint origin without a query");
+  }
+  if (!targetUrl.pathname.startsWith(collectionUrl.pathname)) {
+    throw fail("invalid-target", "Target must be a direct child of the selected collection");
+  }
+  const encodedSegment = targetUrl.pathname.slice(collectionUrl.pathname.length);
+  let segment;
+  try { segment = decodeURIComponent(encodedSegment); } catch { throw fail("invalid-target", "Target path is malformed"); }
+  if (!encodedSegment || !segment || segment === "." || segment === ".." || /[\\/]/.test(segment)
+    || /[\u0000-\u001f\u007f]/.test(segment)) {
+    throw fail("invalid-target", "Target must be a direct child of the selected collection");
+  }
+  if (mode !== "create" && mode !== "update") throw fail("invalid-mode", "Mode must be create or update");
+  if (mode === "create") {
+    if (etag !== undefined && etag !== null) throw fail("invalid-etag", "Create mode must not accept an ETag");
+  } else if (!isStrongEtag(etag)) {
+    throw fail("invalid-etag", "Update requires a strong quoted ETag for If-Match");
+  }
+  if (typeof calendarData !== "string" || !calendarData.trim()) {
+    throw fail("invalid-ics", "Complete iCalendar text is required");
+  }
+  if (new TextEncoder().encode(calendarData).byteLength > MAX_BYTES) {
+    throw fail("request-too-large", `CalDAV body exceeds ${MAX_BYTES} bytes`);
+  }
+  const auth = authHeader(username, password);
+  const headers = { "Content-Type": "text/calendar; charset=utf-8" };
+  if (auth) headers.Authorization = auth;
+  if (mode === "create") headers["If-None-Match"] = "*";
+  else headers["If-Match"] = etag;
+  return exchange(targetUrl.href, { method: "PUT", headers, body: calendarData }, async (response) => {
+    if (response.status === 412) {
+      await cancel(response);
+      throw fail("conflict", "CalDAV precondition failed; re-read before retrying", { status: 412 });
+    }
+    if (![200, 201, 204].includes(response.status)) {
+      await cancel(response);
+      throw fail("http-status", `Unexpected HTTP ${response.status}`, { status: response.status });
+    }
+    const rawEtag = response.headers.get("etag");
+    const responseEtag = isStrongEtag(rawEtag) ? rawEtag : null;
+    await cancel(response);
+    return { status: response.status, etag: responseEtag };
+  });
 }
 
 export async function readVtodoReport({ endpoint, collection, username, password } = {}) {
