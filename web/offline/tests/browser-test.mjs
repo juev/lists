@@ -306,11 +306,16 @@ async function testImport(browser, origin, requests) {
   const page = await openPage(context, origin);
   let db = await readDB(page);
   assert.deepEqual([db.tasks.length, db.lists.length, db.imports.length], [0, 1, 0]);
+  const beforeImport = db;
 
   const invalid = [
     ["broken.json", '{"format":"lists",', "invalid JSON"],
     ["version2.json", JSON.stringify({ ...baseExport(), version: 2 }), "version 2"],
     ["bad-shape.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { attachments: "photo.jpg" })] }), "attachments must be an array"],
+    ["priority-object.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { priority: { toString: 123 } })] }), "priority"],
+    ["bad-date.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { done: "not-a-date" })] }), "invalid date field"],
+    ["impossible-date.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { due: "2026-02-30T12:00" })] }), "invalid date field"],
+    ["missing-attachment-metadata.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { attachments: [{ size: 42 }] })] }), "attachment metadata"],
     ["space-title.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { title: "   " })] }), "nonempty title"],
     ["cycle.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { parent: "b" }), task("b", { parent: "a" })] }), "cycle"],
     ["wontdo.json", JSON.stringify({ ...baseExport(), tasks: [task("a", { wontDo: true })] }), "wontDo requires"],
@@ -322,7 +327,7 @@ async function testImport(browser, origin, requests) {
     await upload(page, name, content, expected);
     assert.equal(await page.locator("#import-status").evaluate(el => el.classList.contains("error")), true, name);
     db = await readDB(page);
-    assert.deepEqual([db.tasks.length, db.filters.length, db.imports.length, db.lists.length], [0, 0, 0, 1], name);
+    assert.deepEqual(db, beforeImport, name);
   }
   console.log(`PASS ${invalid.length} malformed/unsupported inputs rejected atomically with 0 writes`);
 

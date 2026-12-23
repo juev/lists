@@ -369,6 +369,13 @@ function validateImport(root) {
   const fail = message => { throw new Error(`Import rejected: ${message}`); };
   const check = (ok, message) => { if (!ok) fail(message); };
   const optionalString = value => value === undefined || value === null || typeof value === "string";
+  const optionalDate = value => {
+    if (value == null) return true;
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(value)) return false;
+    const minute = value.length === 10 ? `${value}T00:00` : value;
+    const date = new Date(`${minute}:00Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 16) === minute;
+  };
   check(isObject(root), "the file must contain a JSON object.");
   check(root.format === "lists", 'not a Lists export (format must be "lists").');
   check(Number.isInteger(root.version), "version must be an integer.");
@@ -404,7 +411,9 @@ function validateImport(root) {
     check(optionalString(item.parent) && typeof item.title === "string" && item.title.trim(),
       `${path} needs a nonempty title and a null or string parent.`);
     check(item.notes === undefined || typeof item.notes === "string", `${path}.notes must be a string.`);
-    check(["start", "due", "remind", "done"].every(field => optionalString(item[field])),
+    check(item.priority === undefined || ["none", "low", "medium", "high"].includes(item.priority),
+      `${path}.priority must be none, low, medium, or high.`);
+    check(["start", "due", "remind", "done"].every(field => optionalDate(item[field])),
       `${path} has an invalid date field.`);
     check(["wontDo", "project"].every(field => item[field] === undefined || typeof item[field] === "boolean"),
       `${path} has an invalid boolean field.`);
@@ -416,6 +425,9 @@ function validateImport(root) {
       item.attachments.forEach((attachment, attachmentIndex) => {
         const at = `${path}.attachments[${attachmentIndex}]`;
         check(isObject(attachment), `${at} must be an object.`);
+        check(typeof attachment.name === "string" && attachment.name.length > 0 &&
+          typeof attachment.mime === "string" && typeof attachment.sha256 === "string" &&
+          /^[0-9a-f]{64}$/i.test(attachment.sha256), `${at} has invalid attachment metadata.`);
         check(Number.isSafeInteger(attachment.size) && attachment.size > 0,
           `${at}.size must be a positive safe integer.`);
       });

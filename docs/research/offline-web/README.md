@@ -29,7 +29,7 @@ PLAYWRIGHT_PATH="$TEST_DIR/node_modules/playwright-core" CHROMIUM="$CHROME_PATH"
   node web/offline/tests/browser-test.mjs
 ```
 
-Set `TEST_DIR` to a disposable directory and `CHROME_PATH` to the browser executable. In Chromium 158 the test exercised root and subpath launches, unrelated-cache isolation, offline reload and new-tab reopen with zero server hits, persisted appearance and task changes, and concurrent edits without discarding another field or the open draft. It also rejected nine malformed or unsupported inputs without writes, preserved version-1 export fields and attachment metadata, and refused to import into a non-empty candidate. The positive migration input is a synthetic fixture shaped from the Rust exporter contract, not a user database or an attachment-byte migration.
+Set `TEST_DIR` to a disposable directory and `CHROME_PATH` to the browser executable. In Chromium 158 the test exercised root and subpath launches, unrelated-cache isolation, offline reload and new-tab reopen with zero server hits, persisted appearance and task changes, and concurrent edits without discarding another field or the open draft. It also rejected 13 malformed or unsupported inputs without writes, preserved version-1 export fields and attachment metadata, and refused to import into a non-empty candidate. The positive migration input is a synthetic fixture shaped from the Rust exporter contract, not a user database or an attachment-byte migration.
 
 ## DAV feasibility and cutover gates
 
