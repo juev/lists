@@ -103,8 +103,9 @@ Scenarios:
 - **Two same-context pages** (`/tabs/`): shared IndexedDB across two pages,
   title edit in tab A and notes edit in tab B produce distinct sequential
   batches with one device; while tab A's first PUT response is held after
-  upstream commit, tab B must not issue a concurrent duplicate PUT; both
-  batches end acknowledged exactly once.
+  upstream commit, tab B must refuse immediately as busy rather than queue a
+  second sync or issue a duplicate PUT. The two batches are acknowledged
+  exactly once.
 - **Original Rust round trip** (`/loss/`): fresh native v0.8.10 state pulls the
   browser journal, verifies the target title/notes and that the other 157
   registers equal the oracle unchanged; native sets title+notes, pushes one

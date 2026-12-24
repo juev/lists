@@ -303,6 +303,7 @@ async function scenarioMain(browser) {
         inspected, before, afterInspect, firstSync,
         localListId: binding.listId,
         bindingAccount: binding.account,
+        bindingObserved: binding.observed,
         bindingHasSecret: window.__run.secretCheck(await all(db, "webdavBindings")),
         targetTask: state.targetTask,
         targetSidecar: state.targetSidecar,
@@ -327,6 +328,9 @@ async function scenarioMain(browser) {
     assert.equal(first.firstSync.status, "ok");
     assert.equal(first.bindingAccount, USER);
     assert.equal(first.bindingHasSecret, false);
+    assert.equal(first.bindingObserved?.version, 1);
+    assert.equal(first.bindingObserved?.cursors?.["1472e9d06223"], 2);
+    assert.equal(first.bindingObserved?.eligibility?.[TARGET]?.eligible, true);
     assert.equal(first.localTaskCount, 5);
     assert.notEqual(first.localListId, "inbox");
     assert.equal(first.targetTask.title, "Call electrician about outlets");
@@ -794,6 +798,19 @@ async function scenarioNewerRevision(browser) {
       };
     }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
     await putSeen;
+    const busy = await pageB.evaluate(async ({ endpoint, username, password, vaultId }) => {
+      const { run, openDb, HOME } = window.__run;
+      const db = await openDb("run-newer");
+      try {
+        await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+        return { code: null, message: null };
+      } catch (error) {
+        return { code: error.code || error.name, message: error.message };
+      }
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId });
+    assert.equal(busy.code, "locks-busy");
+    assert.match(busy.message, /retry|confirm/i);
+    assert.equal(server.requests.filter((request) => request.method === "PUT").length, 1);
     const second = await pageB.evaluate(async ({ taskId }) => {
       const { openDb, editTask, store } = window.__run;
       const db = await openDb("run-newer");
@@ -908,6 +925,88 @@ async function scenarioReplayAck(browser) {
   }
 }
 
+async function scenarioBetweenBatchPurge(browser) {
+  console.log("== between-batch purge inactivates sidecars before the next queued batch");
+  const server = await startServer();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, server.origin);
+  try {
+    const setup = await page.evaluate(async ({ endpoint, username, password, HOME_ID }) => {
+      const { run, openDb, stateFor, all, editTask } = window.__run;
+      const db = await openDb("run-between");
+      const inspected = await run.inspectWebdavVault({ endpoint, username, password });
+      await run.syncWebdavList(db, {
+        endpoint, username, password, vaultId: inspected.vaultId, listId: HOME_ID,
+      });
+      const binding = (await all(db, "webdavBindings"))[0];
+      const state = await stateFor(db, binding.listId);
+      const first = await editTask(db, state.targetTask.id, { title: "First batch" }, 0x01b000000000);
+      const second = await editTask(db, state.cleanTask.id, { title: "Second batch" }, 0x01b000000001);
+      return {
+        vaultId: inspected.vaultId, localListId: binding.listId,
+        targetTaskId: state.targetTask.id, cleanTaskId: state.cleanTask.id,
+        firstPath: first.path, secondPath: second.path,
+      };
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, HOME_ID: HOME });
+    let releasePut;
+    const putSeen = new Promise((resolve) => {
+      server.hooks.beforePut = async () => {
+        resolve();
+        await new Promise((done) => { releasePut = done; });
+      };
+    });
+    const syncPromise = page.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
+      const { run, openDb, stateFor, all, HOME } = window.__run;
+      const db = await openDb("run-between");
+      const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+      const state = await stateFor(db, localListId);
+      return {
+        sync,
+        targetInactive: state.targetSidecar.inactive === true,
+        cleanInactive: state.cleanSidecar.inactive === true,
+        cleanTaskTitle: state.cleanTask.title,
+        pending: state.pending.length,
+        acks: (await all(db, "webdavAcks")).length,
+      };
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
+    await putSeen;
+    const remoteLog = `${JSON.stringify({ v: 2, device: "1472e9d06223", seq: 3, count: 1 })}\n`
+      + `${JSON.stringify({ k: "task", i: CLEAN, f: "deleted", v: true, t: "200000000000-0001-1472e9d06223" })}\n`;
+    server.files.set("lists/log/1472e9d06223-0000000003.jsonl", Buffer.from(remoteLog));
+    releasePut();
+    const firstResult = await syncPromise;
+    assert.equal(firstResult.sync.uploaded, 1);
+    assert.equal(firstResult.sync.pending, 1);
+    assert.equal(firstResult.sync.failed, 1);
+    assert.equal(firstResult.sync.status, "refused:eligibility-changed");
+    assert.equal(firstResult.targetInactive, false);
+    assert.equal(firstResult.cleanInactive, true);
+    assert.equal(firstResult.cleanTaskTitle, "Second batch");
+    assert.equal(firstResult.pending, 1);
+    assert.equal(firstResult.acks, 1);
+    assert.equal(server.files.has(setup.firstPath), true);
+    assert.equal(server.files.has(setup.secondPath), false);
+
+    const editAttempt = await page.evaluate(async ({ cleanTaskId }) => {
+      const { openDb, editTask, all } = window.__run;
+      const db = await openDb("run-between");
+      let errorCode = null;
+      try {
+        await editTask(db, cleanTaskId, { title: "Should be blocked" }, 0x01b000000002);
+      } catch (error) {
+        errorCode = error.code || error.name;
+      }
+      return { errorCode, outbox: (await all(db, "webdavOutbox")).length };
+    }, { cleanTaskId: setup.cleanTaskId });
+    assert.equal(editAttempt.errorCode, "inactive-task");
+    assert.equal(editAttempt.outbox, 2);
+  } finally {
+    await context.close();
+    await server.close();
+  }
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath: chromiumPath,
@@ -923,6 +1022,7 @@ async function main() {
     await scenarioInactive(browser);
     await scenarioNewerRevision(browser);
     await scenarioReplayAck(browser);
+    await scenarioBetweenBatchPurge(browser);
     assert.deepEqual(pageErrors, []);
     console.log("ALL WEBDAV RUN CHECKS PASSED");
   } finally {

@@ -877,21 +877,20 @@ async function runTabsScenario(ctx) {
       await inspectAndSelect(pageB, ctx, endpoint, HOME);
       return confirmWrite(pageB);
     })();
-    await sleep(900);
-    const heldPuts = ctx.proxy.events.filter((event) =>
-      event.method === "PUT" && event.path.startsWith(`/${scenario}/lists/log/`));
-    assert.equal(heldPuts.length, 1,
-      "second same-context page must not issue a concurrent duplicate PUT while the first sync is in flight");
-    const treeWhileHeld = ctx.tree(root);
-    assert.equal(Object.keys(treeWhileHeld).length, Object.keys(before).length + 1,
-      "held PUT committed exactly one new log object before its response was released");
-    held.release();
+    try {
+      const uiB = await withTimeout(syncB, 12000, "tabs B busy refusal while A holds the lock");
+      assert.match(`${uiB.writeError} ${uiB.writeStatus} ${uiB.writeResult}`, /busy|another tab|already running/i,
+        "another tab must explicitly refuse rather than queue a second write");
+      const heldPuts = ctx.proxy.events.filter((event) =>
+        event.method === "PUT" && event.path.startsWith(`/${scenario}/lists/log/`));
+      assert.equal(heldPuts.length, 1, "second page must not issue a concurrent duplicate PUT");
+      assert.equal(Object.keys(ctx.tree(root)).length, Object.keys(before).length + 1,
+        "held PUT committed exactly one new log object before its response was released");
+    } finally {
+      held.release();
+    }
     const uiA = await withTimeout(syncA, 30000, "tabs sync A");
-    const uiBPossible = await withTimeout(syncB, 30000, "tabs sync B").catch((error) => ({
-      writeError: error.message,
-    }));
     if (uiA.writeError) throw new Error(`tabs sync A failed: ${uiA.writeError}`);
-    if (uiBPossible.writeError) throw new Error(`tabs sync B failed: ${uiBPossible.writeError}`);
 
     let finalState = await readState(pageA);
     for (let pass = 0; pass < 4 && pendingBatches(finalState, bound.binding.listId).length; pass += 1) {

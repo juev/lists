@@ -222,10 +222,16 @@ async function withVaultLock(identity, signal, work) {
     fail("locks-unavailable", "Exclusive Web Locks are unavailable; WebDAV sync was not started.");
   }
   if (signal?.aborted) fail("aborted", "WebDAV sync was cancelled.");
-  const options = { mode: "exclusive" };
-  if (signal) options.signal = signal;
+  const options = { mode: "exclusive", ifAvailable: true };
   try {
-    return await locks.request(`lists-webdav:${identity}`, options, () => work());
+    return await locks.request(`lists-webdav:${identity}`, options, (lock) => {
+      if (!lock) {
+        fail("locks-busy",
+          "Another WebDAV sync is already running for this vault. Wait for it to finish and retry, or confirm another manual write pass explicitly.");
+      }
+      if (signal?.aborted) fail("aborted", "WebDAV sync was cancelled.");
+      return work();
+    });
   } catch (error) {
     if (error?.name === "AbortError") fail("aborted", "WebDAV sync was cancelled.");
     throw error;
@@ -543,19 +549,32 @@ function buildObservation(previous, inventory, projection, extra = {}) {
   return { version: 1, cursors: cursorsObject, registers: registersObject, eligibility: eligibilityObject };
 }
 
-async function recordBindingObservation(db, listId, selection, inventory, projection, extra = {}) {
-  return runTransaction(db, [BINDINGS], "readwrite", async (tx) => {
-    const store = tx.objectStore(BINDINGS);
-    const binding = await request(store.get(listId));
+async function reconcileObservedSidecars(db, listId, selection, inventory, projection) {
+  return runTransaction(db, [BINDINGS, TASKS], "readwrite", async (tx) => {
+    const bindingStore = tx.objectStore(BINDINGS);
+    const binding = await request(bindingStore.get(listId));
     if (!isPlainObject(binding)) fail("binding-missing", "WebDAV binding disappeared while recording observation.");
     if (!checkBindingScope(binding, selection, inventory)) {
       fail("binding-changed", "WebDAV binding changed while recording observation.");
     }
-    const next = buildObservation(binding.observed, inventory, projection, extra);
-    if (canonicalJson(binding.observed ?? null) === canonicalJson(next)) return binding;
-    const updated = { ...binding, observed: next };
-    await request(store.put(updated));
-    return updated;
+    const eligible = new Set(projection.tasks.map((task) => task.remoteId));
+    const sidecarStore = tx.objectStore(TASKS);
+    const sidecars = await request(sidecarStore.index("listId").getAll(listId));
+    for (const sidecar of sidecars) {
+      if (!isPlainObject(sidecar) || typeof sidecar.taskId !== "string"
+        || sidecar.listId !== listId || typeof sidecar.remoteId !== "string" || !sidecar.remoteId) {
+        fail("invalid-sidecar", "Stored WebDAV task sidecar is malformed.");
+      }
+      if (sidecar.inactive === true) continue;
+      if (!eligible.has(sidecar.remoteId)) {
+        await request(sidecarStore.put({ ...sidecar, inactive: true }));
+      }
+    }
+    const next = buildObservation(binding.observed, inventory, projection);
+    if (canonicalJson(binding.observed ?? null) !== canonicalJson(next)) {
+      await request(bindingStore.put({ ...binding, observed: next }));
+    }
+    return binding;
   });
 }
 
@@ -705,9 +724,7 @@ async function pullWebdav(db, options) {
       const remote = remoteTasks.get(sidecar.remoteId);
       if (!remote) {
         const reasons = remoteSkipped.get(sidecar.remoteId) ?? null;
-        const terminal = reasons === null
-          || reasons.some((reason) => reason === "deleted" || reason === "purged" || reason === "ancestor-deleted");
-        if (terminal && sidecar.inactive !== true) {
+        if (sidecar.inactive !== true) {
           sidecarPuts.set(sidecar.taskId, { ...sidecar, inactive: true });
         }
         if (reasons === null) skippedExtra += 1;
@@ -1177,18 +1194,22 @@ export async function syncWebdavList(db, selection) {
     const statusReasons = [];
 
     if (!existing) {
+      const initialObserved = buildObservation(null, second, projection);
       const created = await createWebdavBinding(db, {
         projection,
         endpoint: selected.endpoint,
         vaultHeader: second.vaultHeader,
         account: selected.account,
+        observed: initialObserved,
       });
       listId = created.list.id;
       binding = created.binding;
       if (!isPlainObject(binding) || binding[ACCOUNT_FIELD] !== selected.account) {
         fail("account-mismatch", "WebDAV binding account does not match the selected account.");
       }
-      await recordBindingObservation(db, listId, selected, second, projection);
+      if (canonicalJson(binding.observed ?? null) !== canonicalJson(initialObserved)) {
+        fail("invalid-observation", "WebDAV binding observation was not persisted atomically.");
+      }
       imported = created.tasks.length;
       return {
         imported,
@@ -1291,7 +1312,7 @@ export async function syncWebdavList(db, selection) {
           }
           verifyObservedCursorsAndRegisters(freshBinding.observed, fresh);
           verifyObservedEligibility(freshBinding.observed, fresh, freshProjection);
-          await recordBindingObservation(db, listId, selected, fresh, freshProjection);
+          await reconcileObservedSidecars(db, listId, selected, fresh, freshProjection);
           currentInventory = fresh;
           currentProjection = freshProjection;
           cursor = readCursor(currentInventory);
