@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { startDavProxy } from "./proxy.mjs";
 import { ProductRedError, runProductAcceptance } from "./product.mjs";
 import { runCutoverAcceptance } from "./cutover.mjs";
+import { runReturnAcceptance } from "./browser-return.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -451,6 +452,7 @@ function installSignalCleanup(cleanup) {
 async function main() {
   const prereqOnly = process.argv.includes("--prereqs-only");
   const cutover = process.argv.includes("--cutover");
+  const returning = process.argv.includes("--return");
   let config = null;
   let fixture = null;
   let tempRoot = null;
@@ -481,7 +483,7 @@ async function main() {
     verifyNativeBinary(config.nativeBinary);
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wdp-"));
     const davRoot = path.join(tempRoot, "dav");
-    if (cutover) {
+    if (cutover || returning) {
       fs.mkdirSync(davRoot, { recursive: true });
       app = await startAppServer();
       dav = await startDav({
@@ -497,6 +499,47 @@ async function main() {
         headless: true,
         args: ["--no-sandbox", "--disable-dev-shm-usage"],
       });
+      if (returning) {
+        const result = await runReturnAcceptance({
+          browser,
+          app,
+          proxy,
+          dav,
+          davRoot,
+          tempRoot,
+          manifest: fixture.manifest,
+          fixtureRows: fixture.rows,
+          username: config.username,
+          password: config.password,
+          nativeBinary: config.nativeBinary,
+          binarySha256: PIN.binarySha256,
+          binarySize: PIN.binarySize,
+          tree,
+          sha256,
+        });
+        verifyFixture();
+        verifyNativeBinary(config.nativeBinary);
+        console.log(
+          "PASS return acceptance: Rust baseline export -> offline Chromium edits/creation "
+            + "-> concurrent Rust conflict -> read-only preview -> selected conditional return "
+            + "-> original Rust DB/UI with original and browser UUIDs, attachments/Trash/blob "
+            + "preserved, repeat no-op and stale preview rejected",
+        );
+        console.log(`RETURN COUNTS ${JSON.stringify({
+          fixtureRows: fixture.rows.length,
+          browserCreatedId: result.browserEdits.browserCreatedId,
+          previewRows: result.preview.rows.length,
+          applyChangeCount: result.apply.changeCount,
+          applyPuts: result.apply.putCount,
+          nativeRows: result.nativeConsumed.rows,
+          createdRows: result.nativeConsumed.createdRows,
+          untouchedRowsCompared: result.nativeConsumed.untouchedRowsCompared,
+          blobSha256: result.nativeConsumed.blobSha256,
+          repeatPuts: result.repeat.putCount,
+          stalePuts: result.stale.putCount,
+        })}`);
+        return;
+      }
       const result = await runCutoverAcceptance({
         browser,
         app,

@@ -379,6 +379,12 @@ Import from File → Import… on macOS, from Settings on Android, from the side
 
 Things has no export file; Lists reads its database. It lies in `~/Library/Group Containers/JLMPQHK86H.com.culturedcode.ThingsMac/ThingsData-…/`: the folder `Things Database.thingsdatabase` is the live database, and `Backups` holds the copies Things makes on its own. In the open panel press ⇧⌘G to type the path, then choose a `.thingsdatabase` item: macOS shows it as one file. Lists reads a copy and never changes the database of Things. On Android and in the web interface, upload a `main.sqlite` from `Backups`: the live one may keep its latest changes in a separate log file next to it.
 
+### Return changes from the experimental offline browser
+
+Do not import the browser export into the original app to return edits. Start the trial by importing an original Lists JSON export into a fresh browser profile; the candidate saves that import as its comparison baseline. Sync the original Lists clients with their existing plaintext format-2 WebDAV vault, then pause other writers. In the browser open **Return browser changes to Lists**, enter that vault and choose an original list. **Preview return** shows safe changes, browser-only tasks, conflicts, and skips without writing. Select only the rows to return, then click **Apply selected changes**. When WebDAV verification succeeds, resume original Lists sync. If the preview goes stale or the result is uncertain, preview again before sending anything else.
+
+This is not a backup restore or a general migration tool. It returns only title and notes for eligible tasks and can create simple new tasks under their browser IDs. It does not return deletes, complex task fields, attachments, Trash, lists, filters, or pending sync batches; it cannot recover a baseline from a trial imported before the baseline was saved. See the [return contract](specs/sync.md#offline-browser-candidate-manual-webdav-writes-521).
+
 ## Version and author
 
 The version of the app and its author, with a link to https://denis.evsyukov.org, are in Lists → About Lists on macOS, at the bottom of Settings on Android and at the bottom of the sidebar in the web interface. Give the version when reporting a problem.

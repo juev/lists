@@ -53,6 +53,24 @@
     <div id="caldav-panel" class="setting"></div>
     <div id="webdav-panel" class="setting"></div>
     <div id="webdav-attachment-panel" class="setting"></div>
+    <details id="browser-return" class="setting">
+      <summary>Return browser changes to Lists</summary>
+      <p class="help">Use the original plaintext WebDAV vault. Sync the original Lists clients, then pause other writers until the return finishes. Preview does not write anything.</p>
+      <form>
+        <label for="browser-return-endpoint">Original WebDAV URL</label>
+        <input id="browser-return-endpoint" name="endpoint" type="url" required>
+        <label for="browser-return-username">WebDAV username</label>
+        <input id="browser-return-username" name="username" autocomplete="off">
+        <label for="browser-return-password">WebDAV password</label>
+        <input id="browser-return-password" name="password" type="password" autocomplete="off">
+        <label for="browser-return-list">Original list</label>
+        <select id="browser-return-list" name="listId" required></select>
+        <button type="submit" disabled>Preview return</button>
+        <p id="browser-return-status" class="import-status" role="status" aria-live="polite"></p>
+        <ul aria-label="Return preview"></ul>
+        <button type="button" disabled>Apply selected changes</button>
+      </form>
+    </details>
   </aside>
   <main id="main">
     <section id="tasks" aria-label="Tasks" aria-live="polite"></section>

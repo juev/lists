@@ -143,11 +143,15 @@ function parseJsonStrict(text, code) {
         stack.push(token === "{" ? new Set() : null);
       } else if (token === "}" || token === "]") {
         stack.pop();
-      } else if (stack.at(-1)) {
+      } else {
+        // JSON.parse accepts escaped lone surrogates; Rust's serde_json rejects them.
+        const decoded = token.includes("\\u") ? JSON.parse(token) : null;
+        if (decoded !== null && /[\uD800-\uDFFF]/u.test(decoded)) throw fail(code, "JSON string is not valid Unicode");
+        if (!stack.at(-1)) continue;
         let end = match.index + token.length;
         while (end < text.length && " \t\r\n".includes(text[end])) end++;
         if (text[end] !== ":") continue;
-        const key = JSON.parse(token);
+        const key = decoded ?? JSON.parse(token);
         if (stack.at(-1).has(key)) throw fail(code, "Duplicate JSON key");
         stack.at(-1).add(key);
       }

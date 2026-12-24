@@ -168,3 +168,84 @@ old Rust DB and through the old web UI; offline reopen made 0 DAV/app requests.
 Native consume pulled 2 / pushed 0; 162 untouched rows matched. Encrypted
 format-4 inspection failed closed with `Encrypted vaults are not supported;
 stopped after vault.json`, 0 writes and unchanged tree.
+
+## Browser return lane (WW6–WW7)
+
+`--return` drives the manual return of selected browser trial changes into an
+existing plaintext format-2 WebDAV vault. It uses the same pinned fixture,
+WsgiDAV/cheroot, real Chromium and original Rust v0.8.10 binary, with
+disposable loopback state only. No runtime product code is patched.
+
+```sh
+CHROMIUM=/path/to/chrome \
+PLAYWRIGHT_PATH="$SCRATCH/pw/node_modules/playwright-core" \
+WSGIDAV_PYTHON="$SCRATCH/wsgidav-venv/bin/python" \
+NODE=/path/to/node \
+LISTS_NATIVE_BIN=/path/to/lists-web \
+TMPDIR="$SCRATCH/short-tmp" \
+  timeout 180 node web/offline/tests/webdav-product/run.mjs --return
+```
+
+Flow and assertions:
+
+1. **Native baseline export.** Rust pulls the fixture, uploads a synthetic
+   4096-byte attachment to task B (`Renew car insurance`), pushes one journal
+   and exports version-1 JSON from the same disposable vault. Trash is absent
+   from the export; attachment metadata is present. Chromium imports that exact
+   export into a fresh offline candidate and saves it as `returnBase`.
+2. **Offline browser edits.** With the context offline, the real UI edits
+   title+notes on simple eligible task A (`Call electrician about outlets`),
+   notes on simple eligible task D (`Pay electricity bill`, later left
+   deselected), title on attached task B (must be skipped), and creates a
+   browser-only UUIDv4 task in list Home. Offline edits make 0 DAV/app requests
+   and do not touch the vault.
+3. **Concurrent Rust conflict before preview.** The running Rust server makes a
+   divergent `setTitle` on task A's title and syncs. Preview reads the current
+   vault without writes and shows: `conflict` for A/title (no checkbox),
+   `update` for A/notes and D/notes (checkboxes), `create` for the browser
+   UUID, and `skipped` for attached B (`ineligible:attachments`, no checkbox).
+   Preview makes 0 local IDB writes, 0 DAV PUTs and stores no password.
+4. **Selected conditional return.** Only A/notes and the browser-created task
+   are selected; D stays unchecked. Apply appends one conditional
+   `lists/log/<device>-0000000001.jsonl` (`If-None-Match: *`, exact bytes,
+   fresh GET readback) containing only the selected task registers; no list,
+   filter, attachment, Trash, deletion or unselected/conflicting change is
+   written. The original Rust process consumes the journal: the native
+   concurrent title survives, the selected notes change lands under the
+   original task ID, the browser UUID exists in native SQLite as a simple task
+   in Home, and all other registers (attachment metadata including five rows
+   for the Rust upload, Trash, deselected D and skipped B) compare exact to the
+   baseline. The blob bytes/SHA-256 stay unchanged. The old Rust web UI shows
+   the original task ID with its conflicting title and returned notes, the
+   browser-created task under its browser UUID, B's attachment marker and the
+   Trash task.
+5. **Repeat and stale preview.** A repeat preview offers no update/create for
+   already-returned rows, issues 0 PUTs, and a repeat native sync pulls/pushes
+   0 without duplicating the created task. A preview left open while Rust
+   changes D's notes is rejected as stale with 0 PUTs; a fresh preview then
+   shows D/notes as a non-selectable conflict.
+
+The injected lost-response PUT path is covered separately by the low-level
+`web/offline/tests/browser-return-run.mjs` checks, so this lane keeps one
+disposable Chromium/Rust world.
+
+Measured on Node v26.12.0 / Chromium 1254 with the pinned binary: baseline
+164 native rows (159 oracle + 5 attachment rows); preview 5 rows (conflict,
+update, skipped, update, create) with 0 local/DAV writes; selected apply wrote
+one 616-byte journal SHA-256 recorded in `RETURN SUMMARY`, 1 conditional PUT;
+native consumed to 167 rows (164 + 3 created-task registers), 162 untouched
+rows compared exact, created ID is a real UUIDv4, blob SHA-256
+`4e441a3533bb2c10cd5649981d395744213e09a336746b5a3458fee4057205ec` unchanged;
+repeat preview 0 PUTs and 0/0 sync; stale apply rejected with 0 PUTs.
+The Rust server has its own two-second background sync thread, so the explicit
+post-return `sync` call may report `pulled: 0` after that thread has already
+consumed the journal; the harness verifies the resulting SQLite rows either
+way. The harness keeps `RETURN SUMMARY` JSON (and a final `PASS return
+acceptance` line) for exact hashes/IDs of each run.
+
+Limits: only disposable loopback WsgiDAV 4.4.1/cheroot 11.1.2 and the pinned
+Rust v0.8.10 binary are exercised; hosted providers, concurrent administrative
+vault transitions, unsynced peers, encryption/migration, mobile/native browser
+variants and real-device offline behavior remain outside this lane. The low-level
+return runner test injects one dropped response; other uncertain-response cases
+(timeout, 412 after partial write, repeated failures) are not separately injected.
