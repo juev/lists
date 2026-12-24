@@ -236,7 +236,7 @@ async function verifyUnsupportedVault({ browser, proxy, davRoot, root, username,
       return Boolean(button && !button.disabled && error.length > 0);
     }, null, { timeout: 30000 });
     const info = await panelInfo(page);
-    assert.match(info.error, /Encrypted vaults are not supported/i);
+    assert.match(info.error, /encrypted.*passphrase|passphrase.*encrypted/i);
     assert.equal(info.status, "");
     assert.notEqual(info.confirmDisabled, false, "unsupported vault must not enable confirmation");
     assert.ok(info.options.every((option) => option.value === ""),

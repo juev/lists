@@ -166,10 +166,43 @@ rows, Rust upload adds 5 attachment rows (164 rows total), 23 native tasks and
 before offline, in IndexedDB offline, in the offline saved download, in the
 old Rust DB and through the old web UI; offline reopen made 0 DAV/app requests.
 Native consume pulled 2 / pushed 0; 162 untouched rows matched. Encrypted
-format-4 inspection failed closed with `Encrypted vaults are not supported;
-stopped after vault.json`, 0 writes and unchanged tree.
+format-4 inspection without a vault passphrase failed closed after `vault.json`,
+with 0 writes and an unchanged tree.
 
-## Browser return lane (WW6–WW7)
+## Encrypted browser return lane (WW8)
+
+`--return-sealed` drives the manual return of selected browser trial changes
+into an existing encrypted format-4 WebDAV vault. It starts from a disposable
+copy of the pinned Rust-generated format-4 fixture (passphrase and wrapped key
+are pinned test data in its manifest). The pinned Rust binary opens the vault,
+applies a divergent native edit, exports the version-1 baseline, and consumes
+the journal written from the Chromium UI. The test drops the reply after the
+browser's sealed LSE1 journal PUT commits, reloads the same profile, and
+verifies the retained journal through **Resume staged return** without another
+PUT. It authenticates and opens the journal at its native logical path, checks
+that only selected registers landed, and compares original/browser-generated
+IDs, untouched registers, Trash and the original encrypted blob bytes. Preview,
+repeat and stale confirmation issue zero PUTs. This lane has no attachment
+download/upload UI steps and no migration/rotation mode; the native blob is an
+unchanged oracle only.
+
+```sh
+CHROMIUM=/path/to/chrome \
+PLAYWRIGHT_PATH="$SCRATCH/pw/node_modules/playwright-core" \
+WSGIDAV_PYTHON="$SCRATCH/wsgidav-venv/bin/python" \
+NODE=/path/to/node \
+LISTS_NATIVE_BIN=/path/to/lists-web \
+TMPDIR="$SCRATCH/short-tmp" \
+  timeout 180 node web/offline/tests/webdav-product/run.mjs --return-sealed
+```
+
+Limits: only disposable loopback WsgiDAV 4.4.1/cheroot 11.1.2 and the pinned
+Rust v0.8.10 binary are exercised. Hosted providers, concurrent or unsynced
+writers, format-2→4 migration, passphrase rotation, browser attachment
+download/upload, local database encryption, HTTPS deployment and CalDAV remain
+outside this slice.
+
+## Plaintext browser return lane (WW6–WW7)
 
 `--return` drives the manual return of selected browser trial changes into an
 existing plaintext format-2 WebDAV vault. It uses the same pinned fixture,
@@ -245,7 +278,8 @@ acceptance` line) for exact hashes/IDs of each run.
 
 Limits: only disposable loopback WsgiDAV 4.4.1/cheroot 11.1.2 and the pinned
 Rust v0.8.10 binary are exercised; hosted providers, concurrent administrative
-vault transitions, unsynced peers, encryption/migration, mobile/native browser
-variants and real-device offline behavior remain outside this lane. The low-level
+vault transitions, unsynced peers, format-4 migration/rotation, browser
+attachment upload/download and mobile/native browser variants and real-device
+offline behavior remain outside this lane. The low-level
 return runner test injects one dropped response; other uncertain-response cases
 (timeout, 412 after partial write, repeated failures) are not separately injected.

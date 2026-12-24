@@ -1,4 +1,4 @@
-import { applyReturn, inspectReturn } from "./browser-return-run.mjs";
+import { applyReturn, inspectReturn, resumeReturn } from "./browser-return-run.mjs";
 
 const labels = {
   update: "Update original", create: "Create browser-only task", conflict: "Conflict — no write",
@@ -13,6 +13,13 @@ export function mountReturnPanel(panel, loadSource) {
   const applyButton = form.querySelector('button[type="button"]');
   const results = form.querySelector("ul");
   const status = form.querySelector('[role="status"]');
+  const resumeButton = document.createElement("button");
+  resumeButton.type = "button";
+  resumeButton.textContent = "Resume staged return";
+  resumeButton.setAttribute("aria-label", "Resume staged return at its exact retained WebDAV path");
+  resumeButton.setAttribute("aria-describedby", status.id || "");
+  if (!status.id) resumeButton.removeAttribute("aria-describedby");
+  form.after(resumeButton);
   let preview = null;
   let busy = false;
 
@@ -46,8 +53,10 @@ export function mountReturnPanel(panel, loadSource) {
     const options = Object.fromEntries([...new FormData(form)].filter(([key]) => key !== "confirmed"));
     const controls = Array.from(form.elements);
     const disabled = controls.map(control => control.disabled);
+    const resumeWasDisabled = resumeButton.disabled;
     busy = true;
     controls.forEach(control => { control.disabled = true; });
+    resumeButton.disabled = true;
     try {
       await work(options);
     } catch (error) {
@@ -55,6 +64,7 @@ export function mountReturnPanel(panel, loadSource) {
       status.textContent = error.message || "Return failed. Preview again before trying to apply.";
     } finally {
       controls.forEach((control, index) => { control.disabled = disabled[index]; });
+      resumeButton.disabled = resumeWasDisabled;
       if (!panel.open) clearPreview();
       applyButton.disabled = !preview || !results.querySelector("input:checked");
       busy = false;
@@ -64,6 +74,7 @@ export function mountReturnPanel(panel, loadSource) {
   panel.addEventListener("toggle", () => {
     if (!panel.open) {
       form.elements.password.value = "";
+      if (form.elements.passphrase) form.elements.passphrase.value = "";
       clearPreview();
     }
     loadLists();
@@ -117,6 +128,16 @@ export function mountReturnPanel(panel, loadSource) {
       status.textContent = "Rechecking the preview before writing…";
       await applyReturn(options, loadSource, shown, selected);
       status.textContent = "Selected changes returned and verified in WebDAV. Resume sync in original Lists to read them.";
+    });
+  });
+  resumeButton.addEventListener("click", () => {
+    clearPreview();
+    status.textContent = "Rechecking the retained staged return at its exact path…";
+    run(async options => {
+      const result = await resumeReturn(options, loadSource);
+      status.textContent = result.status === "already-committed"
+        ? `Retained staged return ${result.path} was already committed and verified in WebDAV; no new write was sent. Resume sync in original Lists to read it.`
+        : `Retained staged return ${result.path} resumed at the same path and verified in WebDAV. Resume sync in original Lists to read it.`;
     });
   });
 }

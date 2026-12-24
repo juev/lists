@@ -452,7 +452,8 @@ function installSignalCleanup(cleanup) {
 async function main() {
   const prereqOnly = process.argv.includes("--prereqs-only");
   const cutover = process.argv.includes("--cutover");
-  const returning = process.argv.includes("--return");
+  const sealedReturn = process.argv.includes("--return-sealed");
+  const returning = sealedReturn || process.argv.includes("--return");
   let config = null;
   let fixture = null;
   let tempRoot = null;
@@ -516,7 +517,7 @@ async function main() {
           binarySize: PIN.binarySize,
           tree,
           sha256,
-        });
+        }, sealedReturn);
         verifyFixture();
         verifyNativeBinary(config.nativeBinary);
         console.log(

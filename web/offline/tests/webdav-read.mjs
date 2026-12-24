@@ -647,7 +647,7 @@ async function main() {
     const credentials = { username: "probe", password: "dummy-secret-521" };
     const sourceIdentity = (kind, relative, extra = {}) => {
       const bytes = fs.readFileSync(path.join(FIXTURE, "vault", relative));
-      return { kind, root: "lists", name: path.basename(relative), ...extra, size: bytes.length, sha256: sha256(bytes) };
+      return { kind, root: "lists", name: path.basename(relative), path: relative, ...extra, size: bytes.length, sha256: sha256(bytes) };
     };
     const strictBefore = dav.requests().length;
     const strictPositive = await call("positive", credentials, true);
@@ -710,6 +710,7 @@ async function main() {
       sourceIdentity("vault", "lists/vault.json"),
       {
         kind: "snapshot", root: "lists", name: `${SNAP_DEVICE}-0000000000.jsonl`,
+        path: `lists/snap/${SNAP_DEVICE}-0000000000.jsonl`,
         device: SNAP_DEVICE, seq: 0,
         size: fs.statSync(path.join(scenarios, "sequence-zero", "lists", "snap", `${SNAP_DEVICE}-0000000000.jsonl`)).size,
         sha256: sha256(fs.readFileSync(path.join(scenarios, "sequence-zero", "lists", "snap", `${SNAP_DEVICE}-0000000000.jsonl`))),
@@ -722,7 +723,7 @@ async function main() {
     const scenarioSource = (scenario, kind, relative, extra = {}) => {
       const file = path.join(scenarios, scenario, relative);
       const bytes = fs.readFileSync(file);
-      return { kind, root: "lists", name: path.basename(relative), ...extra, size: bytes.length, sha256: sha256(bytes) };
+      return { kind, root: "lists", name: path.basename(relative), path: relative, ...extra, size: bytes.length, sha256: sha256(bytes) };
     };
     const coveredName = `${COVER_DEVICE}-0000000001.jsonl`;
     const coveredStrict = await call("covered-log", credentials, true);

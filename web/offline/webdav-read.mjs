@@ -1,5 +1,6 @@
-// Bounded read-only WebDAV preview of an unencrypted Lists format-2 vault.
-// No writes, no redirects, no backend/proxy, no encrypted-storage support.
+// Bounded read-only WebDAV preview of an existing Lists format-2 plaintext or
+// format-4 encrypted vault. No writes, no redirects, no backend/proxy.
+// The passphrase is used only for the ephemeral unlock handle and never kept.
 const DAV = "DAV:";
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
@@ -8,6 +9,9 @@ const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 const MAX_FILES = 512;
 const MAX_APPEND_BATCH_BYTES = 1024 * 1024;
 const APPEND_LISTING_MARGIN_BYTES = 16 * 1024;
+const SEALED_OVERHEAD = 23; // LSE1 + 19-byte prefix
+const SEALED_CHUNK = 64 * 1024;
+const SEALED_TAG = 16;
 const TIMEOUT_MS = 15000;
 const HLC = /^[0-9a-f]{12}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 class WebdavReadError extends Error {
@@ -19,6 +23,10 @@ class WebdavReadError extends Error {
   }
 }
 const fail = (code, message, details) => new WebdavReadError(code, message, details);
+const sealedWireLength = (plain) => plain === 0 ? SEALED_OVERHEAD + SEALED_TAG
+  : SEALED_OVERHEAD + plain + Math.ceil(plain / SEALED_CHUNK) * SEALED_TAG;
+const validPassphrase = (value) => typeof value === "string" && value.length > 0 && !/[\uD800-\uDFFF]/u.test(value);
+const validSealedField = (value) => typeof value === "string" && value.length > 0;
 function validateEndpoint(input) {
   if (typeof input !== "string" || !input.trim()) throw fail("invalid-endpoint", "WebDAV endpoint must be a URL");
   let url;
@@ -133,17 +141,17 @@ function decodeUtf8(bytes, code, message) {
   catch { throw fail(code, message); }
 }
 function parseJsonStrict(text, code) {
-  // JSON.parse validates syntax but discards duplicate keys, so scan string tokens before parsing.
+  // JSON.parse silently drops duplicate keys and rounds integers outside its safe range.
   const stack = [];
   try {
-    for (const match of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]]/gs)) {
+    for (const match of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/gs)) {
       const token = match[0];
       if (token === "{" || token === "[") {
         if (stack.length === 64) throw fail(code, "JSON nesting is too deep");
         stack.push(token === "{" ? new Set() : null);
       } else if (token === "}" || token === "]") {
         stack.pop();
-      } else {
+      } else if (token[0] === '"') {
         // JSON.parse accepts escaped lone surrogates; Rust's serde_json rejects them.
         const decoded = token.includes("\\u") ? JSON.parse(token) : null;
         if (decoded !== null && /[\uD800-\uDFFF]/u.test(decoded)) throw fail(code, "JSON string is not valid Unicode");
@@ -154,6 +162,11 @@ function parseJsonStrict(text, code) {
         const key = decoded ?? JSON.parse(token);
         if (stack.at(-1).has(key)) throw fail(code, "Duplicate JSON key");
         stack.at(-1).add(key);
+      } else {
+        const value = Number(token);
+        if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+          throw fail(code, "JSON number is outside the browser's lossless range");
+        }
       }
     }
     return JSON.parse(text);
@@ -371,7 +384,16 @@ async function propfindStrict(url, auth, budget, signal) {
   const body = '<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>';
   const res = await send(url, "PROPFIND", { "Content-Type": "application/xml; charset=utf-8", Depth: "1" }, body, auth, budget, MAX_LIST_BYTES, signal);
   if (res.status === 404) return { status: 404, names: null };
-  return { status: res.status, names: parseListingStrict(res.bytes, url) };
+  return { status: res.status, names: parseListingStrict(res.bytes, url), size: res.bytes.length };
+}
+async function verifySnapshotMark(base, name, auth, budget, signal) {
+  try {
+    const result = await send(new URL(`lists/log/${name}`, base), "GET", {}, null, auth, budget, 0, signal);
+    if (result.status === 404) throw fail("gap", "A listed snapshot mark disappeared during the read");
+  } catch (error) {
+    if (error?.code === "response-too-large") throw fail("invalid-snapshot-marker", `Snapshot mark ${name} is not empty`);
+    throw error;
+  }
 }
 async function getFile(url, auth, budget, optional = false, signal) {
   const res = await send(url, "GET", {}, null, auth, budget, MAX_FILE_BYTES, signal);
@@ -391,6 +413,59 @@ async function readVaultFile(base, path, auth, budget, signal) {
     throw fail("malformed-vault", "vault.json has no valid format and identifier");
   }
   return { vault, bytes };
+}
+async function unlockEncryptedVault(header, passphrase) {
+  try {
+    const { unlockSealedVault } = await import("./webdav-seal.mjs");
+    return await unlockSealedVault(passphrase, header.vault, header);
+  } catch (error) {
+    const code = error?.code;
+    if (code === "wrong-passphrase") throw fail("wrong-passphrase", "The passphrase does not open the encrypted vault");
+    if (code === "vault-unreadable") throw fail("malformed-vault", "Encrypted vault header is not readable");
+    if (code === "invalid-input" && /Web Crypto/i.test(error?.message ?? "")) {
+      throw fail("crypto-unavailable", "WebCrypto is unavailable for the encrypted vault");
+    }
+    throw fail("unlock-failed", "Encrypted vault unlock failed");
+  }
+}
+async function logicalFileUrl(base, path) {
+  if (typeof path !== "string" || !path || path.startsWith("/") || path.includes("\\")
+    || /[\u0000-\u001f\u007f]/.test(path)) {
+    throw fail("invalid-path", "Vault file path is unsafe");
+  }
+  for (const segment of path.split("/")) {
+    if (!segment || segment === "." || segment === "..") throw fail("invalid-path", "Vault file path is not canonical");
+  }
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  let url;
+  try { url = new URL(encoded, base); } catch { throw fail("invalid-path", "Vault file path is not a URL"); }
+  if (url.origin !== base.origin || url.pathname !== `${base.pathname}${encoded}`
+    || url.username || url.password || url.search || url.hash) {
+    throw fail("invalid-path", "Vault file path escapes the endpoint");
+  }
+  return url;
+}
+async function physicalPath(base, seal, path) {
+  const logicalUrl = await logicalFileUrl(base, path);
+  if (!seal) return logicalUrl;
+  let physical;
+  try { physical = await seal.physicalPath(path); }
+  catch { throw fail("invalid-path", "Encrypted vault physical path failed"); }
+  if (typeof physical !== "string" || !physical || physical.startsWith("/") || physical.includes("\\")
+    || /[\u0000-\u001f\u007f]/.test(physical)) {
+    throw fail("invalid-path", "Encrypted vault physical path is unsafe");
+  }
+  return logicalFileUrl(base, physical);
+}
+async function getLogicalFile(base, path, auth, budget, seal, signal) {
+  const url = await physicalPath(base, seal, path);
+  const raw = await getFile(url, auth, budget, false, signal);
+  if (!seal) return { raw, logical: raw };
+  let opened;
+  try { opened = await seal.open(path, raw); }
+  catch { throw fail("authentication-failed", `Encrypted vault file failed authentication at ${path}`); }
+  if (!(opened instanceof Uint8Array)) throw fail("authentication-failed", `Encrypted vault file failed authentication at ${path}`);
+  return { raw, logical: opened };
 }
 function parseName(name, suffix) {
   if (!name.endsWith(suffix)) return null;
@@ -526,7 +601,7 @@ function uniqueIndexAdd(index, parsed, entry, label) {
   }
   bySeq.set(parsed.seq, entry);
 }
-async function readWebdavInternal({ endpoint, username, password, signal } = {}, strict) {
+async function readWebdavInternal({ endpoint, username, password, passphrase, signal } = {}, strict) {
   const base = validateEndpoint(endpoint);
   const auth = authHeader(username, password);
   if (strict && signal?.aborted) throw cancelled();
@@ -534,9 +609,25 @@ async function readWebdavInternal({ endpoint, username, password, signal } = {},
   const vaultRead = await readVaultFile(base, "lists/vault.json", auth, budget, strict ? signal : undefined);
   if (!vaultRead) throw fail("vault-not-found", "No lists/vault.json was found at the endpoint");
   const { vault } = vaultRead;
-  if (vault.format === 4) throw fail("encrypted-vault", "Encrypted vaults are not supported; stopped after vault.json");
-  if (vault.format !== 2) throw fail("unsupported-vault", `Vault format ${vault.format} is not supported; only format 2 is supported`);
-  if (strict) return readWebdavStrict(base, auth, budget, vaultRead, signal);
+  let seal = null;
+  if (vault.format === 4) {
+    if (passphrase === undefined || passphrase === null || passphrase === "") {
+      throw fail("encrypted-vault", "Encrypted vault requires a passphrase; stopped after vault.json");
+    }
+    if (!validPassphrase(passphrase)) {
+      throw fail("invalid-passphrase", "Passphrase must be a well-formed non-empty string");
+    }
+    if (!["salt", "nonce", "key"].every((field) => validSealedField(vault[field]))) {
+      throw fail("malformed-vault", "Encrypted vault header is missing its wrapped key");
+    }
+    if (strict && signal?.aborted) throw cancelled();
+    seal = await unlockEncryptedVault(vault, passphrase);
+  } else if (vault.format !== 2) {
+    throw fail("unsupported-vault", `Vault format ${vault.format} is not supported; only formats 2 and 4 are supported`);
+  } else if (passphrase !== undefined && passphrase !== null && passphrase !== "") {
+    throw fail("vault-changed", "A vault passphrase was supplied but WebDAV returned a plaintext vault");
+  }
+  if (strict) return readWebdavStrict(base, auth, budget, vaultRead, signal, seal);
   const roots = ["lists", "lists/v1"];
   const listings = new Map();
   let listed = 0;
@@ -556,6 +647,9 @@ async function readWebdavInternal({ endpoint, username, password, signal } = {},
   const logs = new Map(), snaps = new Map(), marks = new Map();
   addNames(logs, listings.get("lists/log"), "lists", "lists/log");
   addMarks(marks, listings.get("lists/log"));
+  if (seal) for (const name of listings.get("lists/log").filter((name) => parseName(name, ".snap"))) {
+    await verifySnapshotMark(base, name, auth, budget);
+  }
   addNames(snaps, listings.get("lists/snap"), "lists", "lists/snap");
   const registers = new Map(), cursors = new Map(), applied = [];
   const merge = (batch) => {
@@ -574,7 +668,7 @@ async function readWebdavInternal({ endpoint, username, password, signal } = {},
     if (!bySeq?.size) continue;
     const seq = Math.max(...bySeq.keys());
     const entry = bySeq.get(seq);
-    const bytes = await getFile(new URL(`${entry.dir}/${encodeURIComponent(entry.name)}`, base), auth, budget);
+    const { logical: bytes } = await getLogicalFile(base, `${entry.dir}/${entry.name}`, auth, budget, seal);
     const batch = await decodeBatch(bytes, { kind: "snapshot", device, seq }, budget);
     merge(batch);
     applied.push({ kind: "snapshot", device, seq, changes: batch.changes.length, root: entry.root });
@@ -594,7 +688,7 @@ async function readWebdavInternal({ endpoint, username, password, signal } = {},
         const next = cursor + 1;
         if (!bySeq.has(next)) break;
         const entry = bySeq.get(next);
-        const bytes = await getFile(new URL(`${entry.dir}/${encodeURIComponent(entry.name)}`, base), auth, budget);
+        const { logical: bytes } = await getLogicalFile(base, `${entry.dir}/${entry.name}`, auth, budget, seal);
         const batch = await decodeBatch(bytes, { kind: "log", device, seq: next }, budget);
         merge(batch);
         applied.push({ kind: "log", device, seq: next, changes: batch.changes.length, root: entry.root });
@@ -612,7 +706,7 @@ async function readWebdavInternal({ endpoint, username, password, signal } = {},
     applied, cursors: Object.fromEntries([...cursors].sort(([a], [b]) => a.localeCompare(b))), registers,
   };
 }
-async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }, signal) {
+async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }, signal, seal) {
   if (signal?.aborted) throw cancelled();
   const roots = ["lists", "lists/v1"];
   const listings = new Map();
@@ -628,7 +722,7 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
       }
       listed += result.names.length;
       if (listed > MAX_FILES * 4) throw fail("too-many-files", "Vault directories list too many entries");
-      listings.set(`${dir}/${kind}`, { present: true, status: result.status, names: result.names });
+      listings.set(`${dir}/${kind}`, { present: true, status: result.status, names: result.names, size: result.size });
     }
   }
   for (const dir of ["lists/v1"]) {
@@ -649,6 +743,7 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
     }
     const mark = parseName(name, ".snap");
     if (mark) {
+      if (seal) await verifySnapshotMark(base, name, auth, budget, signal);
       let set = marks.get(mark.device);
       if (!set) { set = new Set(); marks.set(mark.device, set); }
       if (set.has(mark.seq)) throw fail("ambiguous-inventory", `Duplicate snapshot mark ${name}`);
@@ -695,18 +790,21 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
       }
     }
   }
-  const registers = new Map(), cursors = new Map(), applied = [];
+  const registers = new Map(), cursors = new Map(), applied = [], snapshotCovers = {};
   const sources = [{
-    kind: "vault", root: "lists", name: "vault.json", size: vaultBytes.byteLength, sha256: await sha256Hex(vaultBytes),
+    kind: "vault", root: "lists", name: "vault.json", path: "lists/vault.json",
+    size: vaultBytes.byteLength, sha256: await sha256Hex(vaultBytes),
   }];
+  const sourcePaths = ["lists/vault.json"];
   const recordSource = async (kind, entry, raw) => {
     const source = {
-      kind, root: entry.root, name: entry.name,
+      kind, root: entry.root, name: entry.name, path: `${entry.dir}/${entry.name}`,
       ...(entry.device !== undefined ? { device: entry.device } : {}),
       ...(entry.seq !== undefined ? { seq: entry.seq } : {}),
       size: raw.byteLength, sha256: await sha256Hex(raw),
     };
     sources.push(source);
+    sourcePaths.push(`${entry.dir}/${entry.name}`);
     return source;
   };
   const mergeStrict = (batch) => {
@@ -726,12 +824,13 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
     if (!bySeq) continue;
     const seq = [...bySeq.keys()][0];
     const entry = bySeq.get(seq);
-    const bytes = await getFile(new URL(`${entry.dir}/${encodeURIComponent(entry.name)}`, base), auth, budget, false, signal);
+    const { raw, logical: bytes } = await getLogicalFile(base, `${entry.dir}/${entry.name}`, auth, budget, seal, signal);
     if (signal?.aborted) throw cancelled();
-    await recordSource("snapshot", entry, bytes);
+    await recordSource("snapshot", entry, raw);
     const batch = await decodeBatch(bytes, { kind: "snapshot", device, seq }, budget, true, signal);
     mergeStrict(batch);
     applied.push({ kind: "snapshot", device, seq, changes: batch.changes.length, root: entry.root });
+    snapshotCovers[device] = { ...(batch.header.covers ?? {}) };
     for (const [covered, coveredSeq] of Object.entries(batch.header.covers ?? {})) {
       cursors.set(covered, Math.max(cursors.get(covered) ?? 0, coveredSeq));
     }
@@ -761,9 +860,9 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
     const cursor = cursors.get(device) ?? 0;
     for (const seq of [...bySeq.keys()].filter((entrySeq) => entrySeq <= cursor).sort((a, b) => a - b)) {
       const entry = bySeq.get(seq);
-      const bytes = await getFile(new URL(`${entry.dir}/${encodeURIComponent(entry.name)}`, base), auth, budget, false, signal);
+      const { raw, logical: bytes } = await getLogicalFile(base, `${entry.dir}/${entry.name}`, auth, budget, seal, signal);
       if (signal?.aborted) throw cancelled();
-      await recordSource("log", entry, bytes);
+      await recordSource("log", entry, raw);
       const batch = await decodeBatch(bytes, { kind: "log", device, seq }, budget, true, signal);
       verifyCoveredStrict(batch, device, seq);
     }
@@ -778,9 +877,9 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
         const next = cursor + 1;
         if (!bySeq.has(next)) break;
         const entry = bySeq.get(next);
-        const bytes = await getFile(new URL(`${entry.dir}/${encodeURIComponent(entry.name)}`, base), auth, budget, false, signal);
+        const { raw, logical: bytes } = await getLogicalFile(base, `${entry.dir}/${entry.name}`, auth, budget, seal, signal);
         if (signal?.aborted) throw cancelled();
-        await recordSource("log", entry, bytes);
+        await recordSource("log", entry, raw);
         const batch = await decodeBatch(bytes, { kind: "log", device, seq: next }, budget, true, signal);
         mergeStrict(batch);
         applied.push({ kind: "log", device, seq: next, changes: batch.changes.length, root: entry.root });
@@ -794,15 +893,20 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
     }
   }
   const collections = {};
+  const listedPaths = [];
   for (const [key, info] of listings) {
-    collections[key] = { present: info.present, status: info.status, names: [...info.names].sort() };
+    const names = [...info.names].sort();
+    collections[key] = { present: info.present, status: info.status, names };
+    for (const name of names) listedPaths.push(`${key}/${name}`);
   }
+  listedPaths.push("lists/vault.json");
+  listedPaths.sort();
   const cursorsObject = Object.fromEntries([...cursors].sort(([a], [b]) => a.localeCompare(b)));
   const identityManifest = {
     version: 1,
     vault: { format: vault.format, id: vault.vault },
     collections,
-    sources,
+    sources: sources.map(({ path, ...source }) => source),
     cursors: cursorsObject,
     registerCount: registers.size,
   };
@@ -818,19 +922,22 @@ async function readWebdavStrict(base, auth, budget, { vault, bytes: vaultBytes }
     MAX_FILES - 1 - logListingCount,
     MAX_FILES * 4 - listed,
   ));
-  if (MAX_TOTAL_BYTES - budget.total < MAX_APPEND_BATCH_BYTES + APPEND_LISTING_MARGIN_BYTES) appendCapacity = 0;
+  const maxWireAppend = seal ? sealedWireLength(MAX_APPEND_BATCH_BYTES) : MAX_APPEND_BATCH_BYTES;
+  if (MAX_TOTAL_BYTES - budget.total < maxWireAppend + APPEND_LISTING_MARGIN_BYTES
+    || MAX_LIST_BYTES - listings.get("lists/log").size < APPEND_LISTING_MARGIN_BYTES) appendCapacity = 0;
   // A single inventory read is a point-in-time snapshot, never proof of an
   // atomic or unchanged store. Callers must re-read and compare identity and
   // the exact vaultHeader bytes before any mutation.
   return {
     endpoint: base.href, vault: { format: vault.format, id: vault.vault, root: "lists" },
     vaultHeader: vaultBytes.slice(),
-    strict: true, complete: true, appendCapacity, applied, cursors: cursorsObject, registers, collections, sources, identity,
+    strict: true, complete: true, appendCapacity, applied, cursors: cursorsObject, snapshotCovers,
+    registers, collections, sources, sourcePaths, listedPaths, identity,
   };
 }
-export async function readWebdavVault({ endpoint, username, password } = {}) {
-  return readWebdavInternal({ endpoint, username, password }, false);
+export async function readWebdavVault({ endpoint, username, password, passphrase } = {}) {
+  return readWebdavInternal({ endpoint, username, password, passphrase }, false);
 }
-export async function readWebdavInventory({ endpoint, username, password, signal } = {}) {
-  return readWebdavInternal({ endpoint, username, password, signal }, true);
+export async function readWebdavInventory({ endpoint, username, password, passphrase, signal } = {}) {
+  return readWebdavInternal({ endpoint, username, password, passphrase, signal }, true);
 }

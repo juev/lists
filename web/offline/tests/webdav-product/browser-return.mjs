@@ -10,11 +10,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { unlockSealedVault } from "../../webdav-seal.mjs";
 import { startNativePeer } from "../webdav-attachments/native.mjs";
 import { readNativeState } from "./native.mjs";
 import { HOME, OLD_NOTES, OLD_TITLE, ProductRedError, TASK, assertNoSecret, canonicalRows, openApp, readState, waitReady } from "./product.mjs";
 
 const FIXTURE = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".."), "tests", "fixtures", "webdav");
+const SEALED_FIXTURE = `${FIXTURE}-encrypted`;
 const D_TASK_ID = "01a2a4ce-fed5-72f1-8956-89b9f0c1b23f", OLD_D_NOTES = "Amount is on the meter reading card.";
 const B_TASK_ID = "01a2a4ce-fec3-734c-b179-bcae32ff6c75", B_TITLE = "Renew car insurance";
 const TRASH_TASK_ID = "01a2a4ce-febd-7589-957b-4dc3b2b3cf37", TRASH_TITLE = "Temporary task to delete";
@@ -44,13 +46,22 @@ async function readStores(page) {
   });
 }
 
-async function createWorld(ctx, scenario, root, nativeName) {
-  const { manifest, dav, tempRoot, username, password, nativeBinary } = ctx;
+async function createWorld(ctx, scenario, root, encrypted) {
+  const { dav, tempRoot, username, password, nativeBinary } = ctx;
+  const fixture = encrypted ? SEALED_FIXTURE : FIXTURE;
+  const manifest = encrypted ? JSON.parse(fs.readFileSync(path.join(fixture, "manifest.json"))) : ctx.manifest;
+  const { passphrase } = manifest;
   fs.mkdirSync(root, { recursive: true });
-  fs.cpSync(path.join(FIXTURE, "vault", "lists"), path.join(root, "lists"), { recursive: true });
+  fs.cpSync(path.join(fixture, "vault", "lists"), path.join(root, "lists"), { recursive: true });
   assert.deepEqual(ctx.tree(root), fixtureTree(manifest), `fixture copy ${scenario}`);
-  const work = path.join(tempRoot, `native-${nativeName}`), native = await startNativePeer({ binary: nativeBinary,
-    homeDir: path.join(work, "home"), dataDir: path.join(work, "data"), syncUrl: `${dav.base}${scenario}/`, username, password });
+  let seal;
+  if (passphrase) {
+    const header = JSON.parse(fs.readFileSync(path.join(root, "lists/vault.json")));
+    assert.equal(header.format, 4);
+    seal = await unlockSealedVault(passphrase, header.vault, header);
+  }
+  const work = path.join(tempRoot, `native-${scenario}`), native = await startNativePeer({ binary: nativeBinary,
+    homeDir: path.join(work, "home"), dataDir: path.join(work, "data"), syncUrl: `${dav.base}${scenario}/`, username, password, passphrase });
   try {
     const pull = await native.call("sync");
     assert.ok(pull.pulled > 0, `native pull ${scenario}: ${JSON.stringify(pull)}`);
@@ -69,9 +80,14 @@ async function createWorld(ctx, scenario, root, nativeName) {
     assert.equal(uploaded?.present, true, `native upload ${scenario}: ${JSON.stringify(uploaded)}`);
     const push = await native.call("sync");
     assert.ok(push.pushed > 0, `native push ${scenario}: ${JSON.stringify(push)}`);
-    const digest = ctx.sha256(ATTACHMENT_BYTES), blobPath = path.join(root, `lists/blobs/${digest.slice(0, 2)}/${digest}`);
-    for (let i = 0; i < 150 && !(fs.existsSync(blobPath) && fs.statSync(blobPath).size === ATTACHMENT_BYTES.length); i += 1) await sleep(100);
-    assert.deepEqual([fs.readFileSync(blobPath), ctx.sha256(fs.readFileSync(blobPath))], [ATTACHMENT_BYTES, digest], `${scenario}: attachment bytes+digest`);
+    const digest = ctx.sha256(ATTACHMENT_BYTES), logical = `lists/blobs/${digest.slice(0, 2)}/${digest}`;
+    const blobPath = path.join(root, seal ? await seal.physicalPath(logical) : logical);
+    const blobSize = seal ? seal.sealedLength(ATTACHMENT_BYTES.length) : ATTACHMENT_BYTES.length;
+    for (let i = 0; i < 150 && !(fs.existsSync(blobPath) && fs.statSync(blobPath).size === blobSize); i += 1) await sleep(100);
+    const blobWire = fs.readFileSync(blobPath);
+    const blob = seal ? seal.open(logical, blobWire) : blobWire;
+    assert.deepEqual(Buffer.from(blob), ATTACHMENT_BYTES, `${scenario}: attachment bytes`);
+    if (seal) assert.equal(fs.existsSync(path.join(root, logical)), false, "Rust did not expose the clear hash path");
     const rows = (await readNativeState(native.dataDir, TASK)).rows;
     assert.equal(rows.filter((r) => r[0] === "attachment" && r[1] === uploaded.id).length, 5, `${scenario}: five attachment rows`);
     assert.ok(rows.some((r) => r[0] === "task" && r[1] === TRASH_TASK_ID && r[2] === "deleted" && r[3] === true), `${scenario}: Trash row`);
@@ -81,7 +97,7 @@ async function createWorld(ctx, scenario, root, nativeName) {
     assert.ok(baseline.tasks.find((t) => t.id === B_TASK_ID)?.attachments?.some((a) => a.name === ATTACHMENT_NAME
       && a.sha256 === digest && a.size === ATTACHMENT_BYTES.length && a.mime === ATTACHMENT_MIME), `${scenario}: B attachment metadata`);
     assert.equal(baseline.tasks.some((t) => t.id === TRASH_TASK_ID), false, `${scenario}: export excludes Trash`);
-    return { native, uploaded, digest, blobPath, baseline, tree: ctx.tree(root) };
+    return { native, uploaded, digest, blobPath, blobWire, seal, passphrase, baseline, tree: ctx.tree(root) };
   } catch (error) { await native.stop(); throw error; }
 }
 
@@ -161,11 +177,12 @@ async function assertReturnPanelWired(page) {
   return info;
 }
 
-async function fillReturnForm(page, { endpoint, username, password, listId }) {
+async function fillReturnForm(page, { endpoint, username, password, passphrase, listId }) {
   const panel = page.locator("#browser-return");
   await panel.locator('input[name="endpoint"]').fill(endpoint);
   await panel.locator('input[name="username"]').fill(username);
   await panel.locator('input[name="password"]').fill(password);
+  if (passphrase) await panel.locator('input[name="passphrase"]').fill(passphrase);
   await panel.locator('select[name="listId"]').selectOption(listId);
   await page.waitForFunction(() => { const b = document.querySelector('#browser-return form button[type="submit"]'), s = document.querySelector('#browser-return select[name="listId"]');
     return Boolean(b && !b.disabled && s?.value); }, null, { timeout: 10000 });
@@ -250,7 +267,7 @@ function parseJournal(bytes, label) {
   return { header, changes };
 }
 
-function assertPutTransport(ctx, { scenario, root, added, start, appOrigin, label }) {
+function assertPutTransport(ctx, { scenario, root, added, start, appOrigin, label, lost = false }) {
   const puts = ctx.proxy.events.slice(start).filter((e) => e.method === "PUT" && e.path.startsWith(`/${scenario}/`));
   assert.equal(puts.length, added.length, `${label}: one conditional PUT per journal`);
   for (const relative of added) {
@@ -258,7 +275,7 @@ function assertPutTransport(ctx, { scenario, root, added, start, appOrigin, labe
     assert.equal(matches.length, 1, `${label}: one PUT for ${relative}`);
     const put = matches[0], disk = fs.readFileSync(path.join(root, relative));
     assert.deepEqual([put.status, put.delivered, put.dropped, put.held, put.origin, put.ifNoneMatch, put.contentType, put.authorization],
-      [201, true, false, false, appOrigin, "*", "application/octet-stream", true], `${label}: ${relative} conditional PUT`);
+      [201, !lost, lost, false, appOrigin, "*", "application/octet-stream", true], `${label}: ${relative} conditional PUT`);
     assert.deepEqual([put.bodyLength, put.bodySha256], [disk.length, ctx.sha256(disk)], `${label}: ${relative} PUT bytes`);
     const idx = ctx.proxy.events.indexOf(put);
     assert.ok(ctx.proxy.events.slice(idx + 1).some((e) => e.method === "GET" && e.path === expectedPath && e.status === 200
@@ -318,8 +335,15 @@ async function verifyOldRustUi(browser, native, { nativeTitle, browserNotes, cre
   } finally { await context.close(); }
 }
 
-function validateMainChanges(root, added, createdId) {
-  const changes = added.flatMap((rel) => parseJournal(fs.readFileSync(path.join(root, rel)), `return ${rel}`).changes);
+function validateMainChanges(root, added, createdId, seal) {
+  const changes = added.flatMap((rel) => {
+    const wire = fs.readFileSync(path.join(root, rel));
+    if (seal) {
+      assert.equal(wire.subarray(0, 4).toString(), "LSE1");
+      assert.ok(!wire.includes(BROWSER_NOTES), "encrypted PUT contained plaintext");
+    }
+    return parseJournal(Buffer.from(seal ? seal.open(rel, wire) : wire), `return ${rel}`).changes;
+  });
   assert.ok(changes.length >= 2, "selected apply must append at least two registers");
   const taskA = changes.filter((c) => c.k === "task" && c.i === TASK);
   assert.deepEqual(taskA.map((c) => [c.f, c.v]), [["notes", BROWSER_NOTES]], `task A must only append selected notes: ${JSON.stringify(taskA)}`);
@@ -365,15 +389,15 @@ function assertNativeRows(beforeRows, afterRows, createdId, uploadedId) {
   return { titleAfter, notesAfter, createdRows, attachmentRows, trashRows };
 }
 
-export async function runReturnAcceptance(ctx) {
-  const scenario = "return", root = path.join(ctx.davRoot, scenario), endpoint = `${ctx.proxy.origin}/${scenario}/`;
+export async function runReturnAcceptance(ctx, encrypted) {
+  const scenario = encrypted ? "return-sealed" : "return", root = path.join(ctx.davRoot, scenario), endpoint = `${ctx.proxy.origin}/${scenario}/`;
   let world = null, trial = null;
   try {
-    world = await createWorld(ctx, scenario, root, "return");
-    const { native } = world;
+    world = await createWorld(ctx, scenario, root, encrypted);
+    const { native, passphrase } = world;
     trial = await openTrial(ctx.browser, ctx.app.origin, world.baseline);
     const { context, page, errors } = trial, wiring = await assertReturnPanelWired(page);
-    const form = { endpoint, username: ctx.username, password: ctx.password, listId: HOME };
+    const form = { endpoint, username: ctx.username, password: ctx.password, passphrase, listId: HOME };
 
     // Offline browser edits and browser-only creation.
     const offlineProxy = ctx.proxy.events.length, offlineApp = ctx.app.requests.length;
@@ -398,7 +422,7 @@ export async function runReturnAcceptance(ctx) {
     assert.ok(divergent.pushed > 0, `native divergent edit must reach vault: ${JSON.stringify(divergent)}`);
     const baselineRows = (await readNativeState(native.dataDir, TASK)).rows;
     assert.deepEqual([findRow(baselineRows, TASK, "title")?.[3], findRow(baselineRows, TASK, "notes")?.[3]], [NATIVE_TITLE, OLD_NOTES]);
-    assert.equal(ctx.sha256(fs.readFileSync(world.blobPath)), world.digest);
+    assert.deepEqual(fs.readFileSync(world.blobPath), world.blobWire);
 
     await assertReturnPanelWired(page);
     await fillReturnForm(page, form);
@@ -424,6 +448,7 @@ export async function runReturnAcceptance(ctx) {
     assert.deepEqual(ctx.tree(root), treeBeforePreview, "preview wrote the vault");
     readOnlyEvents(ctx.proxy.events.slice(previewStart), scenario, "return preview");
     assertNoSecret(await readState(page), ctx.password, "return preview", { allowShellCache: true });
+    if (passphrase) assertNoSecret(await readState(page), passphrase, "return preview", { allowShellCache: true });
 
     // Select only A notes and browser-only creation; leave D deselected.
     await selectPreviewRow(page, { kind: "update", taskId: TASK, field: "notes" });
@@ -433,12 +458,28 @@ export async function runReturnAcceptance(ctx) {
     assert.equal(findPreviewRow(selectedInfo.rows, "update", D_TASK_ID, "notes")?.checked, false, "deselected D must stay unchecked");
 
     // Apply selected rows; verify exact journal, conditional PUT and readback.
-    const applyStart = ctx.proxy.events.length, treeBeforeApply = ctx.tree(root), applied = await applyReturn(page);
-    assert.ok(applied.status.startsWith("Selected changes returned and verified in WebDAV."), `Apply failed: ${applied.status}`);
-    assert.deepEqual([applied.rows.length, applied.applyDisabled], [0, true], "successful apply clears preview and disables apply");
+    const applyStart = ctx.proxy.events.length, treeBeforeApply = ctx.tree(root);
+    const drop = passphrase ? ctx.proxy.dropNextPut((rel) => rel.startsWith(`/${scenario}/lists/log/`)) : null;
+    const applied = await applyReturn(page);
+    if (drop) {
+      assert.match(applied.status, /uncertain.*retained/i);
+      assert.equal((await drop).record.dropped, true);
+      await page.reload({ waitUntil: "load" });
+      await waitReady(page);
+      await assertReturnPanelWired(page);
+      await fillReturnForm(page, form);
+      const resumeStart = ctx.proxy.events.length;
+      await page.getByRole("button", { name: "Resume staged return at its exact retained WebDAV path" }).click();
+      await page.waitForFunction(() => document.querySelector("#browser-return-status")?.textContent
+        .includes("was already committed and verified"), null, { timeout: 20000 });
+      noPutSince(ctx, scenario, resumeStart, "verified retained encrypted return");
+    } else {
+      assert.ok(applied.status.startsWith("Selected changes returned and verified in WebDAV."), `Apply failed: ${applied.status}`);
+      assert.deepEqual([applied.rows.length, applied.applyDisabled], [0, true], "successful apply clears preview and disables apply");
+    }
     const treeAfterApply = ctx.tree(root), added = onlyLogAdditions(treeBeforeApply, treeAfterApply, "return apply");
-    const puts = assertPutTransport(ctx, { scenario, root, added, start: applyStart, appOrigin: ctx.app.origin, label: "return apply" });
-    const journal = validateMainChanges(root, added, created.id);
+    const puts = assertPutTransport(ctx, { scenario, root, added, start: applyStart, appOrigin: ctx.app.origin, label: "return apply", lost: Boolean(drop) });
+    const journal = validateMainChanges(root, added, created.id, world.seal);
 
     // The same original Rust v0.8.10 client consumes the return.
     const consume = await native.call("sync");
@@ -450,7 +491,7 @@ export async function runReturnAcceptance(ctx) {
     assert.deepEqual([taskA.task.id, taskA.task.title, taskA.task.notes], [TASK, NATIVE_TITLE, BROWSER_NOTES]);
     assert.deepEqual([createdView.task.id, createdView.task.title, createdView.task.list], [created.id, CREATE_TITLE, HOME]);
     assert.deepEqual(ctx.tree(root), treeAfterApply, "native consume must not alter remote tree");
-    assert.deepEqual([fs.readFileSync(world.blobPath), ctx.sha256(fs.readFileSync(world.blobPath))], [ATTACHMENT_BYTES, world.digest], "blob changed");
+    assert.deepEqual(fs.readFileSync(world.blobPath), world.blobWire, "blob changed");
 
     const oldUi = await verifyOldRustUi(ctx.browser, native, { nativeTitle: NATIVE_TITLE, browserNotes: BROWSER_NOTES, createdTitle: CREATE_TITLE });
 
@@ -498,7 +539,7 @@ export async function runReturnAcceptance(ctx) {
         rows: preview.rows.map((r) => ({ kind: r.kind, taskId: r.taskId, field: r.field })) },
       apply: { selected: [updateNotes.value, createRow.value], deselectedSafeAction: updateD.value, addedJournalFiles: added,
         journalBytes: added.map((rel) => fs.statSync(path.join(root, rel)).size), journalSha256: added.map((rel) => ctx.sha256(fs.readFileSync(path.join(root, rel)))),
-        changeCount: journal.changes.length, putCount: puts.length, putStatuses: puts.map((e) => e.status), conditionalCreation: puts.every((e) => e.ifNoneMatch === "*"), exactReadback: true },
+        changeCount: journal.changes.length, putCount: puts.length, putStatuses: puts.map((e) => e.status), conditionalCreation: puts.every((e) => e.ifNoneMatch === "*"), exactReadback: true, lostResponse: Boolean(drop) },
       nativeConsumed: { pulled: consume.pulled, pushed: consume.pushed, rows: afterRows.length, baselineRows: baselineRows.length, title: rowChecks.titleAfter[3], notes: rowChecks.notesAfter[3],
         titleStamp: rowChecks.titleAfter[4], notesStamp: rowChecks.notesAfter[4], createdRows: rowChecks.createdRows.length, createdId: created.id, createdTitle: CREATE_TITLE,
         attachmentRows: rowChecks.attachmentRows.length, trashTask: TRASH_TASK_ID, untouchedRowsCompared: afterRows.length - rowChecks.createdRows.length - 2,

@@ -5,7 +5,7 @@
 const scopeUrl = new URL(self.registration.scope);
 const scopePath = scopeUrl.pathname;
 const CACHE_PREFIX = `lists-offline:${scopeUrl.origin}${scopePath}:`;
-const CACHE_NAME = `${CACHE_PREFIX}shell-v9`;
+const CACHE_NAME = `${CACHE_PREFIX}shell-v10`;
 const SHELL = [
   "./",
   "./index.html",
@@ -23,6 +23,9 @@ const SHELL = [
   "./webdav-map.mjs",
   "./webdav-append.mjs",
   "./webdav-read.mjs",
+  "./webdav-seal.mjs",
+  "./vendor/noble/ciphers-2.5.0.mjs",
+  "./vendor/noble/hashes-2.5.1.mjs",
   "./webdav-panel.mjs",
   "./webdav-run.mjs",
   "./webdav-attachment.mjs",
