@@ -14,7 +14,6 @@ import {
   loadWebdavSnapshot,
   listPendingWebdavBatches,
   getOldestPendingWebdavBatch,
-  acknowledgeWebdavBatch,
 } from "./webdav-store.mjs";
 
 const [BINDINGS, TASKS, OUTBOX, ACKS] = WEBDAV_STORES;
@@ -134,20 +133,43 @@ function canonicalEndpoint(input) {
   return url.href;
 }
 
+function accountIdentity(username) {
+  if (username === undefined || username === null || username === "") return "";
+  if (typeof username !== "string" || username.length > 256
+    || username !== username.trim() || CONTROL_RE.test(username)) {
+    fail("invalid-account", "WebDAV account identity must be a normalized single-line string.");
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i.test(username)) {
+    fail("invalid-account", "WebDAV account identity must not contain credentials.");
+  }
+  for (let i = 0; i < username.length; i += 1) {
+    const code = username.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = username.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) fail("invalid-account", "WebDAV account identity contains invalid Unicode.");
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      fail("invalid-account", "WebDAV account identity contains invalid Unicode.");
+    }
+  }
+  return username;
+}
+
 function normalizeCredentials(username, password) {
   const noUser = username === undefined || username === null || username === "";
   const noPass = password === undefined || password === null || password === "";
   if (noUser) {
     if (!noPass) fail("invalid-credentials", "A password requires a WebDAV username.");
-    return { username: undefined, password: undefined, account: null };
+    return { username: undefined, password: undefined, account: "" };
   }
   if (typeof username !== "string" || !username || /[\r\n:]/.test(username)) {
     fail("invalid-credentials", "Invalid WebDAV username.");
   }
+  const account = accountIdentity(username);
   if (password === undefined || password === null || typeof password !== "string" || /[\r\n]/.test(password)) {
     fail("invalid-credentials", "Invalid WebDAV password.");
   }
-  return { username, password, account: username };
+  return { username, password, account };
 }
 
 function assertInspectInput(options) {
@@ -265,6 +287,33 @@ function stableInventory(first, second) {
     && bytesEqual(first.vaultHeader, second.vaultHeader);
 }
 
+async function readStableInventory(selected) {
+  const first = await readWebdavInventory({
+    endpoint: selected.endpoint,
+    username: selected.username,
+    password: selected.password,
+    signal: selected.signal,
+  });
+  inventoryMatchesSelection(first, selected, "first");
+  const second = await readWebdavInventory({
+    endpoint: selected.endpoint,
+    username: selected.username,
+    password: selected.password,
+    signal: selected.signal,
+  });
+  inventoryMatchesSelection(second, selected, "second");
+  if (!stableInventory(first, second)) {
+    fail("unstable-inventory", "WebDAV vault inventory changed between reads; no changes were made.");
+  }
+  if (!Number.isSafeInteger(first.appendCapacity) || first.appendCapacity < 0
+    || !Number.isSafeInteger(second.appendCapacity) || second.appendCapacity < 0
+    || first.appendCapacity !== second.appendCapacity) {
+    fail("append-capacity", "WebDAV inventory did not report a stable fresh append capacity; no changes were made.");
+  }
+  if (selected.signal?.aborted) fail("aborted", "WebDAV sync was cancelled.");
+  return second;
+}
+
 async function loadAllBindings(db) {
   return runTransaction(db, [BINDINGS], "readonly", (tx) =>
     request(tx.objectStore(BINDINGS).getAll()));
@@ -276,13 +325,14 @@ function validateStoredBinding(row) {
     || typeof row.vaultId !== "string" || !row.vaultId
     || typeof row.remoteListId !== "string" || !row.remoteListId
     || !(row.vaultHeader instanceof Uint8Array)
-    || typeof row.device !== "string" || !DEVICE_RE.test(row.device)) {
+    || typeof row.device !== "string" || !DEVICE_RE.test(row.device)
+    || !Number.isSafeInteger(row.seq) || row.seq < 0) {
     fail("invalid-binding", "Stored WebDAV binding is malformed.");
   }
   if (!hasOwn(row, ACCOUNT_FIELD)) {
     fail("account-unverified", "WebDAV binding has no verified account identity; refusing to write.");
   }
-  if (row[ACCOUNT_FIELD] !== null && typeof row[ACCOUNT_FIELD] !== "string") {
+  if (typeof row[ACCOUNT_FIELD] !== "string") {
     fail("invalid-binding", "Stored WebDAV binding account identity is malformed.");
   }
 }
@@ -315,6 +365,7 @@ async function findExistingBinding(db, selection) {
 
 function checkBindingScope(binding, selection, inventory, expectedDevice = null) {
   if (!isPlainObject(binding) || !hasOwn(binding, ACCOUNT_FIELD)) return false;
+  if (typeof binding[ACCOUNT_FIELD] !== "string") return false;
   if (binding.endpoint !== selection.endpoint
     || binding.vaultId !== selection.vaultId
     || binding.remoteListId !== selection.listId
@@ -326,26 +377,183 @@ function checkBindingScope(binding, selection, inventory, expectedDevice = null)
   return true;
 }
 
-async function recordBindingAccount(db, listId, expected, account) {
+function sameEligibility(left, right) {
+  if (!isPlainObject(left) || !isPlainObject(right)) return false;
+  if (Boolean(left.eligible) !== Boolean(right.eligible)) return false;
+  if (Boolean(left.missing) !== Boolean(right.missing)) return false;
+  const leftReasons = Array.isArray(left.reasons) ? left.reasons : [];
+  const rightReasons = Array.isArray(right.reasons) ? right.reasons : [];
+  return leftReasons.length === rightReasons.length
+    && leftReasons.every((reason, index) => reason === rightReasons[index]);
+}
+
+function currentEligibility(projection) {
+  const map = new Map();
+  for (const task of projection.tasks) map.set(task.remoteId, { eligible: true, reasons: [] });
+  for (const task of projection.skipped) {
+    map.set(task.remoteId, { eligible: false, reasons: [...task.reasons].sort() });
+  }
+  return map;
+}
+
+function taskObservedMax(registerMap, remoteId) {
+  let max = null;
+  const prefix = `task\u0000${remoteId}\u0000`;
+  for (const [key, register] of Object.entries(registerMap ?? {})) {
+    if (!key.startsWith(prefix)) continue;
+    const stamp = register?.stamp;
+    if (typeof stamp === "string" && (max === null || stamp > max)) max = stamp;
+  }
+  return max;
+}
+
+function currentTaskMax(inventory, remoteId) {
+  let max = null;
+  const prefix = `task\u0000${remoteId}\u0000`;
+  for (const [key, register] of inventory.registers) {
+    if (!key.startsWith(prefix)) continue;
+    if (typeof register?.stamp === "string" && (max === null || register.stamp > max)) max = register.stamp;
+  }
+  return max;
+}
+
+function verifyObservedCursorsAndRegisters(observed, inventory) {
+  if (observed === undefined || observed === null) return;
+  if (!isPlainObject(observed) || observed.version !== 1
+    || !isPlainObject(observed.cursors) || !isPlainObject(observed.registers)
+    || !isPlainObject(observed.eligibility)) {
+    fail("invalid-observation", "Stored WebDAV observation is malformed.");
+  }
+  for (const [device, oldSeq] of Object.entries(observed.cursors)) {
+    if (typeof device !== "string" || !device || !Number.isSafeInteger(oldSeq) || oldSeq < 0) {
+      fail("invalid-observation", "Stored WebDAV observed cursor is malformed.");
+    }
+    const current = inventory.cursors?.[device];
+    if (!Number.isSafeInteger(current) || current < oldSeq) {
+      fail("rollback", "WebDAV inventory is older than previously observed cursors; refusing to revert local or pending changes.");
+    }
+  }
+  for (const [key, old] of Object.entries(observed.registers)) {
+    if (typeof old?.stamp !== "string" || typeof old?.value !== "string") {
+      fail("invalid-observation", "Stored WebDAV observed register is malformed.");
+    }
+    const register = inventory.registers.get(key);
+    if (!register) {
+      fail("rollback", "WebDAV inventory is missing a previously observed register; refusing rollback.");
+    }
+    if (register.stamp < old.stamp) {
+      fail("rollback", "WebDAV inventory register stamp is older than previously observed; refusing rollback.");
+    }
+    if (register.stamp === old.stamp && canonicalJson(register.value) !== old.value) {
+      fail("rollback", "WebDAV inventory register changed without a newer stamp; refusing rollback.");
+    }
+  }
+}
+
+function verifyObservedEligibility(observed, inventory, projection) {
+  if (observed === undefined || observed === null) return;
+  const current = currentEligibility(projection);
+  let advanced = false;
+  for (const [device, cursor] of Object.entries(inventory.cursors ?? {})) {
+    const old = observed.cursors?.[device] ?? 0;
+    if (Number.isSafeInteger(cursor) && cursor > old) { advanced = true; break; }
+  }
+  for (const [remoteId, old] of Object.entries(observed.eligibility)) {
+    if (!isPlainObject(old)) fail("invalid-observation", "Stored WebDAV observed eligibility is malformed.");
+    const now = current.get(remoteId) ?? { eligible: false, reasons: ["missing"], missing: true };
+    if (sameEligibility(old, now)) continue;
+    const oldMax = taskObservedMax(observed.registers, remoteId);
+    const currentMax = currentTaskMax(inventory, remoteId);
+    const newer = currentMax !== null && (oldMax === null || currentMax > oldMax);
+    if (!newer && !advanced) {
+      fail("rollback", "WebDAV task eligibility changed without newer observed state; refusing rollback.");
+    }
+  }
+}
+
+function buildObservation(previous, inventory, projection, extra = {}) {
+  const prior = previous && isPlainObject(previous) ? previous : null;
+  const cursors = new Map();
+  for (const [device, seq] of Object.entries(prior?.cursors ?? {})) {
+    if (typeof device === "string" && device && Number.isSafeInteger(seq) && seq >= 0) {
+      cursors.set(device, seq);
+    }
+  }
+  for (const [device, seq] of Object.entries(inventory.cursors ?? {})) {
+    if (typeof device !== "string" || !device || !Number.isSafeInteger(seq) || seq < 0) continue;
+    cursors.set(device, Math.max(cursors.get(device) ?? 0, seq));
+  }
+  if (extra.device && Number.isSafeInteger(extra.seq) && extra.seq > 0) {
+    cursors.set(extra.device, Math.max(cursors.get(extra.device) ?? 0, extra.seq));
+  }
+  const cursorsObject = {};
+  for (const device of [...cursors.keys()].sort((a, b) => a.localeCompare(b))) {
+    const seq = cursors.get(device);
+    if (seq > 0) cursorsObject[device] = seq;
+  }
+
+  const registers = new Map();
+  for (const [key, old] of Object.entries(prior?.registers ?? {})) {
+    if (typeof key === "string" && typeof old?.stamp === "string" && typeof old?.value === "string") {
+      registers.set(key, { stamp: old.stamp, value: old.value });
+    }
+  }
+  for (const [key, register] of inventory.registers) {
+    if (typeof key !== "string" || typeof register?.stamp !== "string") continue;
+    const value = canonicalJson(register.value);
+    const old = registers.get(key);
+    if (!old || register.stamp > old.stamp) {
+      registers.set(key, { stamp: register.stamp, value });
+    } else if (register.stamp === old.stamp && old.value !== value) {
+      fail("rollback", "WebDAV inventory register changed without a newer stamp; refusing rollback.");
+    }
+  }
+  for (const change of extra.changes ?? []) {
+    const key = `task\u0000${change.id}\u0000${change.field}`;
+    const old = registers.get(key);
+    if (!old || change.stamp > old.stamp) {
+      registers.set(key, { stamp: change.stamp, value: canonicalJson(change.value) });
+    } else if (change.stamp === old.stamp && old.value !== canonicalJson(change.value)) {
+      fail("divergent-stamp", "WebDAV acknowledged change has one stamp with different values.");
+    }
+  }
+  const registersObject = {};
+  for (const key of [...registers.keys()].sort((a, b) => a.localeCompare(b))) {
+    registersObject[key] = registers.get(key);
+  }
+
+  const current = currentEligibility(projection);
+  const eligibility = new Map();
+  for (const [remoteId, old] of Object.entries(prior?.eligibility ?? {})) {
+    if (typeof remoteId === "string" && isPlainObject(old)) eligibility.set(remoteId, old);
+  }
+  for (const remoteId of [...eligibility.keys()]) {
+    if (!current.has(remoteId)) eligibility.set(remoteId, { eligible: false, reasons: ["missing"], missing: true });
+  }
+  for (const [remoteId, status] of current) eligibility.set(remoteId, status);
+  const eligibilityObject = {};
+  for (const remoteId of [...eligibility.keys()].sort((a, b) => a.localeCompare(b))) {
+    const value = eligibility.get(remoteId);
+    eligibilityObject[remoteId] = {
+      eligible: value.eligible === true,
+      reasons: [...(value.reasons ?? [])].sort(),
+      ...(value.missing === true ? { missing: true } : {}),
+    };
+  }
+  return { version: 1, cursors: cursorsObject, registers: registersObject, eligibility: eligibilityObject };
+}
+
+async function recordBindingObservation(db, listId, selection, inventory, projection, extra = {}) {
   return runTransaction(db, [BINDINGS], "readwrite", async (tx) => {
     const store = tx.objectStore(BINDINGS);
     const binding = await request(store.get(listId));
-    if (!isPlainObject(binding)) fail("binding-missing", "WebDAV binding disappeared while recording account identity.");
-    if (binding.listId !== expected.listId
-      || binding.endpoint !== expected.endpoint
-      || binding.vaultId !== expected.vaultId
-      || binding.remoteListId !== expected.remoteListId
-      || binding.device !== expected.device
-      || !bytesEqual(binding.vaultHeader, expected.vaultHeader)) {
-      fail("binding-changed", "WebDAV binding changed while recording account identity.");
+    if (!isPlainObject(binding)) fail("binding-missing", "WebDAV binding disappeared while recording observation.");
+    if (!checkBindingScope(binding, selection, inventory)) {
+      fail("binding-changed", "WebDAV binding changed while recording observation.");
     }
-    if (hasOwn(binding, ACCOUNT_FIELD)) {
-      if (binding[ACCOUNT_FIELD] !== account) {
-        fail("account-mismatch", "WebDAV binding account does not match the selected account.");
-      }
-      return binding;
-    }
-    const updated = { ...binding, [ACCOUNT_FIELD]: account };
+    const next = buildObservation(binding.observed, inventory, projection, extra);
+    if (canonicalJson(binding.observed ?? null) === canonicalJson(next)) return binding;
+    const updated = { ...binding, observed: next };
     await request(store.put(updated));
     return updated;
   });
@@ -471,7 +679,7 @@ async function pullWebdav(db, options) {
       if (task?.list === listId && typeof task?.id === "string") tasksById.set(task.id, task);
     }
     const remoteTasks = new Map(projection.tasks.map((task) => [task.remoteId, task]));
-    const remoteSkipped = new Set(projection.skipped.map((task) => task.remoteId));
+    const remoteSkipped = new Map(projection.skipped.map((task) => [task.remoteId, task.reasons]));
     const sidecarByRemote = new Map();
     for (const sidecar of sidecars) {
       if (!isPlainObject(sidecar) || typeof sidecar.taskId !== "string"
@@ -496,9 +704,16 @@ async function pullWebdav(db, options) {
     for (const sidecar of sidecars) {
       const remote = remoteTasks.get(sidecar.remoteId);
       if (!remote) {
-        if (!remoteSkipped.has(sidecar.remoteId)) skippedExtra += 1;
+        const reasons = remoteSkipped.get(sidecar.remoteId) ?? null;
+        const terminal = reasons === null
+          || reasons.some((reason) => reason === "deleted" || reason === "purged" || reason === "ancestor-deleted");
+        if (terminal && sidecar.inactive !== true) {
+          sidecarPuts.set(sidecar.taskId, { ...sidecar, inactive: true });
+        }
+        if (reasons === null) skippedExtra += 1;
         continue;
       }
+      if (sidecar.inactive === true) continue;
       const local = tasksById.get(sidecar.taskId);
       if (!local || local.list !== listId) {
         skippedExtra += 1;
@@ -578,6 +793,10 @@ async function pullWebdav(db, options) {
     for (const task of taskPuts.values()) await request(taskStore.put(task));
     for (const sidecar of sidecarPuts.values()) await request(sidecarStore.put(sidecar));
     for (const row of orderPuts) await request(orderStore.put(row));
+    const nextObserved = buildObservation(binding.observed, inventory, projection);
+    if (canonicalJson(binding.observed ?? null) !== canonicalJson(nextObserved)) {
+      await request(bindingStore.put({ ...binding, observed: nextObserved }));
+    }
 
     return {
       ok: true,
@@ -667,106 +886,252 @@ async function validateBatchForUpload(options) {
   return { ok: true, code: null };
 }
 
-async function applyAckMerge(db, options) {
-  const { listId, selection, binding: expected, inventory, projection, record, parsed } = options;
-  return runTransaction(db, ["tasks", ...WEBDAV_STORES], "readwrite", async (tx) => {
-    const binding = await request(tx.objectStore(BINDINGS).get(listId));
-    if (!isPlainObject(binding)) return { ok: false, reason: "binding-missing" };
-    if (!checkBindingScope(binding, selection, inventory, record.device)) {
-      return { ok: false, reason: "binding-changed" };
-    }
-    const outboxRows = await request(tx.objectStore(OUTBOX).index("listId").getAll(listId));
-    const ackRows = await request(tx.objectStore(ACKS).index("listId").getAll(listId));
-    const acked = new Set(ackRows.map((entry) => entry?.path));
-    const pendingRows = outboxRows.filter((entry) => !acked.has(entry?.path));
-    const pendingFields = pendingFieldKeys(pendingRows, listId);
-
-    const byRemote = new Map();
-    for (const change of parsed.changes) {
-      const list = byRemote.get(change.id) ?? [];
-      list.push(change);
-      byRemote.set(change.id, list);
-    }
-    const remoteTasks = new Map(projection.tasks.map((task) => [task.remoteId, task]));
-    const sidecarStore = tx.objectStore(TASKS);
-    const taskStore = tx.objectStore("tasks");
-    const sidecarPuts = new Map();
-    const taskPuts = new Map();
-
-    for (const [remoteId, changes] of byRemote) {
-      const sidecar = await request(sidecarStore.index("listRemote").get([listId, remoteId]));
+async function mergeChangesInTransaction(tx, context, changes) {
+  const { listId, remoteTasks, pendingFields, sidecarCache, taskCache,
+    changedSidecars, changedTasks } = context;
+  const sidecarStore = tx.objectStore(TASKS);
+  const taskStore = tx.objectStore("tasks");
+  const byRemote = new Map();
+  for (const change of changes) {
+    const list = byRemote.get(change.id) ?? [];
+    list.push(change);
+    byRemote.set(change.id, list);
+  }
+  for (const [remoteId, list] of byRemote) {
+    let sidecar = sidecarCache.get(remoteId);
+    if (!sidecar) {
+      sidecar = await request(sidecarStore.index("listRemote").get([listId, remoteId]));
       if (!isPlainObject(sidecar) || sidecar.listId !== listId || sidecar.remoteId !== remoteId
         || typeof sidecar.taskId !== "string") {
         return { ok: false, reason: "identity-mismatch" };
       }
-      const remote = remoteTasks.get(remoteId);
-      if (!remote) continue;
-      if (!isPlainObject(sidecar.remoteTask) || sidecar.remoteTask.eligible !== true
-        || sidecar.remoteTask.remoteId !== remoteId) {
-        return { ok: false, reason: "invalid-sidecar" };
-      }
-      const nextRemote = cloneJson(sidecar.remoteTask);
-      if (!isPlainObject(nextRemote.registers)) nextRemote.registers = {};
-      let remoteChanged = false;
-      let localTask = await request(taskStore.get(sidecar.taskId));
-      let localChanged = false;
-
-      for (const change of changes) {
-        const remoteRegister = remote.registers?.[change.field] ?? null;
-        if (remoteRegister && remoteRegister.stamp === change.stamp
-          && canonicalJson(remoteRegister.value) !== canonicalJson(change.value)) {
-          return { ok: false, reason: "divergent-stamp" };
-        }
-        const remoteWins = Boolean(remoteRegister && remoteRegister.stamp > change.stamp);
-        const winnerValue = remoteWins ? remoteRegister.value : change.value;
-        const winnerStamp = remoteWins ? remoteRegister.stamp : change.stamp;
-        const current = nextRemote.registers[change.field];
-        if (!isPlainObject(current) || current.kind !== "task" || current.id !== remoteId
-          || current.field !== change.field || current.stamp !== winnerStamp
-          || canonicalJson(current.value) !== canonicalJson(winnerValue)) {
-          nextRemote.registers[change.field] = {
-            kind: "task", id: remoteId, field: change.field,
-            value: winnerValue, stamp: winnerStamp,
-          };
-          remoteChanged = true;
-        }
-        if (change.field === "title") {
-          if (nextRemote.title !== winnerValue) {
-            nextRemote.title = winnerValue;
-            remoteChanged = true;
-          }
-        } else {
-          const value = normalizeNotes(String(winnerValue));
-          if (nextRemote.notes !== value) {
-            nextRemote.notes = value;
-            remoteChanged = true;
-          }
-        }
-        if (localTask && localTask.list === listId
-          && !pendingFields.has(`${remoteId}\u0000${change.field}`)) {
-          const matchesAck = change.field === "title"
-            ? (typeof localTask.title === "string" && localTask.title.trim() === change.value)
-            : (typeof localTask.notes === "string" && normalizeNotes(localTask.notes) === change.value);
-          if (matchesAck) {
-            const localValue = change.field === "title"
-              ? winnerValue : normalizeNotes(String(winnerValue));
-            if (change.field === "title" && localTask.title !== localValue) {
-              localTask = { ...localTask, title: localValue };
-              localChanged = true;
-            } else if (change.field === "notes" && localTask.notes !== localValue) {
-              localTask = { ...localTask, notes: localValue };
-              localChanged = true;
-            }
-          }
-        }
-      }
-      if (remoteChanged) sidecarPuts.set(sidecar.taskId, { ...sidecar, remoteTask: nextRemote });
-      if (localChanged && localTask) taskPuts.set(localTask.id, localTask);
+      sidecarCache.set(remoteId, sidecar);
     }
+    const remote = remoteTasks.get(remoteId);
+    if (!remote) continue;
+    if (!isPlainObject(sidecar.remoteTask) || sidecar.remoteTask.eligible !== true
+      || sidecar.remoteTask.remoteId !== remoteId) {
+      return { ok: false, reason: "invalid-sidecar" };
+    }
+    let changedSidecar = false;
+    let nextRemote = cloneJson(sidecar.remoteTask);
+    if (!isPlainObject(nextRemote.registers)) nextRemote.registers = {};
+    let taskId = sidecar.taskId;
+    let localTask = taskCache.get(taskId);
+    if (!localTask) {
+      localTask = await request(taskStore.get(taskId));
+      if (localTask) taskCache.set(taskId, localTask);
+    }
+    let changedTask = false;
+    for (const change of list) {
+      const remoteRegister = remote.registers?.[change.field] ?? null;
+      if (remoteRegister && remoteRegister.stamp === change.stamp
+        && canonicalJson(remoteRegister.value) !== canonicalJson(change.value)) {
+        return { ok: false, reason: "divergent-stamp" };
+      }
+      const remoteWins = Boolean(remoteRegister && remoteRegister.stamp > change.stamp);
+      const winnerValue = remoteWins ? remoteRegister.value : change.value;
+      const winnerStamp = remoteWins ? remoteRegister.stamp : change.stamp;
+      const current = nextRemote.registers[change.field];
+      if (!isPlainObject(current) || current.kind !== "task" || current.id !== remoteId
+        || current.field !== change.field || current.stamp !== winnerStamp
+        || canonicalJson(current.value) !== canonicalJson(winnerValue)) {
+        nextRemote.registers[change.field] = {
+          kind: "task", id: remoteId, field: change.field,
+          value: winnerValue, stamp: winnerStamp,
+        };
+        changedSidecar = true;
+      }
+      if (change.field === "title") {
+        if (nextRemote.title !== winnerValue) {
+          nextRemote.title = winnerValue;
+          changedSidecar = true;
+        }
+      } else {
+        const value = normalizeNotes(String(winnerValue));
+        if (nextRemote.notes !== value) {
+          nextRemote.notes = value;
+          changedSidecar = true;
+        }
+      }
+      if (localTask && localTask.list === listId
+        && !pendingFields.has(`${remoteId}\u0000${change.field}`)) {
+        const matchesAck = change.field === "title"
+          ? (typeof localTask.title === "string" && localTask.title.trim() === change.value)
+          : (typeof localTask.notes === "string" && normalizeNotes(localTask.notes) === change.value);
+        if (matchesAck) {
+          const localValue = change.field === "title"
+            ? winnerValue : normalizeNotes(String(winnerValue));
+          if (change.field === "title" && localTask.title !== localValue) {
+            localTask = { ...localTask, title: localValue };
+            changedTask = true;
+          } else if (change.field === "notes" && localTask.notes !== localValue) {
+            localTask = { ...localTask, notes: localValue };
+            changedTask = true;
+          }
+        }
+      }
+    }
+    if (changedSidecar) {
+      sidecarCache.set(remoteId, { ...sidecar, remoteTask: nextRemote });
+      changedSidecars.add(remoteId);
+    }
+    if (changedTask && localTask) {
+      taskCache.set(localTask.id, localTask);
+      changedTasks.add(localTask.id);
+    }
+  }
+  return { ok: true, reason: null };
+}
 
-    for (const task of taskPuts.values()) await request(taskStore.put(task));
-    for (const sidecar of sidecarPuts.values()) await request(sidecarStore.put(sidecar));
+function recordIdentityMatches(stored, expected, listId) {
+  if (!isPlainObject(stored) || stored.listId !== listId
+    || stored.device !== expected.device || stored.seq !== expected.seq
+    || stored.path !== expected.path || !(stored.bytes instanceof Uint8Array)) return false;
+  if (!(expected.bytes instanceof Uint8Array) || stored.bytes.byteLength !== expected.bytes.byteLength) return false;
+  for (let i = 0; i < stored.bytes.byteLength; i += 1) {
+    if (stored.bytes[i] !== expected.bytes[i]) return false;
+  }
+  return true;
+}
+
+async function writeMergeCaches(tx, context) {
+  const taskStore = tx.objectStore("tasks");
+  const sidecarStore = tx.objectStore(TASKS);
+  for (const taskId of context.changedTasks) {
+    const task = context.taskCache.get(taskId);
+    if (task) await request(taskStore.put(task));
+  }
+  for (const remoteId of context.changedSidecars) {
+    const sidecar = context.sidecarCache.get(remoteId);
+    if (!sidecar) continue;
+    const stored = await request(sidecarStore.get(sidecar.taskId));
+    const merged = isPlainObject(stored) && stored.inactive === true && sidecar.inactive !== true
+      ? { ...sidecar, inactive: true } : sidecar;
+    await request(sidecarStore.put(merged));
+  }
+}
+
+async function commitAckedBatch(db, options) {
+  const { listId, selection, inventory, projection, record, parsed, bytes } = options;
+  return runTransaction(db, ["tasks", BINDINGS, OUTBOX, ACKS, TASKS], "readwrite", async (tx) => {
+    const bindingStore = tx.objectStore(BINDINGS);
+    const binding = await request(bindingStore.get(listId));
+    if (!isPlainObject(binding)) return { ok: false, reason: "binding-missing" };
+    if (!checkBindingScope(binding, selection, inventory, record.device)) {
+      return { ok: false, reason: "binding-changed" };
+    }
+    const outboxStore = tx.objectStore(OUTBOX);
+    const ackStore = tx.objectStore(ACKS);
+    const storedRecord = await request(outboxStore.get(record.path));
+    if (!recordIdentityMatches(storedRecord, { ...record, bytes }, listId)) {
+      return { ok: false, reason: "outbox-mismatch" };
+    }
+    const existingAck = await request(ackStore.get(record.path));
+    if (existingAck) {
+      if (!isPlainObject(existingAck) || existingAck.path !== record.path
+        || existingAck.listId !== listId || existingAck.device !== record.device
+        || existingAck.seq !== record.seq || existingAck.byteLength !== bytes.byteLength) {
+        return { ok: false, reason: "ack-mismatch" };
+      }
+    }
+    const outboxRows = await request(outboxStore.index("listId").getAll(listId));
+    const ackRows = await request(ackStore.index("listId").getAll(listId));
+    const acked = new Set(ackRows.map((entry) => entry?.path));
+    acked.add(record.path);
+    const pendingRows = outboxRows.filter((entry) => !acked.has(entry?.path));
+    const pendingFields = pendingFieldKeys(pendingRows, listId);
+    const context = {
+      listId,
+      remoteTasks: new Map(projection.tasks.map((task) => [task.remoteId, task])),
+      pendingFields,
+      sidecarCache: new Map(),
+      taskCache: new Map(),
+      changedSidecars: new Set(),
+      changedTasks: new Set(),
+    };
+    const merged = await mergeChangesInTransaction(tx, context, parsed.changes);
+    if (!merged.ok) return merged;
+
+    if (!existingAck) {
+      await request(ackStore.put({
+        path: record.path, listId, device: record.device, seq: record.seq, byteLength: bytes.byteLength,
+      }));
+    }
+    await writeMergeCaches(tx, context);
+    const nextObserved = buildObservation(binding.observed, inventory, projection, {
+      device: binding.device,
+      seq: record.seq,
+      changes: parsed.changes,
+    });
+    const priorMerged = Number.isSafeInteger(binding.mergedSeq) && binding.mergedSeq >= 0 ? binding.mergedSeq : 0;
+    const mergedSeq = Math.max(priorMerged, record.seq);
+    if (canonicalJson(binding.observed ?? null) !== canonicalJson(nextObserved)
+      || binding.mergedSeq !== mergedSeq) {
+      await request(bindingStore.put({ ...binding, observed: nextObserved, mergedSeq }));
+    }
     return { ok: true, reason: null };
+  });
+}
+
+async function replayAckedMerges(db, options) {
+  const { listId, selection, inventory, projection } = options;
+  return runTransaction(db, ["tasks", BINDINGS, OUTBOX, ACKS, TASKS], "readwrite", async (tx) => {
+    const bindingStore = tx.objectStore(BINDINGS);
+    const binding = await request(bindingStore.get(listId));
+    if (!isPlainObject(binding)) return { ok: false, reason: "binding-missing", replayed: 0 };
+    if (!checkBindingScope(binding, selection, inventory)) {
+      return { ok: false, reason: "binding-changed", replayed: 0 };
+    }
+    const mergedSeq = binding.mergedSeq === undefined ? 0 : binding.mergedSeq;
+    if (!Number.isSafeInteger(mergedSeq) || mergedSeq < 0) {
+      return { ok: false, reason: "invalid-binding", replayed: 0 };
+    }
+    const outboxRows = await request(tx.objectStore(OUTBOX).index("listId").getAll(listId));
+    const ackRows = await request(tx.objectStore(ACKS).index("listId").getAll(listId));
+    const ackByPath = new Map();
+    for (const entry of ackRows) {
+      if (isPlainObject(entry) && typeof entry.path === "string") ackByPath.set(entry.path, entry);
+    }
+    const ackedRecords = outboxRows
+      .filter((record) => isPlainObject(record) && Number.isSafeInteger(record.seq)
+        && record.seq > mergedSeq && ackByPath.has(record.path))
+      .sort((left, right) => left.seq - right.seq || (left.path < right.path ? -1 : 1));
+    if (!ackedRecords.length) return { ok: true, reason: null, replayed: 0 };
+    const pendingRows = outboxRows.filter((record) => !ackByPath.has(record?.path));
+    const pendingFields = pendingFieldKeys(pendingRows, listId);
+    const context = {
+      listId,
+      remoteTasks: new Map(projection.tasks.map((task) => [task.remoteId, task])),
+      pendingFields,
+      sidecarCache: new Map(),
+      taskCache: new Map(),
+      changedSidecars: new Set(),
+      changedTasks: new Set(),
+    };
+    let maxSeq = mergedSeq;
+    for (const record of ackedRecords) {
+      if (record.listId !== listId || record.device !== binding.device) {
+        return { ok: false, reason: "identity-mismatch", replayed: 0 };
+      }
+      const parsed = parseOutboxBatch(record, listId);
+      const ack = ackByPath.get(record.path);
+      if (!isPlainObject(ack) || ack.path !== record.path || ack.listId !== listId
+        || ack.device !== record.device || ack.seq !== record.seq
+        || ack.byteLength !== record.bytes.byteLength) {
+        return { ok: false, reason: "ack-mismatch", replayed: 0 };
+      }
+      const merged = await mergeChangesInTransaction(tx, context, parsed.changes);
+      if (!merged.ok) return { ok: false, reason: merged.reason, replayed: 0 };
+      maxSeq = Math.max(maxSeq, record.seq);
+    }
+    await writeMergeCaches(tx, context);
+    const nextObserved = buildObservation(binding.observed, inventory, projection);
+    if (canonicalJson(binding.observed ?? null) !== canonicalJson(nextObserved)
+      || binding.mergedSeq !== maxSeq) {
+      await request(bindingStore.put({ ...binding, observed: nextObserved, mergedSeq: maxSeq }));
+    }
+    return { ok: true, reason: null, replayed: ackedRecords.length };
   });
 }
 
@@ -798,37 +1163,14 @@ export async function syncWebdavList(db, selection) {
   const selected = normalizeSelection(selection);
   return withVaultLock(identityValue(selected), selected.signal, async () => {
     const existing = await findExistingBinding(db, selected);
+    const initialMaxSeq = existing ? existing.seq : 0;
 
-    const first = await readWebdavInventory({
-      endpoint: selected.endpoint,
-      username: selected.username,
-      password: selected.password,
-      signal: selected.signal,
-    });
-    inventoryMatchesSelection(first, selected, "first");
-    const second = await readWebdavInventory({
-      endpoint: selected.endpoint,
-      username: selected.username,
-      password: selected.password,
-      signal: selected.signal,
-    });
-    inventoryMatchesSelection(second, selected, "second");
-    if (!stableInventory(first, second)) {
-      fail("unstable-inventory", "WebDAV vault inventory changed between reads; no changes were made.");
-    }
-    if (!Number.isSafeInteger(first.appendCapacity) || first.appendCapacity < 0
-      || !Number.isSafeInteger(second.appendCapacity) || second.appendCapacity < 0
-      || first.appendCapacity !== second.appendCapacity) {
-      fail("append-capacity", "WebDAV inventory did not report a stable fresh append capacity; no changes were made.");
-    }
-    if (selected.signal?.aborted) fail("aborted", "WebDAV sync was cancelled.");
-
+    const second = await readStableInventory(selected);
     const projection = projectionFor(second, selected.listId);
     let listId;
     let binding;
     let imported = 0;
     let skippedExtra = 0;
-    let createdList = false;
     let importCapReached = false;
     let failed = 0;
     let uploaded = 0;
@@ -839,64 +1181,85 @@ export async function syncWebdavList(db, selection) {
         projection,
         endpoint: selected.endpoint,
         vaultHeader: second.vaultHeader,
+        account: selected.account,
       });
       listId = created.list.id;
-      binding = await recordBindingAccount(db, listId, created.binding, selected.account);
-      createdList = true;
+      binding = created.binding;
+      if (!isPlainObject(binding) || binding[ACCOUNT_FIELD] !== selected.account) {
+        fail("account-mismatch", "WebDAV binding account does not match the selected account.");
+      }
+      await recordBindingObservation(db, listId, selected, second, projection);
       imported = created.tasks.length;
-    } else {
-      binding = existing;
-      listId = binding.listId;
-      if (binding.endpoint !== second.endpoint
-        || binding.vaultId !== second.vault.id
-        || !bytesEqual(binding.vaultHeader, second.vaultHeader)) {
-        fail("vault-changed", "WebDAV vault changed for the existing binding; refusing to write.");
-      }
-      const pulled = await pullWebdav(db, {
-        listId, selection: selected, binding, inventory: second, projection,
-      });
-      if (!pulled.ok) {
-        const pending = (await listPendingWebdavBatches(db, listId)).length;
-        return {
-          imported: 0,
-          uploaded: 0,
-          pending,
-          skipped: projection.skipped.length,
-          failed: 1,
-          status: `failed: ${pulled.reason}`,
-        };
-      }
-      imported += pulled.imported;
-      skippedExtra += pulled.skippedExtra;
-      importCapReached = pulled.importCapReached;
-      if (importCapReached) statusReasons.push("import-cap");
-    }
-
-    const skipped = projection.skipped.length + skippedExtra;
-    if (!existing) {
       return {
         imported,
         uploaded: 0,
         pending: 0,
-        skipped,
+        skipped: projection.skipped.length,
         failed: 0,
         status: "ok",
       };
     }
 
-    const cursorValue = second.cursors?.[binding.device] ?? 0;
-    if (!Number.isSafeInteger(cursorValue) || cursorValue < 0) {
-      fail("invalid-inventory", "WebDAV inventory cursor is malformed.");
+    binding = existing;
+    listId = binding.listId;
+    if (binding.endpoint !== second.endpoint
+      || binding.vaultId !== second.vault.id
+      || !bytesEqual(binding.vaultHeader, second.vaultHeader)) {
+      fail("vault-changed", "WebDAV vault changed for the existing binding; refusing to write.");
     }
-    let cursor = cursorValue;
-    let freshCapacity = second.appendCapacity;
-    // A positive reader appendCapacity guarantees one maximum-size appended
-    // batch still fits the next strict read budget. Keep all fresh file bytes
-    // in this pass within that reserve so the next inventory cannot fail.
+    verifyObservedCursorsAndRegisters(binding.observed, second);
+    verifyObservedEligibility(binding.observed, second, projection);
+    if (selected.signal?.aborted) fail("aborted", "WebDAV sync was cancelled.");
+
+    const replayed = await replayAckedMerges(db, {
+      listId, selection: selected, inventory: second, projection,
+    });
+    if (!replayed.ok) {
+      const pending = (await listPendingWebdavBatches(db, listId)).length;
+      return {
+        imported: 0,
+        uploaded: 0,
+        pending,
+        skipped: projection.skipped.length,
+        failed: 1,
+        status: `failed: ${replayed.reason}`,
+      };
+    }
+    const pulled = await pullWebdav(db, {
+      listId, selection: selected, binding, inventory: second, projection,
+    });
+    if (!pulled.ok) {
+      const pending = (await listPendingWebdavBatches(db, listId)).length;
+      return {
+        imported: 0,
+        uploaded: 0,
+        pending,
+        skipped: projection.skipped.length,
+        failed: 1,
+        status: `failed: ${pulled.reason}`,
+      };
+    }
+    imported += pulled.imported;
+    skippedExtra += pulled.skippedExtra;
+    importCapReached = pulled.importCapReached;
+    if (importCapReached) statusReasons.push("import-cap");
+
+    const skipped = projection.skipped.length + skippedExtra;
+    let currentInventory = second;
+    let currentProjection = projection;
+    const readCursor = (inventory) => {
+      const value = inventory.cursors?.[binding.device] ?? 0;
+      if (!Number.isSafeInteger(value) || value < 0) {
+        fail("invalid-inventory", "WebDAV inventory cursor is malformed.");
+      }
+      return value;
+    };
+    let cursor = readCursor(currentInventory);
+    let freshCapacity = currentInventory.appendCapacity;
     let freshBytesRemaining = MAX_FRESH_BYTES_PER_PASS;
-    const storedNames = new Set(second.collections?.["lists/log"]?.names ?? []);
-    const sources = sourceIndex(second.sources ?? []);
-    const snapshot = await loadWebdavSnapshot(db, listId);
+    let storedNames = new Set(currentInventory.collections?.["lists/log"]?.names ?? []);
+    let sources = sourceIndex(currentInventory.sources ?? []);
+    let snapshot = await loadWebdavSnapshot(db, listId);
     if (!snapshot || !snapshot.binding || snapshot.binding.listId !== listId) {
       fail("binding-missing", "WebDAV binding disappeared during sync.");
     }
@@ -910,6 +1273,46 @@ export async function syncWebdavList(db, selection) {
       }
       const record = await getOldestPendingWebdavBatch(db, listId);
       if (!record) break;
+      if (record.seq > initialMaxSeq) {
+        stopReason = "newer-revision";
+        break;
+      }
+      if (uploaded > 0) {
+        // After an earlier remote write, re-read and verify a fresh stable
+        // inventory before deciding the next batch; never reuse old memberships.
+        try {
+          const fresh = await readStableInventory(selected);
+          const freshProjection = projectionFor(fresh, selected.listId);
+          const freshBinding = await loadWebdavBinding(db, listId);
+          if (!freshBinding || !checkBindingScope(freshBinding, selected, fresh)) {
+            failed += 1;
+            stopReason = "refused:binding-changed";
+            break;
+          }
+          verifyObservedCursorsAndRegisters(freshBinding.observed, fresh);
+          verifyObservedEligibility(freshBinding.observed, fresh, freshProjection);
+          await recordBindingObservation(db, listId, selected, fresh, freshProjection);
+          currentInventory = fresh;
+          currentProjection = freshProjection;
+          cursor = readCursor(currentInventory);
+          freshCapacity = currentInventory.appendCapacity;
+          freshBytesRemaining = MAX_FRESH_BYTES_PER_PASS;
+          storedNames = new Set(currentInventory.collections?.["lists/log"]?.names ?? []);
+          sources = sourceIndex(currentInventory.sources ?? []);
+          snapshot = await loadWebdavSnapshot(db, listId);
+          if (!snapshot || !snapshot.binding || snapshot.binding.listId !== listId) {
+            failed += 1;
+            stopReason = "refused:binding-missing";
+            break;
+          }
+        } catch (error) {
+          failed += 1;
+          stopReason = error?.code === "rollback"
+            ? "rollback"
+            : `failed:${error?.code ?? error?.name ?? "inventory"}`;
+          break;
+        }
+      }
       let parsed;
       try {
         parsed = parseOutboxBatch(record, listId);
@@ -919,7 +1322,7 @@ export async function syncWebdavList(db, selection) {
         break;
       }
       const currentBinding = await loadWebdavBinding(db, listId);
-      if (!currentBinding || !checkBindingScope(currentBinding, selected, second, record.device)) {
+      if (!currentBinding || !checkBindingScope(currentBinding, selected, currentInventory, record.device)) {
         failed += 1;
         stopReason = "refused:binding-changed";
         break;
@@ -929,8 +1332,8 @@ export async function syncWebdavList(db, selection) {
       const checked = await validateBatchForUpload({
         selection: selected,
         binding: currentBinding,
-        inventory: second,
-        projection,
+        inventory: currentInventory,
+        projection: currentProjection,
         snapshot,
         record,
         parsed,
@@ -970,16 +1373,20 @@ export async function syncWebdavList(db, selection) {
         }
         break;
       }
-      const acknowledged = await acknowledgeWebdavBatch(db, {
+      // One atomic transaction persists the exact receipt, the local merge and
+      // the observed baseline. A crash leaves either all of them or none.
+      const committed = await commitAckedBatch(db, {
         listId,
-        path: record.path,
-        device: record.device,
-        seq: record.seq,
+        selection: selected,
+        inventory: currentInventory,
+        projection: currentProjection,
+        record,
+        parsed,
         bytes,
       });
-      if (!acknowledged?.acknowledged) {
+      if (!committed.ok) {
         failed += 1;
-        stopReason = `ack-refused:${acknowledged?.reason ?? "unknown"}`;
+        stopReason = `ack-refused:${committed.reason ?? "unknown"}`;
         break;
       }
       uploaded += 1;
@@ -988,20 +1395,12 @@ export async function syncWebdavList(db, selection) {
         freshCapacity = Math.max(0, freshCapacity - 1);
         freshBytesRemaining = Math.max(0, freshBytesRemaining - record.bytes.byteLength);
       }
-      const merged = await applyAckMerge(db, {
-        listId, selection: selected, binding: currentBinding, inventory: second,
-        projection, record, parsed,
-      });
-      if (!merged.ok) {
-        failed += 1;
-        stopReason = `merge:${merged.reason}`;
-        break;
-      }
     }
 
     const pendingRows = await listPendingWebdavBatches(db, listId);
     const pending = pendingRows.length;
-    if (stopReason) statusReasons.push(stopReason);
+    if (stopReason === "newer-revision") statusReasons.push("newer-revision");
+    else if (stopReason) statusReasons.push(stopReason);
     else if (pending > 0 && attempts >= MAX_UPLOADS_PER_PASS) statusReasons.push("write-cap");
     else if (pending > 0) statusReasons.push("pending");
     return {

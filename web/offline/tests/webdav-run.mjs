@@ -146,6 +146,7 @@ async function startServer() {
             req.socket.destroy();
             return;
           }
+          if (hooks.beforePut) await hooks.beforePut({ rel, body });
           return send(201);
         }
         return send(405);
@@ -521,66 +522,386 @@ async function scenarioLostResponseRecovery(browser) {
 
 async function scenarioZeroCapacity(browser) {
   console.log("== zero fresh append capacity refuses new file, allows exact stored recovery");
+  const zeroLog = (seq) => Buffer.from(
+    `{"v":2,"device":"aaaaaaaaaaaa","seq":${seq},"count":0}\n`,
+  );
+  {
+    const server = await startServer();
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await setupPage(page, server.origin);
+    try {
+      const setup = await page.evaluate(async ({ endpoint, username, password, HOME_ID }) => {
+        const { run, openDb } = window.__run;
+        const db = await openDb("run-capacity-refuse");
+        const inspected = await run.inspectWebdavVault({ endpoint, username, password });
+        await run.syncWebdavList(db, {
+          endpoint, username, password, vaultId: inspected.vaultId, listId: HOME_ID,
+        });
+        const binding = (await window.__run.all(db, "webdavBindings"))[0];
+        const state = await window.__run.stateFor(db, binding.listId);
+        const record = await window.__run.editTask(db, state.targetTask.id, {
+          title: "Capacity boundary",
+        }, 0x01b000000000);
+        return { vaultId: inspected.vaultId, localListId: binding.listId, recordPath: record.path };
+      }, { endpoint: server.endpoint, username: USER, password: PASSWORD, HOME_ID: HOME });
+      for (let seq = 1; seq <= 509; seq += 1) {
+        server.files.set(`lists/log/aaaaaaaaaaaa-${String(seq).padStart(10, "0")}.jsonl`, zeroLog(seq));
+      }
+      const refused = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
+        const { run, openDb, stateFor, all, HOME } = window.__run;
+        const db = await openDb("run-capacity-refuse");
+        const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+        const state = await stateFor(db, localListId);
+        return { sync, pending: state.pending.length, acks: (await all(db, "webdavAcks")).length };
+      }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
+      assert.equal(refused.sync.uploaded, 0);
+      assert.equal(refused.sync.pending, 1);
+      assert.equal(refused.sync.failed, 1);
+      assert.equal(refused.sync.status, "refused:append-capacity");
+      assert.equal(refused.pending, 1);
+      assert.equal(refused.acks, 0);
+      assert.equal(server.files.has(setup.recordPath), false);
+      assert.equal(server.requests.filter((request) => request.method === "PUT").length, 0);
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  }
+  {
+    const server = await startServer();
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await setupPage(page, server.origin);
+    try {
+      const setup = await page.evaluate(async ({ endpoint, username, password, HOME_ID }) => {
+        const { run, openDb } = window.__run;
+        const db = await openDb("run-capacity-recover");
+        const inspected = await run.inspectWebdavVault({ endpoint, username, password });
+        await run.syncWebdavList(db, {
+          endpoint, username, password, vaultId: inspected.vaultId, listId: HOME_ID,
+        });
+        const binding = (await window.__run.all(db, "webdavBindings"))[0];
+        const state = await window.__run.stateFor(db, binding.listId);
+        const record = await window.__run.editTask(db, state.targetTask.id, {
+          title: "Capacity recovery",
+        }, 0x01b000000000);
+        return { vaultId: inspected.vaultId, localListId: binding.listId, recordPath: record.path, bytes: Array.from(record.bytes) };
+      }, { endpoint: server.endpoint, username: USER, password: PASSWORD, HOME_ID: HOME });
+      for (let seq = 1; seq <= 508; seq += 1) {
+        server.files.set(`lists/log/aaaaaaaaaaaa-${String(seq).padStart(10, "0")}.jsonl`, zeroLog(seq));
+      }
+      server.files.set(setup.recordPath, Buffer.from(setup.bytes));
+      const recovered = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
+        const { run, openDb, stateFor, all, HOME } = window.__run;
+        const db = await openDb("run-capacity-recover");
+        const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+        const state = await stateFor(db, localListId);
+        return { sync, pending: state.pending.length, acks: (await all(db, "webdavAcks")).length };
+      }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
+      assert.equal(recovered.sync.uploaded, 1);
+      assert.equal(recovered.sync.pending, 0);
+      assert.equal(recovered.sync.failed, 0);
+      assert.equal(recovered.sync.status, "ok");
+      assert.equal(recovered.pending, 0);
+      assert.equal(recovered.acks, 1);
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  }
+}
+
+async function scenarioRollback(browser) {
+  console.log("== older remote inventory rollback rejected without reverting local or pending state");
   const server = await startServer();
   const context = await browser.newContext();
   const page = await context.newPage();
   await setupPage(page, server.origin);
   try {
     const setup = await page.evaluate(async ({ endpoint, username, password, HOME_ID }) => {
-      const { run, openDb } = window.__run;
-      const db = await openDb("run-capacity");
+      const { run, openDb, stateFor, all } = window.__run;
+      const db = await openDb("run-rollback");
       const inspected = await run.inspectWebdavVault({ endpoint, username, password });
       await run.syncWebdavList(db, {
         endpoint, username, password, vaultId: inspected.vaultId, listId: HOME_ID,
       });
-      const binding = (await window.__run.all(db, "webdavBindings"))[0];
-      const state = await window.__run.stateFor(db, binding.listId);
-      const record = await window.__run.editTask(db, state.targetTask.id, {
-        title: "Capacity boundary",
-      }, 0x01b000000000);
-      return { vaultId: inspected.vaultId, localListId: binding.listId, recordPath: record.path, bytes: Array.from(record.bytes) };
+      const binding = (await all(db, "webdavBindings"))[0];
+      const state = await stateFor(db, binding.listId);
+      return { vaultId: inspected.vaultId, localListId: binding.listId, taskId: state.targetTask.id };
     }, { endpoint: server.endpoint, username: USER, password: PASSWORD, HOME_ID: HOME });
-    const zeroLog = (seq) => Buffer.from(
-      `{"v":2,"device":"aaaaaaaaaaaa","seq":${seq},"count":0}\n`,
-    );
-    for (let seq = 1; seq <= 509; seq += 1) {
-      server.files.set(`lists/log/aaaaaaaaaaaa-${String(seq).padStart(10, "0")}.jsonl`, zeroLog(seq));
-    }
-
-    const refused = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
-      const { run, openDb, stateFor, all, HOME } = window.__run;
-      const db = await openDb("run-capacity");
+    const remoteLog = `${JSON.stringify({ v: 2, device: "1472e9d06223", seq: 3, count: 1 })}\n`
+      + `${JSON.stringify({ k: "task", i: TARGET, f: "title", v: "Remote observed", t: "200000000000-0001-1472e9d06223" })}\n`;
+    server.files.set("lists/log/1472e9d06223-0000000003.jsonl", Buffer.from(remoteLog));
+    const pulled = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
+      const { run, openDb, stateFor, HOME } = window.__run;
+      const db = await openDb("run-rollback");
       const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
       const state = await stateFor(db, localListId);
-      return { sync, pending: state.pending.length, acks: (await all(db, "webdavAcks")).length };
+      return { sync, title: state.targetTask.title };
     }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
-    assert.equal(refused.sync.uploaded, 0);
-    assert.equal(refused.sync.pending, 1);
-    assert.equal(refused.sync.failed, 1);
-    assert.equal(refused.sync.status, "refused:append-capacity");
-    assert.equal(refused.pending, 1);
-    assert.equal(refused.acks, 0);
-    assert.equal(server.files.has(setup.recordPath), false);
+    assert.equal(pulled.sync.status, "ok");
+    assert.equal(pulled.title, "Remote observed");
+
+    const pending = await page.evaluate(async ({ taskId }) => {
+      const { openDb, editTask, all } = window.__run;
+      const db = await openDb("run-rollback");
+      const record = await editTask(db, taskId, { title: "Pending kept" }, 0x01b000000000);
+      const outbox = await all(db, "webdavOutbox");
+      return { path: record.path, outbox: outbox.length };
+    }, { taskId: setup.taskId });
+    assert.equal(pending.outbox, 1);
+
+    server.files.delete("lists/log/1472e9d06223-0000000003.jsonl");
+    const result = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
+      const { run, openDb, stateFor, all, HOME } = window.__run;
+      const db = await openDb("run-rollback");
+      let errorCode = null;
+      try {
+        await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+      } catch (error) {
+        errorCode = error.code || error.name;
+      }
+      const state = await stateFor(db, localListId);
+      return {
+        errorCode, title: state.targetTask.title, pending: state.pending.length,
+        acks: (await all(db, "webdavAcks")).length,
+      };
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
+    assert.equal(result.errorCode, "rollback");
+    assert.equal(result.title, "Pending kept");
+    assert.equal(result.pending, 1);
+    assert.equal(result.acks, 0);
     assert.equal(server.requests.filter((request) => request.method === "PUT").length, 0);
+  } finally {
+    await context.close();
+    await server.close();
+  }
+}
 
-    // Keep the log listing at its 511-name limit but replace the last zero log
-    // with the already stored exact batch slot: capacity stays zero and recovery
-    // must still be acknowledged after the conditional PUT + exact readback.
-    server.files.delete("lists/log/aaaaaaaaaaaa-0000000509.jsonl");
-    server.files.set(setup.recordPath, Buffer.from(setup.bytes));
-    const recovered = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
-      const { run, openDb, stateFor, all, HOME } = window.__run;
-      const db = await openDb("run-capacity");
+async function scenarioInactive(browser) {
+  console.log("== missing/moved/purged sidecars become inactive while local tasks/data remain");
+  const server = await startServer();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, server.origin);
+  try {
+    const setup = await page.evaluate(async ({ endpoint, username, password, HOME_ID }) => {
+      const { run, openDb, all } = window.__run;
+      const db = await openDb("run-inactive");
+      const inspected = await run.inspectWebdavVault({ endpoint, username, password });
+      await run.syncWebdavList(db, {
+        endpoint, username, password, vaultId: inspected.vaultId, listId: HOME_ID,
+      });
+      const binding = (await all(db, "webdavBindings"))[0];
+      const state = await window.__run.stateFor(db, binding.listId);
+      return {
+        vaultId: inspected.vaultId, localListId: binding.listId,
+        targetTaskId: state.targetTask.id, cleanTaskId: state.cleanTask.id,
+        targetTitle: state.targetTask.title, cleanTitle: state.cleanTask.title,
+        listId: binding.listId,
+      };
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, HOME_ID: HOME });
+    const remoteLog = `${JSON.stringify({ v: 2, device: "1472e9d06223", seq: 3, count: 2 })}\n`
+      + `${JSON.stringify({ k: "task", i: TARGET, f: "deleted", v: true, t: "200000000000-0001-1472e9d06223" })}\n`
+      + `${JSON.stringify({ k: "task", i: CLEAN, f: "list", v: "inbox", t: "200000000000-0002-1472e9d06223" })}\n`;
+    server.files.set("lists/log/1472e9d06223-0000000003.jsonl", Buffer.from(remoteLog));
+    const result = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId, targetTaskId, cleanTaskId }) => {
+      const { run, store, openDb, stateFor, all, HOME } = window.__run;
+      const db = await openDb("run-inactive");
       const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
       const state = await stateFor(db, localListId);
-      return { sync, pending: state.pending.length, acks: (await all(db, "webdavAcks")).length };
+      const errors = {};
+      const tryEdit = async (name, taskId, title) => {
+        try {
+          await window.__run.editTask(db, taskId, { title }, 0x01b000000000);
+          errors[name] = null;
+        } catch (error) { errors[name] = error.code || error.name; }
+      };
+      await tryEdit("target", targetTaskId, "Blocked target");
+      await tryEdit("clean", cleanTaskId, "Blocked clean");
+      return {
+        sync,
+        targetInactive: state.targetSidecar.inactive === true,
+        cleanInactive: state.cleanSidecar.inactive === true,
+        targetTask: state.targetTask,
+        cleanTask: state.cleanTask,
+        errors,
+        outbox: (await all(db, "webdavOutbox")).length,
+        pending: state.pending.length,
+      };
+    }, {
+      endpoint: server.endpoint, username: USER, password: PASSWORD,
+      vaultId: setup.vaultId, localListId: setup.localListId,
+      targetTaskId: setup.targetTaskId, cleanTaskId: setup.cleanTaskId,
+    });
+    assert.equal(result.sync.status, "ok");
+    assert.equal(result.targetInactive, true);
+    assert.equal(result.cleanInactive, true);
+    assert.equal(result.targetTask.id, setup.targetTaskId);
+    assert.equal(result.targetTask.title, setup.targetTitle);
+    assert.equal(result.cleanTask.id, setup.cleanTaskId);
+    assert.equal(result.cleanTask.title, setup.cleanTitle);
+    assert.deepEqual(result.errors, { target: "inactive-task", clean: "inactive-task" });
+    assert.equal(result.outbox, 0);
+    assert.equal(result.pending, 0);
+  } finally {
+    await context.close();
+    await server.close();
+  }
+}
+
+async function scenarioNewerRevision(browser) {
+  console.log("== revisions queued after pass start stay pending");
+  const server = await startServer();
+  const context = await browser.newContext();
+  const pageA = await context.newPage();
+  const pageB = await context.newPage();
+  await setupPage(pageA, server.origin);
+  await setupPage(pageB, server.origin);
+  try {
+    const setup = await pageA.evaluate(async ({ endpoint, username, password, HOME_ID }) => {
+      const { run, openDb, stateFor, all, editTask } = window.__run;
+      const db = await openDb("run-newer");
+      const inspected = await run.inspectWebdavVault({ endpoint, username, password });
+      await run.syncWebdavList(db, {
+        endpoint, username, password, vaultId: inspected.vaultId, listId: HOME_ID,
+      });
+      const binding = (await all(db, "webdavBindings"))[0];
+      const state = await stateFor(db, binding.listId);
+      const first = await editTask(db, state.targetTask.id, { title: "First revision" }, 0x01b000000000);
+      return {
+        vaultId: inspected.vaultId, localListId: binding.listId,
+        taskId: state.targetTask.id, firstPath: first.path,
+      };
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, HOME_ID: HOME });
+    let releasePut;
+    const putSeen = new Promise((resolve) => {
+      server.hooks.beforePut = async () => {
+        resolve();
+        await new Promise((done) => { releasePut = done; });
+      };
+    });
+    const syncPromise = pageA.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
+      const { run, openDb, stateFor, HOME } = window.__run;
+      const db = await openDb("run-newer");
+      const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+      const state = await stateFor(db, localListId);
+      return {
+        sync, pending: state.pending.length,
+        pendingSeq: state.pending.map((record) => record.seq),
+        title: state.targetTask.title,
+      };
     }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
-    assert.equal(recovered.sync.uploaded, 1);
-    assert.equal(recovered.sync.pending, 0);
-    assert.equal(recovered.sync.failed, 0);
-    assert.equal(recovered.sync.status, "ok");
-    assert.equal(recovered.pending, 0);
-    assert.equal(recovered.acks, 1);
+    await putSeen;
+    const second = await pageB.evaluate(async ({ taskId }) => {
+      const { openDb, editTask, store } = window.__run;
+      const db = await openDb("run-newer");
+      const record = await editTask(db, taskId, { title: "Second revision" }, 0x01b000000001);
+      const bindings = await window.__run.all(db, "webdavBindings");
+      const pending = await store.listPendingWebdavBatches(db, bindings[0].listId);
+      return { seq: record.seq, path: record.path, pending: pending.length };
+    }, { taskId: setup.taskId });
+    assert.equal(second.seq, 2);
+    assert.equal(second.pending, 2);
+    releasePut();
+    const firstResult = await syncPromise;
+    assert.equal(firstResult.sync.uploaded, 1);
+    assert.equal(firstResult.sync.pending, 1);
+    assert.equal(firstResult.sync.failed, 0);
+    assert.equal(firstResult.sync.status, "newer-revision");
+    assert.deepEqual(firstResult.pendingSeq, [2]);
+    assert.equal(firstResult.title, "Second revision");
+    assert.equal(server.files.has(setup.firstPath), true);
+    assert.equal(server.files.has(second.path), false);
+    assert.equal(server.requests.filter((request) => request.method === "PUT").length, 1);
+
+    server.hooks.beforePut = null;
+    const later = await pageA.evaluate(async ({ endpoint, username, password, vaultId, localListId }) => {
+      const { run, openDb, stateFor, all, HOME } = window.__run;
+      const db = await openDb("run-newer");
+      const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+      const state = await stateFor(db, localListId);
+      return { sync, pending: state.pending.length, title: state.targetTask.title, acks: (await all(db, "webdavAcks")).length };
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, vaultId: setup.vaultId, localListId: setup.localListId });
+    assert.equal(later.sync.uploaded, 1);
+    assert.equal(later.sync.pending, 0);
+    assert.equal(later.sync.status, "ok");
+    assert.equal(later.pending, 0);
+    assert.equal(later.title, "Second revision");
+    assert.equal(later.acks, 2);
+  } finally {
+    await context.close();
+    await server.close();
+  }
+}
+
+async function scenarioReplayAck(browser) {
+  console.log("== acknowledged-but-unapplied local merge is replayed exactly on restart");
+  const server = await startServer();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, server.origin);
+  try {
+    const setup = await page.evaluate(async ({ endpoint, username, password, HOME_ID }) => {
+      const { run, openDb, stateFor, all, editTask } = window.__run;
+      const db = await openDb("run-replay");
+      const inspected = await run.inspectWebdavVault({ endpoint, username, password });
+      await run.syncWebdavList(db, {
+        endpoint, username, password, vaultId: inspected.vaultId, listId: HOME_ID,
+      });
+      const binding = (await all(db, "webdavBindings"))[0];
+      const state = await stateFor(db, binding.listId);
+      const record = await editTask(db, state.targetTask.id, { title: "Stale local losing" }, 0x01b000000000);
+      return {
+        vaultId: inspected.vaultId, localListId: binding.listId, taskId: state.targetTask.id,
+        path: record.path, device: record.device, seq: record.seq, bytes: Array.from(record.bytes),
+      };
+    }, { endpoint: server.endpoint, username: USER, password: PASSWORD, HOME_ID: HOME });
+    const remoteLog = `${JSON.stringify({ v: 2, device: "1472e9d06223", seq: 3, count: 1 })}\n`
+      + `${JSON.stringify({ k: "task", i: TARGET, f: "title", v: "Remote winner after ack", t: "200000000000-0001-1472e9d06223" })}\n`;
+    server.files.set("lists/log/1472e9d06223-0000000003.jsonl", Buffer.from(remoteLog));
+    server.files.set(setup.path, Buffer.from(setup.bytes));
+    const result = await page.evaluate(async ({ endpoint, username, password, vaultId, localListId, taskId, path, device, seq, bytes }) => {
+      const { run, store, openDb, stateFor, all, HOME } = window.__run;
+      const db = await openDb("run-replay");
+      const ack = await store.acknowledgeWebdavBatch(db, {
+        listId: localListId, path, device, seq, bytes: new Uint8Array(bytes),
+      });
+      const bindingBefore = (await all(db, "webdavBindings"))[0];
+      const beforeTitle = (await all(db, "tasks")).find((task) => task.id === taskId).title;
+      const sync = await run.syncWebdavList(db, { endpoint, username, password, vaultId, listId: HOME });
+      const state = await stateFor(db, localListId);
+      const bindingAfter = (await all(db, "webdavBindings"))[0];
+      return {
+        ack, bindingMergedBefore: bindingBefore.mergedSeq ?? null,
+        bindingMergedAfter: bindingAfter.mergedSeq,
+        beforeTitle, sync,
+        title: state.targetTask.title,
+        sidecarTitle: state.targetSidecar.remoteTask.title,
+        sidecarStamp: state.targetSidecar.remoteTask.registers.title.stamp,
+        pending: state.pending.length,
+        acks: (await all(db, "webdavAcks")).length,
+      };
+    }, {
+      endpoint: server.endpoint, username: USER, password: PASSWORD,
+      vaultId: setup.vaultId, localListId: setup.localListId, taskId: setup.taskId,
+      path: setup.path, device: setup.device, seq: setup.seq, bytes: setup.bytes,
+    });
+    assert.equal(result.ack.acknowledged, true);
+    assert.equal(result.bindingMergedBefore, null);
+    assert.equal(result.beforeTitle, "Stale local losing");
+    assert.equal(result.sync.uploaded, 0);
+    assert.equal(result.sync.pending, 0);
+    assert.equal(result.sync.failed, 0);
+    assert.equal(result.sync.status, "ok");
+    assert.equal(result.title, "Remote winner after ack");
+    assert.equal(result.sidecarTitle, "Remote winner after ack");
+    assert.equal(result.sidecarStamp, "200000000000-0001-1472e9d06223");
+    assert.equal(result.bindingMergedAfter, 1);
+    assert.equal(result.pending, 0);
+    assert.equal(result.acks, 1);
+    assert.equal(server.requests.filter((request) => request.method === "PUT").length, 0);
   } finally {
     await context.close();
     await server.close();
@@ -598,6 +919,10 @@ async function main() {
     await scenarioPullAndCrdt(browser);
     await scenarioLostResponseRecovery(browser);
     await scenarioZeroCapacity(browser);
+    await scenarioRollback(browser);
+    await scenarioInactive(browser);
+    await scenarioNewerRevision(browser);
+    await scenarioReplayAck(browser);
     assert.deepEqual(pageErrors, []);
     console.log("ALL WEBDAV RUN CHECKS PASSED");
   } finally {
