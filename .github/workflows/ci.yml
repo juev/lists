@@ -273,6 +273,8 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          # Build the CI-only dependency layer; the default last stage stays stock (#522).
+          target: runtime-cargo-cache
           push: false
           load: true
           tags: lists:ci
