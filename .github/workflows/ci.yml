@@ -321,15 +321,17 @@ jobs:
       - name: Verify the rebuilt binary contains the trial marker
         if: inputs.docker_trial == 'stock' || inputs.docker_trial == 'candidate'
         run: |
+          id=$(docker create lists:ci)
+          trap 'docker rm "$id" >/dev/null' EXIT
+          docker cp "$id:/lists-web" "$RUNNER_TEMP/lists-web-trial"
           for marker in LISTS_CI_CORE_REBUILT_522 LISTS_CI_WEB_REBUILT_522; do
-            if ! grep -Fq "$marker" core/src/store.rs web/src/index.html; then continue; fi
-            id=$(docker create lists:ci)
-            trap 'docker rm "$id" >/dev/null' EXIT
-            docker cp "$id:/lists-web" "$RUNNER_TEMP/lists-web-trial"
-            grep -aFq "$marker" "$RUNNER_TEMP/lists-web-trial"
-            echo "Verified $marker in the rebuilt image"
-            docker rm "$id" >/dev/null
-            trap - EXIT
+            if grep -Fq "$marker" core/src/store.rs web/src/index.html; then
+              grep -aFq "$marker" "$RUNNER_TEMP/lists-web-trial"
+              echo "Verified $marker in the rebuilt image"
+            elif grep -aFq "$marker" "$RUNNER_TEMP/lists-web-trial"; then
+              echo "Stale marker $marker in the rebuilt image" >&2
+              exit 1
+            fi
           done
       # Trivy reads the Dockerfile; it finds no packages in the image, whose only program is a
       # static binary: the dependencies of that binary are checked by cargo-deny in the core job.
