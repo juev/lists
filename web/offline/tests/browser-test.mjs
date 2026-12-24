@@ -713,7 +713,7 @@ const DB_STORES = [
   "lists", "tasks", "filters", "settings", "imports", "order",
   "caldavBindings", "caldavTasks", "webdavBindings", "webdavTasks", "webdavOutbox", "webdavAcks",
 ];
-const EXPECTED_STORES = [...DB_STORES].sort();
+const EXPECTED_STORES = [...DB_STORES, "webdavAttachments"].sort();
 const TASK_FIELDS = [
   "attachments", "done", "due", "id", "list", "notes", "parent", "priority",
   "project", "remind", "repeat", "start", "tags", "title", "wontDo",
