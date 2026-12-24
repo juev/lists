@@ -1142,6 +1142,7 @@ impl Store {
     /// Opens (creating if needed) the database in `dir`.
     #[uniffi::constructor]
     pub fn open(dir: String) -> Result<Arc<Store>> {
+        eprintln!("LISTS_CI_CORE_REBUILT_522");
         let dir = PathBuf::from(dir);
         // R142: the data folder and the content in it are for this user alone.
         make_private_dir(&dir)?;
