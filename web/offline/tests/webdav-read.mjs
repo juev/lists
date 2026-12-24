@@ -234,6 +234,91 @@ function plainSnapshot(lists, version) {
   if (version === 1) assert.notEqual(after, before);
   fs.writeFileSync(snapPath(lists), after, "utf8");
 }
+const SNAP_DEVICE = "1472e9d06223";
+const COVER_DEVICE = "abcdefabcdef";
+function writeLog(lists, device, seq, changes) {
+  const lines = [JSON.stringify({ v: 2, device, seq, count: changes.length })];
+  for (const change of changes) lines.push(typeof change === "string" ? change : JSON.stringify(change));
+  fs.writeFileSync(path.join(lists, "log", `${device}-${String(seq).padStart(10, "0")}.jsonl`), `${lines.join("\n")}\n`);
+}
+function snapshotChange(lists, match) {
+  const lines = snapshotText(lists).split("\n").slice(1).filter(Boolean).map((line) => JSON.parse(line));
+  const found = lines.find(match);
+  assert.ok(found, "snapshot change not found");
+  return found;
+}
+function addCoveredLogs(lists, { coveredSeq, logs }) {
+  rewriteSnapshot(lists, (text) => {
+    const lines = text.split("\n");
+    const header = JSON.parse(lines[0]);
+    header.covers = { ...(header.covers ?? {}), [COVER_DEVICE]: coveredSeq };
+    lines[0] = JSON.stringify(header);
+    return lines.join("\n");
+  }, true);
+  for (const log of logs) writeLog(lists, COVER_DEVICE, log.seq, log.changes);
+}
+function addSyntheticLogs(lists, count) {
+  for (let index = 0; index < count; index += 1) {
+    const device = `a${index.toString(16).padStart(11, "0")}`;
+    writeLog(lists, device, 1, []);
+  }
+}
+function sequenceZeroSnapshot(lists) {
+  const snapLines = snapshotText(lists).split("\n").filter(Boolean);
+  const tailFile = tailPath(lists);
+  const tailLines = fs.readFileSync(tailFile, "utf8").split("\n").filter(Boolean);
+  const registers = new Map();
+  const add = (line) => {
+    const change = JSON.parse(line);
+    const key = `${change.k}\0${change.i}\0${change.f}`;
+    const previous = registers.get(key);
+    if (!previous || change.t > previous.t) registers.set(key, change);
+  };
+  for (const line of snapLines.slice(1)) add(line);
+  for (const line of tailLines.slice(1)) add(line);
+  assert.equal(registers.size, 159);
+  const header = { v: 2, device: SNAP_DEVICE, seq: 0, count: registers.size, covers: { [SNAP_DEVICE]: 0 } };
+  const changes = [...registers.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, change]) => change);
+  const text = `${[JSON.stringify(header), ...changes.map((change) => JSON.stringify(change))].join("\n")}\n`;
+  fs.rmSync(snapPath(lists));
+  fs.rmSync(path.join(lists, "log", `${SNAP_DEVICE}-0000000001.snap`));
+  fs.rmSync(tailFile);
+  fs.writeFileSync(path.join(lists, "snap", `${SNAP_DEVICE}-0000000000.jsonl`), zlib.gzipSync(Buffer.from(text, "utf8")));
+  fs.writeFileSync(path.join(lists, "log", `${SNAP_DEVICE}-0000000000.snap`), "");
+}
+function renameSnapshot(lists, seq, { keepOld = false, writeMarker = true } = {}) {
+  const before = snapshotText(lists);
+  const lines = before.split("\n");
+  const header = JSON.parse(lines[0]);
+  assert.equal(header.device, SNAP_DEVICE);
+  header.seq = seq;
+  header.covers = { ...(header.covers ?? {}), [SNAP_DEVICE]: seq };
+  lines[0] = JSON.stringify(header);
+  const nextPath = path.join(lists, "snap", `${SNAP_DEVICE}-${String(seq).padStart(10, "0")}.jsonl`);
+  fs.writeFileSync(nextPath, zlib.gzipSync(Buffer.from(lines.join("\n"), "utf8")));
+  if (!keepOld) {
+    fs.rmSync(snapPath(lists));
+    fs.rmSync(path.join(lists, "log", `${SNAP_DEVICE}-0000000001.snap`));
+  }
+  if (writeMarker) fs.writeFileSync(path.join(lists, "log", `${SNAP_DEVICE}-${String(seq).padStart(10, "0")}.snap`), "");
+}
+function makeDivergentStamp(lists) {
+  const snapLines = snapshotText(lists).split("\n").filter(Boolean);
+  const old = new Map();
+  for (const line of snapLines.slice(1)) {
+    const change = JSON.parse(line);
+    old.set(`${change.k}\0${change.i}\0${change.f}`, change);
+  }
+  const tailFile = tailPath(lists);
+  const lines = fs.readFileSync(tailFile, "utf8").split("\n");
+  const change = JSON.parse(lines[1]);
+  const previous = old.get(`${change.k}\0${change.i}\0${change.f}`);
+  assert.ok(previous, "tail change must update a snapshot register");
+  change.t = previous.t;
+  change.v = { title: "Divergent value at the same stamp" }[change.f] ?? "Divergent value at the same stamp";
+  lines[1] = JSON.stringify(change);
+  fs.writeFileSync(tailFile, lines.join("\n"));
+}
 function startListingFixture({ root, origin, overrides }) {
   const requests = [];
   const davXml = (body) => `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${body}</D:multistatus>`;
@@ -285,13 +370,35 @@ function startListingFixture({ root, origin, overrides }) {
   });
   return listen(server).then((port) => ({ server, origin: `http://localhost:${port}`, requests }));
 }
+function startSlowVaultFixture({ origin }) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url || "/", "http://localhost").pathname;
+    requests.push({ method: req.method, path: pathname });
+    const cors = {
+      "Access-Control-Allow-Origin": origin, Vary: "Origin", "Access-Control-Expose-Headers": "DAV, ETag",
+    };
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        ...cors, "Access-Control-Allow-Methods": "GET, PROPFIND, OPTIONS",
+        "Access-Control-Allow-Headers": "Depth, Content-Type, Authorization",
+      }).end();
+      return;
+    }
+    if (req.method === "GET" && pathname === "/slow/lists/vault.json") {
+      res.writeHead(200, { ...cors, "Content-Type": "application/json", "Content-Length": "4096" });
+      res.write('{"format":2,');
+      const timer = setTimeout(() => { try { res.end('"vault":"slow"}'); } catch { /* closed */ } }, 5000);
+      req.on("close", () => clearTimeout(timer));
+      return;
+    }
+    res.writeHead(404, cors).end();
+  });
+  return listen(server).then((port) => ({ server, origin: `http://localhost:${port}`, requests }));
+}
 
-function assertPositiveAgainstOracle(result, oracleRows) {
+function assertRegistersAgainstOracle(result, oracleRows) {
   assert.deepEqual(result.vault, { format: 2, id: "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4", root: "lists" });
-  assert.deepEqual(result.applied, [
-    { kind: "snapshot", device: "1472e9d06223", seq: 1, changes: 148, root: "lists" },
-    { kind: "log", device: "1472e9d06223", seq: 2, changes: 15, root: "lists" },
-  ]);
   assert.equal(oracleRows.length, 159);
   assert.equal(result.registers.length, 159);
   const registers = new Map(result.registers.map((row) => [`${row.kind}\0${row.id}\0${row.field}`, row]));
@@ -301,6 +408,14 @@ function assertPositiveAgainstOracle(result, oracleRows) {
     assert.deepEqual(reg.value, value);
     assert.equal(reg.stamp, stamp);
   }
+  return registers;
+}
+function assertPositiveAgainstOracle(result, oracleRows) {
+  assert.deepEqual(result.applied, [
+    { kind: "snapshot", device: "1472e9d06223", seq: 1, changes: 148, root: "lists" },
+    { kind: "log", device: "1472e9d06223", seq: 2, changes: 15, root: "lists" },
+  ]);
+  const registers = assertRegistersAgainstOracle(result, oracleRows);
   const value = (kind, id, field) => registers.get(`${kind}\0${id}\0${field}`)?.value;
   assert.equal(value("task", "01a2a4ce-fe9d-75ab-998b-984baf5a2764", "title"), "Call electrician about outlets");
   assert.equal(value("task", "01a2a4ce-fea2-7074-9be3-fd28492c6756", "tag:urgent"), true);
@@ -384,6 +499,57 @@ async function main() {
       lines[1] = JSON.stringify(change);
       fs.writeFileSync(file, lines.join("\n"));
     });
+    prepareScenario(scenarios, "sequence-zero", sequenceZeroSnapshot);
+    prepareScenario(scenarios, "covered-log", (lists) => {
+      const change = snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "due");
+      addCoveredLogs(lists, { coveredSeq: 1, logs: [{ seq: 1, changes: [change] }] });
+    });
+    prepareScenario(scenarios, "covered-log-older", (lists) => {
+      const change = { ...snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "due"),
+      v: "1999-01-01", t: "000000000001-0000-abcdefabcdef" };
+      addCoveredLogs(lists, { coveredSeq: 1, logs: [{ seq: 1, changes: [change] }] });
+    });
+    prepareScenario(scenarios, "covered-log-newer", (lists) => {
+      const change = { k: "task", i: "01a2a4ce-fe9d-75ab-998b-984baf5a2764", f: "deleted",
+        v: true, t: "ffffffffffff-0000-abcdefabcdef" };
+      addCoveredLogs(lists, { coveredSeq: 1, logs: [{ seq: 1, changes: [change] }] });
+    });
+    prepareScenario(scenarios, "covered-log-gap", (lists) => {
+      const first = snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "due");
+      const second = snapshotChange(lists, (row) => row.k === "task"
+        && row.i === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.f === "list");
+      addCoveredLogs(lists, {
+        coveredSeq: 2,
+        logs: [
+          { seq: 1, changes: [first] },
+          { seq: 2, changes: [second] },
+          { seq: 4, changes: [] },
+        ],
+      });
+    });
+    prepareScenario(scenarios, "capacity-one", (lists) => addSyntheticLogs(lists, 508));
+    prepareScenario(scenarios, "capacity-full", (lists) => addSyntheticLogs(lists, 509));
+    prepareScenario(scenarios, "vault-whitespace", (lists) => {
+      fs.writeFileSync(path.join(lists, "vault.json"),
+        '\n  { "vault": "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4",\n    "format": 2 }\n\n');
+    });
+    prepareScenario(scenarios, "divergent-stamp", makeDivergentStamp);
+    prepareScenario(scenarios, "missing-log", (lists) => fs.rmSync(path.join(lists, "log"), { recursive: true }));
+    prepareScenario(scenarios, "cross-log-snap", (lists) => renameSnapshot(lists, 2));
+    prepareScenario(scenarios, "marker-missing-snapshot", (lists) => {
+      fs.rmSync(path.join(lists, "log", `${SNAP_DEVICE}-0000000001.snap`));
+      fs.writeFileSync(path.join(lists, "log", `${SNAP_DEVICE}-0000000003.snap`), "");
+    });
+    prepareScenario(scenarios, "multiple-snapshots", (lists) => {
+      fs.rmSync(tailPath(lists));
+      renameSnapshot(lists, 2, { keepOld: true, writeMarker: false });
+    });
+    prepareScenario(scenarios, "unexpected-log-entry", (lists) => {
+      fs.writeFileSync(path.join(lists, "log", "README.txt"), "not a journal file\n");
+    });
     const scenarioTrees = Object.fromEntries(fs.readdirSync(scenarios).map((name) => [name, hashTree(path.join(scenarios, name))]));
 
     const requestLog = path.join(tempDir, "requests.jsonl");
@@ -402,22 +568,33 @@ async function main() {
     await page.evaluate(async () => {
       const mod = await import("/offline/webdav-read.mjs");
       window.__readWebdav = mod.readWebdavVault;
+      window.__readWebdavInventory = mod.readWebdavInventory;
     });
-    const callEndpoint = async (endpoint, credentials) => page.evaluate(async ({ endpoint, username, password }) => {
+    const callEndpoint = async (endpoint, credentials, strict = false) => page.evaluate(async ({ endpoint, username, password, strict }) => {
       try {
-        const result = await window.__readWebdav({ endpoint, username, password });
-        return {
-          ok: true,
-          result: {
-            endpoint: result.endpoint, vault: result.vault, applied: result.applied, cursors: result.cursors,
-            registers: [...result.registers.values()],
-          },
+        const fn = strict ? window.__readWebdavInventory : window.__readWebdav;
+        if (typeof fn !== "function") throw Object.assign(new Error("strict API missing"), { code: "missing-strict-api" });
+        const result = await fn({ endpoint, username, password });
+        const out = {
+          endpoint: result.endpoint, vault: result.vault, applied: result.applied, cursors: result.cursors,
+          registers: [...result.registers.values()],
         };
+        if (result.strict !== undefined) out.strict = result.strict;
+        if (result.complete !== undefined) out.complete = result.complete;
+        if (result.appendCapacity !== undefined) out.appendCapacity = result.appendCapacity;
+        if (result.collections !== undefined) out.collections = result.collections;
+        if (result.sources !== undefined) out.sources = result.sources;
+        if (result.identity !== undefined) out.identity = result.identity;
+        if (result.vaultHeader !== undefined) {
+          out.vaultHeader = Array.from(result.vaultHeader);
+          out.vaultHeaderUint8 = result.vaultHeader instanceof Uint8Array;
+        }
+        return { ok: true, result: out };
       } catch (error) {
         return { ok: false, error: { name: error?.name, code: error?.code, message: error?.message } };
       }
-    }, { endpoint, ...(credentials ?? {}) });
-    const call = (name, credentials) => callEndpoint(`${dav.origin}/${name}/`, credentials);
+    }, { endpoint, ...(credentials ?? {}), strict });
+    const call = (name, credentials, strict = false) => callEndpoint(`${dav.origin}/${name}/`, credentials, strict);
 
     const positive = await call("positive", { username: "probe", password: "dummy-secret-521" });
     assert.equal(positive.ok, true, JSON.stringify(positive.error));
@@ -466,6 +643,177 @@ async function main() {
     assert.equal(stringCount.result.registers.find((row) =>
       row.kind === "task" && row.id === "01a2a4ce-fe9d-75ab-998b-984baf5a2764" && row.field === "title").value,
       'Look "count":14,"count":15 ok');
+
+    const credentials = { username: "probe", password: "dummy-secret-521" };
+    const sourceIdentity = (kind, relative, extra = {}) => {
+      const bytes = fs.readFileSync(path.join(FIXTURE, "vault", relative));
+      return { kind, root: "lists", name: path.basename(relative), ...extra, size: bytes.length, sha256: sha256(bytes) };
+    };
+    const strictBefore = dav.requests().length;
+    const strictPositive = await call("positive", credentials, true);
+    assert.equal(strictPositive.ok, true, JSON.stringify(strictPositive.error));
+    assert.equal(strictPositive.result.strict, true);
+    assert.equal(strictPositive.result.complete, true);
+    assert.equal(strictPositive.result.appendCapacity, 509);
+    assertPositiveAgainstOracle(strictPositive.result, oracleRows);
+    assert.deepEqual(strictPositive.result.cursors, { [SNAP_DEVICE]: 2 });
+    assert.deepEqual(strictPositive.result.sources, [
+      sourceIdentity("vault", "lists/vault.json"),
+      sourceIdentity("snapshot", `lists/snap/${SNAP_DEVICE}-0000000001.jsonl`, { device: SNAP_DEVICE, seq: 1 }),
+      sourceIdentity("log", `lists/log/${SNAP_DEVICE}-0000000002.jsonl`, { device: SNAP_DEVICE, seq: 2 }),
+    ]);
+    assert.deepEqual(strictPositive.result.collections, {
+      "lists/log": { present: true, status: 207, names: [`${SNAP_DEVICE}-0000000001.snap`, `${SNAP_DEVICE}-0000000002.jsonl`] },
+      "lists/snap": { present: true, status: 207, names: [`${SNAP_DEVICE}-0000000001.jsonl`] },
+      "lists/v1/log": { present: false, status: 404, names: [] },
+      "lists/v1/snap": { present: false, status: 404, names: [] },
+    });
+    assert.match(strictPositive.result.identity, /^[0-9a-f]{64}$/);
+    assert.equal(strictPositive.result.vaultHeaderUint8, true, "strict result must expose vaultHeader as Uint8Array");
+    assert.deepEqual(strictPositive.result.vaultHeader,
+      [...fs.readFileSync(path.join(ORIGINAL_VAULT, "lists", "vault.json"))],
+      "vaultHeader must be the exact acquired bytes");
+    const strictRequests = dav.requests().slice(strictBefore).filter((item) => item.method !== "OPTIONS");
+    assert.deepEqual(strictRequests.filter((item) => item.method === "GET").map((item) => item.path), [
+      "/positive/lists/vault.json",
+      `/positive/lists/snap/${SNAP_DEVICE}-0000000001.jsonl`,
+      `/positive/lists/log/${SNAP_DEVICE}-0000000002.jsonl`,
+    ]);
+    assert.deepEqual(strictRequests.filter((item) => item.method === "PROPFIND").map((item) => item.path), [
+      "/positive/lists/log/", "/positive/lists/snap/", "/positive/lists/v1/log/", "/positive/lists/v1/snap/",
+    ]);
+    const strictRepeat = await call("positive", credentials, true);
+    assert.equal(strictRepeat.ok, true, JSON.stringify(strictRepeat.error));
+    assert.equal(strictRepeat.result.identity, strictPositive.result.identity, "stable inventory identity must repeat");
+    assert.deepEqual(strictRepeat.result.registers, strictPositive.result.registers);
+    const strictPlain = await call("plain-v1-snapshot", credentials, true);
+    assert.equal(strictPlain.ok, true, JSON.stringify(strictPlain.error));
+    assertPositiveAgainstOracle(strictPlain.result, oracleRows);
+
+    const seqZeroPreview = await call("sequence-zero", credentials);
+    assert.equal(seqZeroPreview.ok, true, `sequence-zero preview: ${JSON.stringify(seqZeroPreview.error)}`);
+    assertRegistersAgainstOracle(seqZeroPreview.result, oracleRows);
+    assert.deepEqual(seqZeroPreview.result.applied, [
+      { kind: "snapshot", device: SNAP_DEVICE, seq: 0, changes: 159, root: "lists" },
+    ]);
+    assert.deepEqual(seqZeroPreview.result.cursors, { [SNAP_DEVICE]: 0 });
+    const seqZeroStrict = await call("sequence-zero", credentials, true);
+    assert.equal(seqZeroStrict.ok, true, `sequence-zero strict: ${JSON.stringify(seqZeroStrict.error)}`);
+    assert.equal(seqZeroStrict.result.strict, true);
+    assert.equal(seqZeroStrict.result.appendCapacity, 510);
+    assertRegistersAgainstOracle(seqZeroStrict.result, oracleRows);
+    assert.deepEqual(seqZeroStrict.result.applied, [
+      { kind: "snapshot", device: SNAP_DEVICE, seq: 0, changes: 159, root: "lists" },
+    ]);
+    assert.deepEqual(seqZeroStrict.result.cursors, { [SNAP_DEVICE]: 0 });
+    assert.deepEqual(seqZeroStrict.result.sources, [
+      sourceIdentity("vault", "lists/vault.json"),
+      {
+        kind: "snapshot", root: "lists", name: `${SNAP_DEVICE}-0000000000.jsonl`,
+        device: SNAP_DEVICE, seq: 0,
+        size: fs.statSync(path.join(scenarios, "sequence-zero", "lists", "snap", `${SNAP_DEVICE}-0000000000.jsonl`)).size,
+        sha256: sha256(fs.readFileSync(path.join(scenarios, "sequence-zero", "lists", "snap", `${SNAP_DEVICE}-0000000000.jsonl`))),
+      },
+    ]);
+    assert.deepEqual(seqZeroStrict.result.collections["lists/log"].names, [`${SNAP_DEVICE}-0000000000.snap`]);
+    assert.deepEqual(seqZeroStrict.result.collections["lists/snap"].names, [`${SNAP_DEVICE}-0000000000.jsonl`]);
+    assert.match(seqZeroStrict.result.identity, /^[0-9a-f]{64}$/);
+
+    const scenarioSource = (scenario, kind, relative, extra = {}) => {
+      const file = path.join(scenarios, scenario, relative);
+      const bytes = fs.readFileSync(file);
+      return { kind, root: "lists", name: path.basename(relative), ...extra, size: bytes.length, sha256: sha256(bytes) };
+    };
+    const coveredName = `${COVER_DEVICE}-0000000001.jsonl`;
+    const coveredStrict = await call("covered-log", credentials, true);
+    assert.equal(coveredStrict.ok, true, `covered-log strict: ${JSON.stringify(coveredStrict.error)}`);
+    assert.equal(coveredStrict.result.complete, true);
+    assertPositiveAgainstOracle(coveredStrict.result, oracleRows);
+    assert.deepEqual(coveredStrict.result.applied, [
+      { kind: "snapshot", device: SNAP_DEVICE, seq: 1, changes: 148, root: "lists" },
+      { kind: "log", device: SNAP_DEVICE, seq: 2, changes: 15, root: "lists" },
+    ]);
+    assert.deepEqual(coveredStrict.result.sources[2],
+      scenarioSource("covered-log", "log", `lists/log/${coveredName}`, { device: COVER_DEVICE, seq: 1 }));
+    assert.equal(coveredStrict.result.sources.length, 4);
+    assert.notEqual(coveredStrict.result.identity, strictPositive.result.identity,
+      "covered log bytes must be part of inventory identity");
+    const coveredOldStrict = await call("covered-log-older", credentials, true);
+    assert.equal(coveredOldStrict.ok, true, `covered-log-older strict: ${JSON.stringify(coveredOldStrict.error)}`);
+    assertPositiveAgainstOracle(coveredOldStrict.result, oracleRows);
+    assert.equal(coveredOldStrict.result.appendCapacity, 508);
+    assert.notEqual(coveredOldStrict.result.identity, coveredStrict.result.identity,
+      "older idempotent covered log bytes must still change inventory identity");
+    const coveredNewer = await call("covered-log-newer", credentials, true);
+    assert.equal(coveredNewer.ok, false, "newer covered log change must fail closed");
+    assert.equal(coveredNewer.error.code, "covered-log-conflict", JSON.stringify(coveredNewer.error));
+    const coveredGap = await call("covered-log-gap", credentials, true);
+    assert.equal(coveredGap.ok, false, "covered logs must not mask a later missing log");
+    assert.equal(coveredGap.error.code, "gap", JSON.stringify(coveredGap.error));
+    const capacityOne = await call("capacity-one", credentials, true);
+    assert.equal(capacityOne.ok, true, `capacity-one strict: ${JSON.stringify(capacityOne.error)}`);
+    assert.equal(capacityOne.result.appendCapacity, 1);
+    assertRegistersAgainstOracle(capacityOne.result, oracleRows);
+    const capacityFull = await call("capacity-full", credentials, true);
+    assert.equal(capacityFull.ok, true, `capacity-full strict: ${JSON.stringify(capacityFull.error)}`);
+    assert.equal(capacityFull.result.appendCapacity, 0);
+    assertRegistersAgainstOracle(capacityFull.result, oracleRows);
+    const capacityFullPreview = await call("capacity-full", credentials);
+    assert.equal(capacityFullPreview.ok, true, `capacity-full preview: ${JSON.stringify(capacityFullPreview.error)}`);
+    assertRegistersAgainstOracle(capacityFullPreview.result, oracleRows);
+
+    const whitespace = await call("vault-whitespace", credentials, true);
+    assert.equal(whitespace.ok, true, JSON.stringify(whitespace.error));
+    assertPositiveAgainstOracle(whitespace.result, oracleRows);
+    const whitespaceBytes = fs.readFileSync(path.join(scenarios, "vault-whitespace", "lists", "vault.json"));
+    assert.equal(whitespace.result.vaultHeaderUint8, true);
+    assert.deepEqual(whitespace.result.vaultHeader, [...whitespaceBytes], "exact whitespace in vault.json must be preserved");
+    assert.notDeepEqual(whitespace.result.vaultHeader,
+      [...Buffer.from(JSON.stringify({ format: 2, vault: "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4" }))],
+      "vaultHeader must not be a reserialization");
+    assert.match(whitespace.result.identity, /^[0-9a-f]{64}$/);
+    assert.notEqual(whitespace.result.identity, strictPositive.result.identity,
+      "changed vault header bytes must change inventory identity");
+
+    const preAbortBefore = dav.requests().length;
+    const preAborted = await page.evaluate(async ({ endpoint, username, password }) => {
+      const mod = await import("/offline/webdav-read.mjs");
+      const controller = new AbortController();
+      controller.abort();
+      try {
+        await mod.readWebdavInventory({ endpoint, username, password, signal: controller.signal });
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, code: error?.code, message: error?.message };
+      }
+    }, { endpoint: `${dav.origin}/positive/`, ...credentials });
+    assert.equal(preAborted.ok, false);
+    assert.equal(preAborted.code, "aborted", JSON.stringify(preAborted));
+    assert.equal(dav.requests().length, preAbortBefore, "pre-aborted inventory must not send requests");
+    const slow = await startSlowVaultFixture({ origin: app.origin });
+    try {
+      const midAborted = await page.evaluate(async ({ endpoint, username, password }) => {
+        const mod = await import("/offline/webdav-read.mjs");
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 60);
+        try {
+          await mod.readWebdavInventory({ endpoint, username, password, signal: controller.signal });
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, code: error?.code, message: error?.message };
+        } finally {
+          clearTimeout(timer);
+        }
+      }, { endpoint: `${slow.origin}/slow/`, ...credentials });
+      assert.equal(midAborted.ok, false);
+      assert.equal(midAborted.code, "aborted", JSON.stringify(midAborted));
+      assert.ok(slow.requests.some((item) => item.method === "GET" && item.path === "/slow/lists/vault.json"),
+        "mid-stream cancellation must reach the vault fetch");
+    } finally {
+      slow.server.closeAllConnections?.();
+      await new Promise((resolve) => slow.server.close(resolve));
+    }
+
     const listingControls = [
       {
         name: "listing-empty-resourcetype",
@@ -509,6 +857,80 @@ async function main() {
         await new Promise((resolve) => fixture.server.close(resolve));
       }
     }
+    const strictCollection = (prefix, body) => '<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">'
+      + `<D:response><D:href>${prefix}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>`
+      + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+      + `${body}</D:multistatus>`;
+    const strictPropstat = (props, withStatus = true) => `<D:propstat><D:prop>${props}</D:prop>`
+      + `${withStatus ? "<D:status>HTTP/1.1 200 OK</D:status>" : ""}</D:propstat>`;
+    const strictChild = (inner, href = `/fixture/lists/log/${SNAP_DEVICE}-0000000002.jsonl`) =>
+      `<D:response><D:href>${href}</D:href>${inner}</D:response>`;
+    const strictListingControls = [
+      {
+        name: "incomplete-child-propstat-status",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild(strictPropstat("<D:resourcetype/>", false))),
+      },
+      {
+        name: "incomplete-child-propstat-prop",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild("<D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")),
+      },
+      {
+        name: "incomplete-child-propstat-array",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild("")),
+      },
+      {
+        name: "child-response-status-404",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild("<D:status>HTTP/1.1 404 Not Found</D:status>")),
+      },
+      {
+        name: "child-resourcetype-missing",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild(strictPropstat(""))),
+      },
+      {
+        name: "child-extra-collection",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild(strictPropstat("<D:resourcetype><D:collection/></D:resourcetype>"))),
+      },
+      {
+        name: "duplicate-child-response",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild(strictPropstat("<D:resourcetype/>"))
+          + strictChild(strictPropstat("<D:resourcetype/>"))),
+      },
+      {
+        name: "alias-child-href",
+        code: "invalid-listing",
+        xml: strictCollection("/fixture/lists/log/", strictChild(strictPropstat("<D:resourcetype/>"),
+          `/fixture/lists/log/${SNAP_DEVICE}-000000000%32.jsonl`)),
+      },
+      {
+        name: "unexpected-log-entry-name",
+        code: "invalid-inventory-entry",
+        xml: strictCollection("/fixture/lists/log/", strictChild(strictPropstat("<D:resourcetype/>"), "/fixture/lists/log/README.txt")),
+      },
+    ];
+    for (const control of strictListingControls) {
+      const fixture = await startListingFixture({
+        root: path.join(scenarios, "positive"), origin: app.origin, overrides: { "/fixture/lists/log/": control.xml },
+      });
+      try {
+        const before = fixture.requests.length;
+        const outcome = await callEndpoint(`${fixture.origin}/fixture/`, credentials, true);
+        const requests = fixture.requests.slice(before);
+        assert.equal(outcome.ok, false, `${control.name} must fail closed`);
+        assert.equal(outcome.error.code, control.code, `${control.name}: ${JSON.stringify(outcome.error)}`);
+        assert.ok(requests.every((item) => ["GET", "PROPFIND", "OPTIONS"].includes(item.method)));
+        assert.deepEqual(requests.filter((item) => item.method === "GET").map((item) => item.path),
+          ["/fixture/lists/vault.json"], `${control.name} must stop before reading journal files`);
+      } finally {
+        await new Promise((resolve) => fixture.server.close(resolve));
+      }
+    }
     const negativeCases = [
       ["encrypted", "encrypted-vault"],
       ["unsupported", "unsupported-vault"],
@@ -541,6 +963,51 @@ async function main() {
       if (name === "legacy-log" || name === "legacy-snap") {
         assert.equal(requests.some((item) => item.method === "GET" && item.path.includes("/v1/")), false,
           `${name} must not read legacy journal bytes`);
+      }
+    }
+    const strictNegativeCases = [
+      ["encrypted", "encrypted-vault"],
+      ["unsupported", "unsupported-vault"],
+      ["format1", "unsupported-vault"],
+      ["gap", "gap"],
+      ["corrupt-gzip", "corrupt-batch"],
+      ["plain-v2-snapshot", "corrupt-batch"],
+      ["dup-header-count", "corrupt-batch"],
+      ["bad-count", "corrupt-batch"],
+      ["bad-lf", "corrupt-batch"],
+      ["bad-utf8", "corrupt-batch"],
+      ["bad-hlc", "corrupt-batch"],
+      ["bad-v", "unsupported-batch"],
+      ["bad-device", "corrupt-batch"],
+      ["bad-seq", "corrupt-batch"],
+      ["legacy-log", "migration-needed"],
+      ["legacy-snap", "migration-needed"],
+      ["snapshot-own-cover-ahead", "corrupt-batch"],
+      ["missing-log", "missing-collection"],
+      ["cross-log-snap", "ambiguous-inventory"],
+      ["marker-missing-snapshot", "missing-snapshot"],
+      ["multiple-snapshots", "ambiguous-inventory"],
+      ["divergent-stamp", "divergent-stamp"],
+      ["unexpected-log-entry", "invalid-inventory-entry"],
+    ];
+    for (const [name, code] of strictNegativeCases) {
+      const before = dav.requests().length;
+      const outcome = await call(name, credentials, true);
+      const requests = dav.requests().slice(before);
+      assert.equal(outcome.ok, false, `${name} strict must fail closed`);
+      assert.equal(outcome.error.code, code, `${name} strict: ${JSON.stringify(outcome.error)}`);
+      assert.ok(requests.every((item) => ["GET", "PROPFIND", "OPTIONS"].includes(item.method)));
+      if (name === "encrypted" || name === "unsupported" || name === "format1") {
+        assert.deepEqual(requests.filter((item) => item.method !== "OPTIONS").map((item) => `${item.method} ${item.path}`),
+          [`GET /${name}/lists/vault.json`]);
+      }
+      if (name === "legacy-log" || name === "legacy-snap") {
+        assert.equal(requests.some((item) => item.method === "GET" && item.path.includes("/v1/")), false,
+          `${name} strict must not read legacy journal bytes`);
+      }
+      if (["missing-log", "marker-missing-snapshot", "cross-log-snap", "multiple-snapshots", "unexpected-log-entry"].includes(name)) {
+        assert.deepEqual(requests.filter((item) => item.method === "GET").map((item) => item.path),
+          [`/${name}/lists/vault.json`], `${name} strict must fail before reading journal bytes`);
       }
     }
     assert.deepEqual(pageErrors, []);

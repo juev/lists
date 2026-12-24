@@ -1,0 +1,554 @@
+#!/usr/bin/env node
+// Reproducible real Chromium <-> WsgiDAV <-> original Rust Lists v0.8.10
+// product-path acceptance harness for manual WebDAV writes (WW1–WW4).
+//
+// Default run first proves isolated prerequisites (including the existing
+// unchanged append probe and a harness-injected network loss control), then
+// drives the actual app UI. If the product panel/coordinator is not wired yet,
+// the product phase fails explicitly RED; `--prereqs-only` runs only the
+// independent prerequisites.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { startDavProxy } from "./proxy.mjs";
+import { ProductRedError, runProductAcceptance } from "./product.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = path.resolve(__dirname, "..", "..");
+const REPO = path.resolve(APP_ROOT, "..", "..");
+const FIXTURE = path.join(APP_ROOT, "tests", "fixtures", "webdav");
+const PROBE = path.join(REPO, "docs", "research", "offline-web", "webdav-append", "probe.py");
+const require = createRequire(import.meta.url);
+
+const PIN = {
+  sourceRepository: "ghcr.io/juev/lists",
+  sourceTag: "0.8.10",
+  sourceReleaseUrl: "https://github.com/juev/lists/releases/tag/v0.8.10",
+  sourceCommit: "02c173cb7172b8305df801be4561aaf04470176b",
+  sourceManifestDigest: "sha256:ba9d0e904b54ad2fc87db0f9505fce5c518d0d6ae8636074f1490bef7bc916d7",
+  binarySha256: "b5ea5fb08361462905bc01581bf84c917548848da8a1e89b196fafcdf2147876",
+  binarySize: 7825200,
+};
+
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function tree(root) {
+  const out = {};
+  const walk = (directory, relative) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name))) {
+      const next = relative ? `${relative}/${entry.name}` : entry.name;
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) walk(full, next);
+      else {
+        const bytes = fs.readFileSync(full);
+        out[next] = `${bytes.length}:${sha256(bytes)}`;
+      }
+    }
+  };
+  walk(root, "");
+  return out;
+}
+
+function expandUser(value) {
+  if (typeof value !== "string") return value;
+  if (value === "~") return os.homedir();
+  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2));
+  return value;
+}
+
+function isExecutable(file) {
+  try {
+    return fs.statSync(file).isFile() && fs.accessSync(file, fs.constants.X_OK) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+function resolveExecutable(value, label, fallbacks = []) {
+  const candidates = [...(value ? [value] : []), ...fallbacks];
+  for (let candidate of candidates) {
+    if (!candidate) continue;
+    candidate = expandUser(candidate);
+    if (candidate.includes(path.sep)) {
+      const full = path.resolve(candidate);
+      if (isExecutable(full)) return full;
+      continue;
+    }
+    for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
+      const full = path.join(directory, candidate);
+      if (isExecutable(full)) return full;
+    }
+  }
+  throw new Error(`${label} not found. Set ${label} to an executable.`);
+}
+
+function loadPlaywright() {
+  const configuredValue = process.env.PLAYWRIGHT_PATH
+    ? expandUser(process.env.PLAYWRIGHT_PATH)
+    : "playwright-core";
+  const configured = path.isAbsolute(configuredValue) ? configuredValue : configuredValue;
+  try {
+    const module = require(configured);
+    const resolved = path.isAbsolute(configured)
+      ? configured
+      : path.dirname(require.resolve(configured));
+    return { module, resolved };
+  } catch (error) {
+    throw new Error(`Playwright not found (${configured}). Install playwright-core or set PLAYWRIGHT_PATH: ${error.message}`);
+  }
+}
+
+function verifyFixture() {
+  const manifest = JSON.parse(fs.readFileSync(path.join(FIXTURE, "manifest.json"), "utf8"));
+  const provenance = manifest.provenance;
+  assert.equal(manifest.schema, 1);
+  for (const [key, expected] of Object.entries(PIN)) {
+    assert.equal(provenance[key], expected, `fixture provenance ${key}`);
+  }
+  assert.equal(provenance.vaultFormat, 2);
+  assert.ok(provenance.sourceReleaseUrl === PIN.sourceReleaseUrl);
+  for (const row of manifest.files) {
+    const full = path.join(FIXTURE, row.path);
+    assert.ok(fs.existsSync(full), `fixture file missing: ${row.path}`);
+    assert.equal(fs.lstatSync(full).isSymbolicLink(), false, `fixture symlink refused: ${row.path}`);
+    const bytes = fs.readFileSync(full);
+    assert.equal(bytes.length, row.size, `fixture size ${row.path}`);
+    assert.equal(sha256(bytes), row.sha256, `fixture sha256 ${row.path}`);
+  }
+  const rawVault = fs.readFileSync(path.join(FIXTURE, "vault", "lists", "vault.json"));
+  assert.deepEqual(JSON.parse(rawVault.toString("utf8")), { format: 2, vault: provenance.vaultId });
+  const oracleBytes = fs.readFileSync(path.join(FIXTURE, "oracle-fields.json"));
+  const rows = JSON.parse(oracleBytes.toString("utf8"));
+  assert.equal(rows.length, 159);
+  assert.equal(oracleBytes.toString("utf8"),
+    `${JSON.stringify(rows)}\n`, "oracle must be compact canonical JSON with trailing LF");
+  const keys = rows.map((row) => `${row[0]}\0${row[1]}\0${row[2]}`);
+  assert.deepEqual(keys, [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    "oracle rows must be sorted");
+  assert.equal(new Set(keys).size, keys.length, "oracle keys must be unique");
+  return { manifest, provenance, rows, rawVault };
+}
+
+function verifyNativeBinary(binary) {
+  assert.ok(binary && fs.existsSync(binary), `native binary missing: ${binary}`);
+  assert.equal(fs.statSync(binary).size, PIN.binarySize, "native binary size");
+  assert.equal(sha256(fs.readFileSync(binary)), PIN.binarySha256, "native binary sha256");
+}
+
+function resolveConfig() {
+  const node = resolveExecutable(process.env.NODE, "NODE", ["node"]);
+  const chromiumPath = resolveExecutable(process.env.CHROMIUM, "CHROMIUM", [
+    "/opt/hermes/tools/chromium-1254/chrome-linux64/chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ]);
+  const python = resolveExecutable(process.env.PYTHON, "PYTHON", ["python3"]);
+  const wsgiPython = resolveExecutable(process.env.WSGIDAV_PYTHON, "WSGIDAV_PYTHON", [python]);
+  const playwright = loadPlaywright();
+  const nativeValue = process.env.LISTS_NATIVE_BIN;
+  if (!nativeValue) {
+    throw new Error(
+      "LISTS_NATIVE_BIN is required: Linux amd64 lists-web v0.8.10 binary with "
+        + `SHA-256 ${PIN.binarySha256} and size ${PIN.binarySize}.`,
+    );
+  }
+  const nativeBinary = path.resolve(expandUser(nativeValue));
+  return {
+    node,
+    chromiumPath,
+    chromium: playwright.module.chromium,
+    playwrightPath: playwright.resolved,
+    python,
+    wsgiPython,
+    nativeBinary,
+    username: "probe",
+    password: `product-da-${crypto.randomBytes(18).toString("hex")}`,
+  };
+}
+
+function copyScenarios(davRoot, manifest) {
+  const scenarios = ["proxy-control", "loss", "ordinary", "mismatch", "tabs"];
+  for (const scenario of scenarios) {
+    const target = path.join(davRoot, scenario);
+    fs.mkdirSync(target, { recursive: true });
+    fs.cpSync(path.join(FIXTURE, "vault", "lists"), path.join(target, "lists"), { recursive: true });
+    const expected = Object.fromEntries(manifest.files
+      .filter((row) => row.path.startsWith("vault/"))
+      .map((row) => [row.path.slice("vault/".length), `${row.size}:${row.sha256}`]));
+    assert.deepEqual(tree(target), expected, `disposable fixture copy ${scenario}`);
+  }
+  return scenarios;
+}
+
+async function startAppServer() {
+  const mime = (file) => {
+    if (file.endsWith(".html")) return "text/html; charset=utf-8";
+    if (file.endsWith(".mjs") || file.endsWith(".js")) return "text/javascript; charset=utf-8";
+    if (file.endsWith(".css")) return "text/css; charset=utf-8";
+    if (file.endsWith(".json") || file.endsWith(".webmanifest")) return "application/json; charset=utf-8";
+    if (file.endsWith(".svg")) return "image/svg+xml";
+    return "application/octet-stream";
+  };
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      let pathname;
+      try { pathname = decodeURIComponent(url.pathname); } catch {
+        res.writeHead(400).end("bad path");
+        return;
+      }
+      if (pathname === "/") pathname = "/index.html";
+      const target = path.resolve(APP_ROOT, pathname.replace(/^\/+/, ""));
+      if (target !== APP_ROOT && !target.startsWith(`${APP_ROOT}${path.sep}`)) {
+        res.writeHead(403).end("forbidden");
+        return;
+      }
+      const body = await fsp.readFile(target);
+      res.writeHead(200, {
+        "Content-Type": mime(target),
+        "Cache-Control": "no-store",
+      });
+      res.end(body);
+    } catch {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("not found");
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const port = server.address().port;
+  return {
+    port,
+    origin: `http://127.0.0.1:${port}`,
+    async close() {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+async function startDav({ root, origin, username, password, wsgiPython }) {
+  const script = path.join(__dirname, "dav_server.py");
+  let stderr = "";
+  const child = spawn(wsgiPython, [script, root, origin, username, password], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stderr.on("data", (chunk) => {
+    if (stderr.length < 6000) stderr += chunk.toString();
+  });
+  const port = await new Promise((resolve, reject) => {
+    let stdout = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`WsgiDAV did not become ready: ${stderr}`));
+    }, 15000);
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+      const match = /^READY (\d+)$/m.exec(stdout);
+      if (match) {
+        clearTimeout(timer);
+        resolve(Number(match[1]));
+      }
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`WsgiDAV exited before ready (${code}): ${stderr}`));
+    });
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+  return {
+    port,
+    base: `http://127.0.0.1:${port}/`,
+    async close() {
+      if (child.exitCode !== null) return;
+      child.kill("SIGTERM");
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => { child.kill("SIGKILL"); resolve(); }, 3000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+    },
+  };
+}
+
+async function runExistingProbe(config, tempRoot) {
+  assert.ok(fs.existsSync(PROBE), `existing append probe missing: ${PROBE}`);
+  const env = {
+    ...process.env,
+    TMPDIR: process.env.TMPDIR || os.tmpdir(),
+    NODE: config.node,
+    CHROMIUM: config.chromiumPath,
+    PLAYWRIGHT_PATH: config.playwrightPath,
+    WSGIDAV_PYTHON: config.wsgiPython,
+    LISTS_NATIVE_BIN: config.nativeBinary,
+  };
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(config.python, [PROBE], {
+      cwd: REPO,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("existing probe.py timed out after 120s"));
+    }, 120000);
+    child.stdout.on("data", (chunk) => { if (stdout.length < 20000) stdout += chunk.toString(); });
+    child.stderr.on("data", (chunk) => { if (stderr.length < 20000) stderr += chunk.toString(); });
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+  if (result.code !== 0 || !result.stdout.includes("PASS native -> browser")) {
+    throw new Error(
+      `existing probe.py failed (exit ${result.code}):\n${result.stderr.slice(-4000)}\n${result.stdout.slice(-2000)}`,
+    );
+  }
+  const summary = result.stdout.split("\n").filter((line) =>
+    /^(browser:|verified bytes:|pull:|push:|repeat:|PASS native)/.test(line));
+  console.log("existing probe (unchanged): PASS");
+  for (const line of summary) console.log(`  ${line}`);
+}
+
+async function runProxyControl({ browser, appOrigin, proxy, davRoot, username, password }) {
+  const scenario = "proxy-control";
+  const root = path.join(davRoot, scenario);
+  const relative = "lists/log/aaaaaaaaaaaa-0000000001.jsonl";
+  const diskPath = path.join(root, relative);
+  assert.equal(fs.existsSync(diskPath), false, "proxy control path must start absent");
+  const body = Buffer.from(
+    '{"v":2,"device":"aaaaaaaaaaaa","seq":1,"count":1}\n'
+      + '{"k":"task","i":"01a2a4ce-fe9d-75ab-998b-984baf5a2764","f":"title",'
+      + '"v":"Proxy control","t":"01a2a4cefee3-0001-aaaaaaaaaaaa"}\n',
+    "utf8",
+  );
+  const auth = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
+  const endpoint = `${proxy.origin}/${scenario}/`;
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  try {
+    const page = await context.newPage();
+    await page.goto(`${appOrigin}/`, { waitUntil: "load" });
+    const dropped = proxy.dropNextPut(`/${scenario}/${relative}`);
+    const first = await page.evaluate(async ({ endpoint: base, relative: rel, bytes, auth: header }) => {
+      const url = `${base}${rel}`;
+      try {
+        const response = await fetch(url, {
+          method: "PUT",
+          headers: {
+            Authorization: header,
+            "Content-Type": "application/octet-stream",
+            "If-None-Match": "*",
+          },
+          body: new Uint8Array(bytes),
+          mode: "cors",
+          credentials: "omit",
+          cache: "no-store",
+          redirect: "error",
+        });
+        return { status: response.status };
+      } catch (error) {
+        return { error: error.name };
+      }
+    }, { endpoint, relative, bytes: [...body], auth });
+    assert.ok(first.error, `injected lost response must reject fetch: ${JSON.stringify(first)}`);
+    assert.equal(first.status, undefined);
+    await Promise.race([
+      dropped,
+      sleep(10000).then(() => { throw new Error("proxy drop arm did not fire"); }),
+    ]);
+    assert.deepEqual(fs.readFileSync(diskPath), body, "dropped PUT must have committed exact bytes first");
+    const puts = proxy.events.filter((event) => event.method === "PUT");
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].status, 201);
+    assert.equal(puts[0].dropped, true);
+    assert.equal(puts[0].delivered, false);
+    assert.equal(puts[0].origin, appOrigin);
+    assert.equal(puts[0].ifNoneMatch, "*");
+    const second = await page.evaluate(async ({ endpoint: base, relative: rel, bytes, auth: header }) => {
+      const url = `${base}${rel}`;
+      const put = await fetch(url, {
+        method: "PUT",
+        headers: {
+          Authorization: header,
+          "Content-Type": "application/octet-stream",
+          "If-None-Match": "*",
+        },
+        body: new Uint8Array(bytes),
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+      });
+      const get = await fetch(url, {
+        headers: { Authorization: header },
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+      });
+      const bytesOut = new Uint8Array(await get.arrayBuffer());
+      const vault = await fetch(`${base}lists/vault.json`, {
+        headers: { Authorization: header },
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+      });
+      return {
+        putStatus: put.status,
+        getStatus: get.status,
+        getBytes: [...bytesOut],
+        vaultStatus: vault.status,
+        vaultBytes: [...new Uint8Array(await vault.arrayBuffer())],
+      };
+    }, { endpoint, relative, bytes: [...body], auth });
+    assert.equal(second.putStatus, 412, "repeat conditional PUT must be a real 412");
+    assert.equal(second.getStatus, 200, "exact fresh GET readback must be delivered");
+    assert.deepEqual(Buffer.from(second.getBytes), body);
+    assert.equal(second.vaultStatus, 200);
+    assert.equal(second.vaultBytes.length, 59);
+    const after = proxy.events.filter((event) => event.method === "PUT");
+    assert.equal(after.length, 2);
+    assert.equal(after[1].status, 412);
+    assert.equal(after[1].delivered, true);
+  } finally {
+    await context.close();
+  }
+}
+
+function installSignalCleanup(cleanup) {
+  let running = false;
+  const handler = async () => {
+    if (running) return;
+    running = true;
+    try { await cleanup(); } finally { process.exit(130); }
+  };
+  process.once("SIGINT", handler);
+  process.once("SIGTERM", handler);
+}
+
+async function main() {
+  const prereqOnly = process.argv.includes("--prereqs-only");
+  let config = null;
+  let fixture = null;
+  let tempRoot = null;
+  let browser = null;
+  let proxy = null;
+  let dav = null;
+  let app = null;
+
+  const cleanup = async () => {
+    try { await browser?.close(); } catch { /* closed */ }
+    browser = null;
+    try { await proxy?.close(); } catch { /* closed */ }
+    proxy = null;
+    try { await dav?.close(); } catch { /* closed */ }
+    dav = null;
+    try { await app?.close(); } catch { /* closed */ }
+    app = null;
+    if (tempRoot) {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+      tempRoot = null;
+    }
+  };
+  installSignalCleanup(cleanup);
+
+  try {
+    config = resolveConfig();
+    fixture = verifyFixture();
+    verifyNativeBinary(config.nativeBinary);
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wdp-"));
+    const davRoot = path.join(tempRoot, "dav");
+    copyScenarios(davRoot, fixture.manifest);
+
+    await runExistingProbe(config, tempRoot);
+
+    app = await startAppServer();
+    dav = await startDav({
+      root: davRoot,
+      origin: app.origin,
+      username: config.username,
+      password: config.password,
+      wsgiPython: config.wsgiPython,
+    });
+    proxy = await startDavProxy({ targetPort: dav.port });
+    browser = await config.chromium.launch({
+      executablePath: config.chromiumPath,
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
+    await runProxyControl({
+      browser,
+      appOrigin: app.origin,
+      proxy,
+      davRoot,
+      username: config.username,
+      password: config.password,
+    });
+    verifyFixture();
+    verifyNativeBinary(config.nativeBinary);
+    console.log(
+      "PASS prerequisites: pinned fixture manifest/vault/oracle, pinned native v0.8.10 binary, "
+        + "unchanged append probe, Chromium -> harness proxy -> WsgiDAV injected loss + 412/readback/CORS",
+    );
+    if (prereqOnly) return;
+
+    const result = await runProductAcceptance({
+      browser,
+      appOrigin: app.origin,
+      proxy,
+      davBase: dav.base,
+      tempRoot,
+      root: davRoot,
+      rows: fixture.rows,
+      username: config.username,
+      password: config.password,
+      nativeBinary: config.nativeBinary,
+      endpointFor: (name) => `${proxy.origin}/${name}/`,
+      rootFor: (name) => path.join(davRoot, name),
+      tree,
+      sha256,
+    });
+    verifyFixture();
+    verifyNativeBinary(config.nativeBinary);
+    console.log(`PASS product acceptance: ${result.loss.browserLogPath} + native round trip`);
+  } catch (error) {
+    if (error instanceof ProductRedError) {
+      console.error(`PRODUCT RED [${error.code}]: ${error.message}`);
+      if (error.details) console.error(`evidence: ${JSON.stringify(error.details)}`);
+    } else {
+      console.error(`FAIL: ${error?.stack || error}`);
+    }
+    process.exitCode = 1;
+  } finally {
+    if (config && fixture) {
+      try {
+        verifyFixture();
+        verifyNativeBinary(config.nativeBinary);
+      } catch (error) {
+        console.error(`PIN FAILURE: ${error.message}`);
+        process.exitCode = 1;
+      }
+    }
+    await cleanup();
+  }
+}
+
+await main();
