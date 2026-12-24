@@ -1,7 +1,7 @@
 // Pure read-only three-way browser return preview (WW6).
 // No network, IndexedDB, credentials, clocks, writes, deletes, attachments,
 // Trash, list or filter data. Inputs are a native version-1 JSON baseline, the
-// current browser version-1 export and one strict format-2 vault inventory.
+// current browser version-1 export and one strict format-2 or format-4 vault inventory.
 // The native register projection helpers from webdav-map.mjs are reused.
 import {
   WebdavMapError,
@@ -177,8 +177,9 @@ function validateExport(root, label) {
 
 function validateInventory(inventory) {
   if (!(inventory?.registers instanceof Map) || inventory.strict !== true || inventory.complete !== true
-    || inventory.vault?.format !== 2 || typeof inventory.vault.id !== "string" || !inventory.vault.id) {
-    fail("invalid-inventory", "A complete, strict plaintext format-2 WebDAV inventory is required");
+    || (inventory.vault?.format !== 2 && inventory.vault?.format !== 4)
+    || typeof inventory.vault.id !== "string" || !inventory.vault.id) {
+    fail("invalid-inventory", "A complete, strict format-2 or format-4 WebDAV inventory is required");
   }
 }
 

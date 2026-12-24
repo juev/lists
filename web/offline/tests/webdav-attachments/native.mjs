@@ -82,6 +82,7 @@ export async function startNativePeer({
   syncUrl,
   username,
   password,
+  passphrase,
 }) {
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
@@ -98,6 +99,7 @@ export async function startNativePeer({
     LISTS_SYNC_URL: syncUrl,
     LISTS_SYNC_USER: username,
     LISTS_SYNC_PASSWORD: password,
+    ...(passphrase === undefined ? {} : { LISTS_SYNC_PASSPHRASE: passphrase }),
   };
   let stderr = "";
   const child = spawn(binary, [], {

@@ -506,6 +506,17 @@ for (const key of ["strict", "complete", "vault"]) {
   throwsCode(() => previewReturn({ base, browser, inventory: incomplete, listId: L }), "invalid-inventory");
 }
 
+console.log("== encrypted format-4 inventory previews identically and other formats fail closed");
+const format4Inventory = { ...inventory, vault: { ...inventory.vault, format: 4 } };
+const format4Preview = previewReturn({ base, browser, inventory: format4Inventory, listId: L });
+assert.deepEqual(format4Preview, preview, "format-4 strict inventory has the same preview rows");
+for (const format of [1, 3, 5, null, "4"]) {
+  throwsCode(() => previewReturn({
+    base, browser, listId: L,
+    inventory: { ...inventory, vault: { ...inventory.vault, format } },
+  }), "invalid-inventory");
+}
+
 console.log("== inputs remain unchanged after read-only calls");
 assert.equal(snapshot([...registers.entries()]), registersBefore);
 console.log(JSON.stringify({

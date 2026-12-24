@@ -1,4 +1,5 @@
-// Bounded plaintext packed-append transport for an existing Lists format-2 vault.
+// Bounded packed-append transport for an existing Lists format-2 plaintext or
+// format-4 encrypted vault.
 //
 // The caller has already bound one list to the vault, committed the edit, clock
 // and immutable pending batch durably, and supplies the exact staged path and
@@ -6,10 +7,19 @@
 // after an exact fresh byte readback and an unchanged pinned vault header.
 //
 // It does not read or write IndexedDB, build batches, retry, initialize folders,
-// compact, migrate, encrypt/decrypt, or claim that the vault check and append
-// are atomic on an ordinary WebDAV server.
+// compact, migrate or claim that the vault check and append are atomic on an
+// ordinary WebDAV server. For format 4 the staged plaintext is sealed at the
+// logical log path before sending and a 412 readback is authenticated and
+// opened at that path before it can count as the same batch.
 const MAX_VAULT_BYTES = 512;
 const MAX_BATCH_BYTES = 1024 * 1024;
+const MAX_READBACK_BYTES = MAX_BATCH_BYTES + 4096;
+const SEALED_OVERHEAD = 23;
+const SEALED_CHUNK = 64 * 1024;
+const SEALED_TAG = 16;
+const sealedWireLength = (plain) => plain === 0 ? SEALED_OVERHEAD + SEALED_TAG
+  : SEALED_OVERHEAD + plain + Math.ceil(plain / SEALED_CHUNK) * SEALED_TAG;
+const validPassphrase = (value) => typeof value === "string" && value.length > 0 && !/[\uD800-\uDFFF]/u.test(value);
 const REQUEST_TIMEOUT_MS = 15000;
 const LOG_PATH = /^lists\/log\/([0-9a-f]{12})-(\d{10})\.jsonl$/;
 const utf8 = new TextEncoder();
@@ -90,13 +100,23 @@ function validatePinnedHeader(input) {
   if (!value || typeof value !== "object" || Array.isArray(value) || !Number.isInteger(value.format)) {
     throw stop("malformed-vault");
   }
-  if (value.format === 4) throw stop("encrypted-vault");
-  if (value.format !== 2) throw stop("unsupported-vault");
+  if (value.format !== 2 && value.format !== 4) throw stop("unsupported-vault");
   if (typeof value.vault !== "string" || !value.vault || value.vault.length > 128
     || /[\u0000-\u001f\u007f]/.test(value.vault)) throw stop("malformed-vault");
-  return { bytes, id: value.vault };
+  return { bytes, id: value.vault, format: value.format, header: value };
 }
-
+async function unlockEncryptedVault(header, passphrase) {
+  try {
+    const { unlockSealedVault } = await import("./webdav-seal.mjs");
+    return await unlockSealedVault(passphrase, header.vault, header);
+  } catch (error) {
+    const code = error?.code;
+    if (code === "wrong-passphrase") throw stop("wrong-passphrase");
+    if (code === "vault-unreadable") throw stop("malformed-vault");
+    if (code === "invalid-input" && /Web Crypto/i.test(error?.message ?? "")) throw stop("crypto-unavailable");
+    throw stop("unlock-failed");
+  }
+}
 function validateTarget(base, path) {
   if (typeof path !== "string") throw stop("invalid-path", { causeName: "type" });
   const match = LOG_PATH.exec(path);
@@ -257,11 +277,12 @@ function vaultFailure(actual, pinned) {
   let value;
   try { value = JSON.parse(text); } catch { return "malformed-vault"; }
   if (!value || typeof value !== "object" || Array.isArray(value)) return "malformed-vault";
-  if (value.format === 4) return "encrypted-vault";
   if (!Number.isInteger(value.format)) return "malformed-vault";
-  if (value.format !== 2) return "unsupported-vault";
+  if (value.format === 4 && pinned.format !== 4) return "encrypted-vault";
+  if (value.format !== 2 && value.format !== 4) return "unsupported-vault";
   if (typeof value.vault !== "string" || !value.vault || value.vault.length > 128
     || /[\u0000-\u001f\u007f]/.test(value.vault)) return "malformed-vault";
+  // A format-4 pin never accepts a plaintext format-2 header as equivalent.
   if (value.vault !== pinned.id) return "wrong-vault";
   return "vault-changed";
 }
@@ -334,8 +355,7 @@ async function putConditional(url, auth, bytes, signal) {
   }
 }
 
-async function verifyReadback(base, path, auth, expected, signal) {
-  const url = new URL(path, base);
+async function verifyReadback(url, auth, expectedWire, signal, sealed, putStatus) {
   try {
     await request(url.href, {
       method: "GET", headers: auth ? { Authorization: auth } : {},
@@ -347,7 +367,19 @@ async function verifyReadback(base, path, auth, expected, signal) {
         await cancel(response);
         throw stop("readback-unreadable", { status: response.status });
       }
-      if (!await exactReadback(response, expected, classify)) {
+      if (sealed && putStatus === 412) {
+        // An existing sealed object is never trusted by bytes or length alone:
+        // open it at the logical path under the unlocked key and compare plaintext.
+        const read = await readBounded(response, MAX_READBACK_BYTES, classify);
+        if (read.tooLarge) throw stop("byte-conflict", { status: 200 });
+        let opened;
+        try { opened = await sealed.open(sealed.path, read.bytes); } catch { throw stop("byte-conflict", { status: 200 }); }
+        if (!(opened instanceof Uint8Array) || !bytesEqual(opened, sealed.plain)) {
+          throw stop("byte-conflict", { status: 200 });
+        }
+        return;
+      }
+      if (!await exactReadback(response, expectedWire, classify)) {
         throw stop("byte-conflict", { status: 200 });
       }
     });
@@ -390,10 +422,38 @@ export async function appendWebdavBatch(options = {}) {
     const signal = input.signal;
     if (signal?.aborted) throw stop("aborted", { preSend: true });
 
+    let seal = null;
+    if (pinned.format === 4) {
+      if (input.passphrase === undefined || input.passphrase === null || input.passphrase === "") {
+        throw stop("encrypted-vault");
+      }
+      if (!validPassphrase(input.passphrase)) throw stop("invalid-passphrase");
+      if (!["salt", "nonce", "key"].every((field) =>
+        typeof pinned.header[field] === "string" && pinned.header[field].length > 0)) {
+        throw stop("malformed-vault");
+      }
+      seal = await unlockEncryptedVault(pinned.header, input.passphrase);
+    }
+    let wire = expected;
+    let sealed = null;
+    if (seal) {
+      let physical;
+      try { physical = await seal.physicalPath(target.path); } catch { throw stop("invalid-path"); }
+      // Native log files keep their logical names under encryption; anything
+      // else would desynchronise the guarded path and the readback check.
+      if (physical !== target.path) throw stop("invalid-path");
+      let sealedBytes;
+      try { sealedBytes = await seal.seal(target.path, expected); } catch { throw stop("seal-failed"); }
+      if (!(sealedBytes instanceof Uint8Array) || !sealedBytes.byteLength
+        || sealedBytes.byteLength > sealedWireLength(MAX_BATCH_BYTES)) throw stop("seal-failed");
+      wire = new Uint8Array(sealedBytes);
+      sealed = { open: seal.open.bind(seal), path: target.path, plain: expected };
+    }
+
     await verifyVault(base, auth, pinned, signal);
-    putStatus = await putConditional(target.url, auth, expected, signal);
+    putStatus = await putConditional(target.url, auth, wire, signal);
     wrote = putStatus === 201;
-    await verifyReadback(base, target.path, auth, expected, signal);
+    await verifyReadback(target.url, auth, wire, signal, sealed, putStatus);
     readbackMatched = true;
     await verifyVault(base, auth, pinned, signal);
     return outcome({

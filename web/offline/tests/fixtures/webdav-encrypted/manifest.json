@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "passphrase": "browser-encrypted-fixture-passphrase",
+  "provenance": {
+    "source": "lists-core 0.8.11 encryption of web/offline/tests/fixtures/webdav/vault via native Rust lists_core::Store::encrypt_storage",
+    "vaultFormat": 4,
+    "vaultId": "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4",
+    "registers": 163,
+    "note": "Synthetic test-only passphrase and data key; generated with core/src/sync/seal.rs; no product state or credentials."
+  },
+  "files": [
+    {
+      "path": "vault/lists/log/48d87291afd4-0000000001.snap",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "vault/lists/log/48d87291afd4-0000000002.jsonl",
+      "size": 578,
+      "sha256": "4ac93741b126bd7a375f9934a9987676497dadf7820d7809d56c1604240222bb"
+    },
+    {
+      "path": "vault/lists/snap/48d87291afd4-0000000001.jsonl",
+      "size": 2929,
+      "sha256": "3f47cdf93a4cddf4679be8c562966211447c024a0a51b10487bf0226bc6beb5f"
+    },
+    {
+      "path": "vault/lists/vault.json",
+      "size": 209,
+      "sha256": "35020644f924e942f1702d3722ab7b2fea93b3a92a863f6e4640c3915a63bfa2"
+    }
+  ]
+}
