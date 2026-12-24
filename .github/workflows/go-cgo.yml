@@ -1,0 +1,81 @@
+name: Lists native Go probes
+on:
+  push:
+    branches: [hermes/lists-go-cgo]
+    paths:
+      - .github/workflows/go-cgo.yml
+      - docs/research/go-cgo/**
+      - '!docs/research/go-cgo/README.md'
+      - core/**
+      - rust-toolchain.toml
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.target }} native Go and Rust readback
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: linux, runner: ubuntu-24.04}
+          - {target: macos, runner: macos-latest}
+          - {target: android, runner: ubuntu-24.04}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+      NDK_VERSION: 28.2.13676358
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: docs/research/go-cgo/go.mod
+          cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.target == 'android'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        if: matrix.target == 'android'
+      - name: Prepare the Android NDK and enable KVM on the runner
+        if: matrix.target == 'android'
+        run: |
+          sdkmanager 'build-tools;36.0.0' "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Build the Rust fixture tools and Go bridge
+        run: |
+          git rev-parse HEAD
+          uname -sm
+          go version
+          rustup toolchain install
+          rustc --version
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          cargo build --locked --manifest-path core/Cargo.toml --example demo --example lists
+          bash docs/research/go-cgo/build.sh "$TARGET" "$RUNNER_TEMP/probe"
+          case "$TARGET" in
+            android) readelf -h "$RUNNER_TEMP/probe"/*/liblistsgo.so ;;
+            linux) readelf -h "$RUNNER_TEMP/probe/liblistsgo.so" ;;
+            macos) otool -hv "$RUNNER_TEMP/probe/rename" ;;
+          esac
+      - name: Exercise the desktop host
+        if: matrix.target != 'android'
+        run: python3 docs/research/go-cgo/verify.py "$RUNNER_TEMP/rust/debug/examples" "$RUNNER_TEMP/probe/rename"
+      - name: Exercise JNI on the owned Android x86_64 emulator
+        if: matrix.target == 'android'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          script: >-
+            ANDROID_SERIAL=emulator-5554 python3 docs/research/go-cgo/verify.py
+            "$RUNNER_TEMP/rust/debug/examples" python3 docs/research/go-cgo/android.py "$RUNNER_TEMP/probe"
