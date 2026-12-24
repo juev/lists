@@ -493,7 +493,10 @@ export async function runReturnAcceptance(ctx, encrypted) {
     if (passphrase) await verifySealedAttachment(page, ctx, form, world, scenario, root);
 
     // Offline browser edits and browser-only creation.
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller), null, { timeout: 15000 });
     const offlineProxy = ctx.proxy.events.length, offlineApp = ctx.app.requests.length;
+    // Firefox may check /sw.js outside context offline emulation. Serve no files during the offline phase.
+    ctx.app.setUnavailable(true);
     await context.setOffline(true);
     const homeNav = page.locator(`#lists button[data-view="list:${HOME}"]`);
     await homeNav.waitFor({ state: "visible", timeout: 10000 });
@@ -503,11 +506,18 @@ export async function runReturnAcceptance(ctx, encrypted) {
     await editPortableTask(page, D_TASK_ID, { notes: DESELECTED_NOTES });
     await editPortableTask(page, B_TASK_ID, { title: SKIP_TITLE });
     const created = await addPortableTask(page, CREATE_TITLE, HOME);
-    assert.deepEqual([ctx.proxy.events.length, ctx.app.requests.length], [offlineProxy, offlineApp], "offline edits must make zero DAV/app requests");
-    assert.deepEqual(ctx.tree(root), world.tree, "offline edits must not write the vault");
-    await context.setOffline(false);
     await page.reload({ waitUntil: "load" });
     await waitReady(page);
+    const reopened = (await readStores(page)).tasks;
+    assert.equal(reopened.find((task) => task.id === TASK)?.notes, BROWSER_NOTES);
+    assert.equal(reopened.find((task) => task.id === created.id)?.title, CREATE_TITLE);
+    assert.deepEqual(ctx.proxy.events.slice(offlineProxy), [], "offline edits and reload must make zero DAV requests");
+    const offlineStaticRequests = ctx.app.requests.slice(offlineApp);
+    assert.deepEqual(offlineStaticRequests.filter(({ method, path }) => method !== "GET" || path !== "/sw.js"), [],
+      "the only allowed request is a service-worker update check that receives 503");
+    assert.deepEqual(ctx.tree(root), world.tree, "offline edits must not write the vault");
+    await context.setOffline(false);
+    ctx.app.setUnavailable(false);
 
     // Original Rust concurrent divergent same-field edit before preview.
     await native.call("setTitle", { id: TASK, value: NATIVE_TITLE });
@@ -627,7 +637,7 @@ export async function runReturnAcceptance(ctx, encrypted) {
 
     const summary = {
       scenario, panel: { listOptions: wiring.options.map((o) => o.text ?? o.value), status: preview.status },
-      browserEdits: { offlineDavRequests: 0, offlineAppRequests: 0, originalTaskId: TASK, originalTitle: BROWSER_TITLE, originalNotes: BROWSER_NOTES,
+      browserEdits: { offlineDavRequests: 0, offlineAppRequests: offlineStaticRequests.length, originalTaskId: TASK, originalTitle: BROWSER_TITLE, originalNotes: BROWSER_NOTES,
         deselectedTaskId: D_TASK_ID, deselectedNotes: DESELECTED_NOTES, browserCreatedId: created.id, browserCreatedTitle: CREATE_TITLE, skippedTaskId: B_TASK_ID, skippedTitle: SKIP_TITLE },
       preview: { readOnly: true, localWrites: 0, davWrites: 0, conflictFields: [conflictTitle.field], skippedCheckboxes: skippedRows.filter((r) => r.checkbox).length,
         rows: preview.rows.map((r) => ({ kind: r.kind, taskId: r.taskId, field: r.field })) },

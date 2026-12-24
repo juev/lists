@@ -1,8 +1,11 @@
-// Loopback HTTP proxy used only by the WebDAV product acceptance harness.
+// Loopback HTTP/HTTPS proxy used only by the WebDAV product acceptance harness.
 // It forwards browser traffic to real WsgiDAV and can drop or hold a response
 // after the upstream PUT has completed, so lost responses are injected from
-// the network boundary without any test-only path in the product.
+// the network boundary without any test-only path in the product. Optional
+// `tls: { key, cert }` terminates disposable HTTPS for the browser while the
+// upstream WsgiDAV connection stays loopback HTTP.
 import http from "node:http";
+import https from "node:https";
 import crypto from "node:crypto";
 
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -17,12 +20,11 @@ function copyResponse(res, upstream) {
   res.end(upstream.body);
 }
 
-export async function startDavProxy({ targetHost = "127.0.0.1", targetPort }) {
+export async function startDavProxy({ targetHost = "127.0.0.1", targetPort, tls = null }) {
   const events = [];
   let armed = null;
   let held = null;
-
-  const server = http.createServer(async (req, res) => {
+  const handler = async (req, res) => {
     let record = null;
     try {
       const chunks = [];
@@ -92,6 +94,9 @@ export async function startDavProxy({ targetHost = "127.0.0.1", targetPort }) {
         outbound.end(body);
       });
       record.status = upstream.status;
+      if (req.method === "OPTIONS") {
+        record.allowOrigin = upstream.headers["access-control-allow-origin"] ?? null;
+      }
 
       const matches = armed && (!armed.match || armed.match(record.path));
       if (matches && req.method === "PUT" && armed.kind === "hold") {
@@ -130,7 +135,10 @@ export async function startDavProxy({ targetHost = "127.0.0.1", targetPort }) {
         pending.resolve({ record });
         // Send only part of a response and close the socket. Committing happened
         // upstream; the browser sees a network error instead of a status and does
-        // not retry the idempotent PUT automatically.
+        // not retry the idempotent PUT automatically. This raw write also works
+        // on a TLSSocket: Node encrypts the application bytes, so Chromium sees
+        // a truncated HTTP response rather than a clean close (which it may
+        // retry as an idempotent PUT and turn into a delivered 412).
         try {
           const raw = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Le";
           res.socket.write(raw, () => {
@@ -151,7 +159,10 @@ export async function startDavProxy({ targetHost = "127.0.0.1", targetPort }) {
         } catch { /* closed */ }
       }
     }
-  });
+  };
+  const server = tls
+    ? https.createServer({ key: tls.key, cert: tls.cert }, handler)
+    : http.createServer(handler);
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -168,7 +179,7 @@ export async function startDavProxy({ targetHost = "127.0.0.1", targetPort }) {
 
   return {
     port,
-    origin: `http://127.0.0.1:${port}`,
+    origin: `${tls ? "https" : "http"}://127.0.0.1:${port}`,
     events,
     dropNextPut(match) {
       return arm("drop", match);
