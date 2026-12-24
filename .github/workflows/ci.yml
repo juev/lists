@@ -5,17 +5,28 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    # Temporary #522 AVD snapshot trial; remove after measurement.
+    inputs:
+      avd_trial:
+        description: 'Temporary #522 AVD trial mode'
+        type: choice
+        default: 'off'
+        options:
+          - 'off'
+          - baseline
+          - snapshot
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ inputs.avd_trial == 'baseline' && '-avd-baseline' || inputs.avd_trial == 'snapshot' && '-avd-snapshot' || '' }}
   cancel-in-progress: true
 
 jobs:
   core:
     name: Core and web server
+    if: inputs.avd_trial != 'baseline' && inputs.avd_trial != 'snapshot'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -177,7 +188,10 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Start the release APK
-        if: steps.release.outputs.check == 'true'
+        if: >-
+          steps.release.outputs.check == 'true' &&
+          (github.event_name != 'workflow_dispatch' ||
+           (inputs.avd_trial != 'baseline' && inputs.avd_trial != 'snapshot'))
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 36
@@ -186,11 +200,100 @@ jobs:
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
           disable-animations: true
           script: ./scripts/check-launch-android.sh android/app/build/outputs/apk/release/app-release.apk emulator-5554
+      # ---------------------------------------------------------------------------------------
+      # Temporary #522 AVD snapshot trial; remove all steps below after measurement.
+      # Both modes run on the same commit through workflow_dispatch; PR/push use the step above.
+      # No snapshot/cache/artifact is uploaded: the archive stays in $RUNNER_TEMP and is deleted.
+      # ---------------------------------------------------------------------------------------
+      - name: Temporary AVD trial baseline start
+        if: steps.release.outputs.check == 'true' && inputs.avd_trial == 'baseline'
+        run: ./scripts/android-avd-trial.sh mark baseline_action_start
+      - name: Temporary AVD trial baseline smoke
+        if: steps.release.outputs.check == 'true' && inputs.avd_trial == 'baseline'
+        timeout-minutes: 6
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          emulator-boot-timeout: 180
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          disable-animations: true
+          pre-emulator-launch-script: ./scripts/android-avd-trial.sh mark baseline_pre_launch
+          script: ./scripts/android-avd-trial.sh baseline-script emulator-5554 android/app/build/outputs/apk/release/app-release.apk
+      - name: Temporary AVD trial baseline wait for shutdown
+        if: always() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'baseline'
+        run: ./scripts/android-avd-trial.sh wait-stopped baseline 180
+
+      - name: Temporary AVD trial seed start
+        if: steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh mark seed_action_start
+      - name: Temporary AVD trial seed clean snapshot
+        if: steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        timeout-minutes: 8
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          avd-name: test
+          force-avd-creation: true
+          emulator-boot-timeout: 180
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot-load -gpu swiftshader_indirect
+          disable-animations: false
+          pre-emulator-launch-script: ./scripts/android-avd-trial.sh mark seed_pre_launch
+          script: ./scripts/android-avd-trial.sh seed-script emulator-5554
+      - name: Temporary AVD trial seed wait for shutdown
+        if: always() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh wait-stopped seed 180
+      - name: Temporary AVD trial verify clean seed snapshot
+        if: success() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh verify-seed test
+      - name: Temporary AVD trial archive snapshot locally
+        if: success() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh archive test
+      - name: Temporary AVD trial move seed AVD aside
+        if: success() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh prepare-restore test
+      - name: Temporary AVD trial extract snapshot to expected AVD
+        if: success() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh restore-extract test
+      - name: Temporary AVD trial verify restored files
+        if: success() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh verify-restored test
+      - name: Temporary AVD trial restore start
+        if: steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh mark restore_action_start
+      - name: Temporary AVD trial boot snapshot and smoke
+        if: steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        timeout-minutes: 6
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          avd-name: test
+          force-avd-creation: false
+          emulator-boot-timeout: 180
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect
+          disable-animations: true
+          pre-emulator-launch-script: ./scripts/android-avd-trial.sh mark restore_pre_launch
+          script: ./scripts/android-avd-trial.sh restore-script emulator-5554 android/app/build/outputs/apk/release/app-release.apk
+      - name: Temporary AVD trial restore wait for shutdown
+        if: always() && steps.release.outputs.check == 'true' && inputs.avd_trial == 'snapshot'
+        run: ./scripts/android-avd-trial.sh wait-stopped restore 180
+      - name: Temporary AVD trial cleanup
+        if: always() && (inputs.avd_trial == 'baseline' || inputs.avd_trial == 'snapshot')
+        run: ./scripts/android-avd-trial.sh cleanup
+      - name: Temporary AVD trial report
+        if: always() && (inputs.avd_trial == 'baseline' || inputs.avd_trial == 'snapshot')
+        run: ./scripts/android-avd-trial.sh report
       - name: Check that the build changed no tracked file
         run: ./scripts/check-clean-tree.sh
 
   macos:
     name: macOS app
+    if: inputs.avd_trial != 'baseline' && inputs.avd_trial != 'snapshot'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -266,6 +369,7 @@ jobs:
 
   docker:
     name: Docker image
+    if: inputs.avd_trial != 'baseline' && inputs.avd_trial != 'snapshot'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
