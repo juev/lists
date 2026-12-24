@@ -1,12 +1,16 @@
 // Explicit manual WebDAV coordinator: strict preflight, durable local binding,
 // bounded pull/import and conditional verified appends with exact acknowledgement.
-// No background work, no credential persistence, no snapshot writes and no
-// migration/encryption/downgrade paths. Network awaits happen outside IndexedDB
+// Supports plaintext format 2 and encrypted format 4 (WW8): passphrases stay
+// ephemeral, pending edits stay plaintext in the atomic outbox, and format-4
+// uploads persist exact sealed wire bytes before PUT and never re-seal on retry.
+// No background work, no credential/key persistence, no snapshot writes and no
+// rotation/migration/downgrade UI. Network awaits happen outside IndexedDB
 // transactions; each local helper commits one transaction atomically.
 
 import { readWebdavInventory } from "./webdav-read.mjs";
 import { projectWebdavList, normalizeNotes } from "./webdav-map.mjs";
 import { appendWebdavBatch } from "./webdav-append.mjs";
+import { unlockSealedVault, sealedLength } from "./webdav-seal.mjs";
 import {
   WEBDAV_STORES,
   createWebdavBinding,
@@ -14,6 +18,10 @@ import {
   loadWebdavSnapshot,
   listPendingWebdavBatches,
   getOldestPendingWebdavBatch,
+  parseWebdavVaultHeader,
+  persistWebdavBatchWire,
+  loadWebdavBindingRepinState,
+  commitWebdavBindingRepin,
 } from "./webdav-store.mjs";
 
 const [BINDINGS, TASKS, OUTBOX, ACKS] = WEBDAV_STORES;
@@ -23,7 +31,13 @@ const HLC_RE = /^[0-9a-f]{12}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MAX_UPLOADS_PER_PASS = 5;
 const MAX_IMPORTS_PER_PASS = 50;
 const MAX_FRESH_BYTES_PER_PASS = 1024 * 1024;
+const MAX_SEALED_BATCH_BYTES = sealedLength(MAX_FRESH_BYTES_PER_PASS);
+const MAX_VAULT_BYTES = 512;
+const REQUEST_TIMEOUT_MS = 15000;
+const HEX64 = /^[0-9a-f]{64}$/;
 const ACCOUNT_FIELD = "account";
+const validPassphrase = (value) => typeof value === "string" && value.length > 0
+  && !/[\uD800-\uDFFF]/u.test(value);
 
 export class WebdavRunError extends Error {
   constructor(code, message, details = {}) {
@@ -175,9 +189,12 @@ export function normalizeCredentials(username, password) {
 function assertInspectInput(options) {
   if (!isPlainObject(options)) fail("invalid-selection", "WebDAV inspect options must be a plain object.");
   for (const key of Object.keys(options)) {
-    if (!["endpoint", "username", "password", "signal"].includes(key)) {
+    if (!["endpoint", "username", "password", "passphrase", "signal"].includes(key)) {
       fail("invalid-selection", `Unsupported WebDAV inspect option: ${key}`);
     }
+  }
+  if (options.passphrase !== undefined && typeof options.passphrase !== "string") {
+    fail("invalid-passphrase", "WebDAV passphrase must be a string.");
   }
   return options;
 }
@@ -187,9 +204,12 @@ function normalizeSelection(selection) {
     throw new TypeError("WebDAV sync selection must be a plain object.");
   }
   for (const key of Object.keys(selection)) {
-    if (!["endpoint", "username", "password", "vaultId", "listId", "signal"].includes(key)) {
+    if (!["endpoint", "username", "password", "passphrase", "vaultId", "listId", "signal"].includes(key)) {
       throw new TypeError(`Unsupported WebDAV sync selection field: ${key}`);
     }
+  }
+  if (selection.passphrase !== undefined && typeof selection.passphrase !== "string") {
+    fail("invalid-passphrase", "WebDAV passphrase must be a string.");
   }
   if (typeof selection.vaultId !== "string" || !selection.vaultId
     || CONTROL_RE.test(selection.vaultId) || selection.vaultId.length > 128) {
@@ -206,6 +226,7 @@ function normalizeSelection(selection) {
     username: credentials.username,
     password: credentials.password,
     account: credentials.account,
+    passphrase: selection.passphrase,
     vaultId: selection.vaultId,
     listId: selection.listId,
     signal: selection.signal,
@@ -218,6 +239,14 @@ export function webdavLockIdentity(endpoint, vaultId) {
 
 function identityValue(selection) {
   return webdavLockIdentity(selection.endpoint, selection.vaultId);
+}
+
+export async function requireWebdavWriteReady(endpoint) {
+  const { readWebdavMigrationProgress } = await import("./webdav-migration.mjs");
+  const progress = await readWebdavMigrationProgress({ endpoint });
+  if (progress.incomplete) {
+    fail("migration-pending", "Finish or resume the staged WebDAV migration or rotation before sending writes.");
+  }
 }
 
 export async function withVaultLock(identity, signal, work) {
@@ -244,6 +273,340 @@ export async function withVaultLock(identity, signal, work) {
 
 function projectionFor(inventory, listId) {
   return projectWebdavList(inventory.registers, { listId });
+}
+
+async function unlockVaultContext(inventory, passphrase) {
+  if (inventory.vault.format === 2) {
+    return { format: 2, fingerprint: null, seal: null, header: null };
+  }
+  if (inventory.vault.format !== 4) {
+    fail("unsupported-vault", "Only plaintext format-2 and encrypted format-4 WebDAV vaults are supported.");
+  }
+  if (passphrase === undefined || passphrase === null || passphrase === "") {
+    fail("encrypted-vault", "Encrypted WebDAV vault requires a passphrase; no changes were made.");
+  }
+  if (!validPassphrase(passphrase)) {
+    fail("invalid-passphrase", "WebDAV passphrase must be a well-formed non-empty string.");
+  }
+  let parsed;
+  try { parsed = parseWebdavVaultHeader(inventory.vaultHeader); } catch (error) {
+    if (error?.code === "unsupported-vault") {
+      fail("unsupported-vault", "Only plaintext format-2 and encrypted format-4 WebDAV vaults are supported.");
+    }
+    fail("malformed-vault", "Encrypted WebDAV vault header is not readable.");
+  }
+  const header = parsed.header;
+  let context;
+  try {
+    context = await unlockSealedVault(passphrase, header.vault, {
+      salt: header.salt, nonce: header.nonce, key: header.key,
+    });
+  } catch (error) {
+    const code = error?.code;
+    if (code === "wrong-passphrase") {
+      fail("wrong-passphrase", "The passphrase does not open the encrypted WebDAV vault; no changes were made.");
+    }
+    if (code === "vault-unreadable" || code === "malformed-vault") {
+      fail("malformed-vault", "Encrypted WebDAV vault header is not readable.");
+    }
+    if (code === "invalid-input" && /Web Crypto/i.test(error?.message ?? "")) {
+      fail("crypto-unavailable", "WebCrypto is unavailable for the encrypted WebDAV vault.");
+    }
+    fail("unlock-failed", "Encrypted WebDAV vault unlock failed; no changes were made.");
+  }
+  if (!context || context.vaultId !== header.vault || typeof context.fingerprint !== "string"
+    || !HEX64.test(context.fingerprint) || typeof context.seal !== "function"
+    || typeof context.open !== "function" || typeof context.physicalPath !== "function"
+    || typeof context.matchesHeaderPin !== "function") {
+    fail("unlock-failed", "Encrypted WebDAV vault unlock returned an incomplete context.");
+  }
+  return { format: 4, fingerprint: context.fingerprint, seal: context, header };
+}
+
+class SealedAppendError extends Error {
+  constructor(reason, details = {}) {
+    super(reason);
+    this.name = "SealedAppendError";
+    this.reason = reason;
+    this.status = details.status ?? null;
+    this.causeName = details.causeName ?? null;
+    this.preSend = details.preSend === true;
+    this.pending = details.pending === true;
+  }
+}
+
+const sealedStop = (reason, details) => new SealedAppendError(reason, details);
+
+function sealedOutcome(overrides = {}) {
+  return {
+    state: "failed",
+    reason: null,
+    wrote: false,
+    httpStatus: null,
+    path: null,
+    readback: false,
+    verifiedBytes: 0,
+    causeName: null,
+    ...overrides,
+  };
+}
+
+async function sealedRequest(url, { method, headers, body }, signal, handle) {
+  if (signal?.aborted) throw sealedStop("aborted", { preSend: true });
+  const controller = new AbortController();
+  let timedOut = false;
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
+  const classify = (error) => {
+    if (error instanceof SealedAppendError) return error;
+    if (signal?.aborted) return sealedStop("aborted", { causeName: error?.name });
+    if (timedOut) return sealedStop("timeout", { causeName: error?.name });
+    return sealedStop("network-or-cors", { causeName: error?.name });
+  };
+  try {
+    let response;
+    try {
+      response = await fetch(url, {
+        method, headers, body,
+        redirect: "error",
+        credentials: "omit",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        signal: controller.signal,
+      });
+    } catch (error) { throw classify(error); }
+    try { return await handle(response, classify); }
+    catch (error) { throw classify(error); }
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+async function sealedReadBounded(response, limit, classify) {
+  const declaredHeader = response.headers.get("content-length");
+  if (declaredHeader !== null) {
+    const declared = Number(declaredHeader);
+    if (Number.isFinite(declared) && declared > limit) {
+      try { await response.body?.cancel(); } catch { /* closed */ }
+      return { tooLarge: true, bytes: null };
+    }
+  }
+  if (!response.body) {
+    let bytes;
+    try { bytes = new Uint8Array(await response.arrayBuffer()); }
+    catch (error) { throw classify(error); }
+    if (bytes.byteLength > limit) return { tooLarge: true, bytes: null };
+    return { tooLarge: false, bytes };
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const step = await reader.read().catch((error) => { throw classify(error); });
+      if (step.done) break;
+      size += step.value.byteLength;
+      if (size > limit) {
+        try { await reader.cancel(); } catch { /* closed */ }
+        return { tooLarge: true, bytes: null };
+      }
+      chunks.push(step.value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* released */ }
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return { tooLarge: false, bytes };
+}
+
+function sealedVaultFailure(actual, pinnedBytes, pinnedHeader) {
+  if (bytesEqual(actual, pinnedBytes)) return null;
+  let text;
+  try { text = utf8Fatal.decode(actual); } catch { return "malformed-vault"; }
+  let value;
+  try { value = JSON.parse(text); } catch { return "malformed-vault"; }
+  if (!isPlainObject(value) || !Number.isInteger(value.format)) return "malformed-vault";
+  if (value.format === 4 && pinnedHeader.format !== 4) return "encrypted-vault";
+  if (value.format !== 2 && value.format !== 4) return "unsupported-vault";
+  if (typeof value.vault !== "string" || !value.vault || value.vault.length > 128
+    || CONTROL_RE.test(value.vault)) return "malformed-vault";
+  if (value.vault !== pinnedHeader.vault) return "wrong-vault";
+  return "vault-changed";
+}
+
+async function verifyPinnedSealedVault(base, auth, pinnedBytes, pinnedHeader, signal) {
+  const url = new URL("lists/vault.json", base);
+  if (url.origin !== base.origin || url.pathname !== `${base.pathname}lists/vault.json`
+    || url.username || url.password || url.search || url.hash) {
+    throw sealedStop("invalid-endpoint");
+  }
+  let actual;
+  try {
+    actual = await sealedRequest(url.href, {
+      method: "GET", headers: auth ? { Authorization: auth } : {},
+    }, signal, async (response, classify) => {
+      if (response.status === 401) { try { await response.body?.cancel(); } catch { /* closed */ } throw sealedStop("unauthorized", { status: 401 }); }
+      if (response.status === 403) { try { await response.body?.cancel(); } catch { /* closed */ } throw sealedStop("forbidden", { status: 403 }); }
+      if (response.status === 404) { try { await response.body?.cancel(); } catch { /* closed */ } throw sealedStop("vault-missing", { status: 404 }); }
+      if (response.status !== 200) {
+        try { await response.body?.cancel(); } catch { /* closed */ }
+        throw sealedStop("vault-unreadable", { status: response.status });
+      }
+      const read = await sealedReadBounded(response, MAX_VAULT_BYTES, classify);
+      if (read.tooLarge) throw sealedStop("vault-unreadable", { status: 200 });
+      return read.bytes;
+    });
+  } catch (error) {
+    if (error instanceof SealedAppendError) {
+      if (error.reason === "network-or-cors") throw sealedStop("vault-unreadable", { causeName: error.causeName });
+      throw error;
+    }
+    throw sealedStop("vault-unreadable", { causeName: error?.name });
+  }
+  const failure = sealedVaultFailure(actual, pinnedBytes, pinnedHeader);
+  if (failure) throw sealedStop(failure);
+}
+
+async function putSealedConditional(url, auth, wireBytes, signal) {
+  const headers = { "Content-Type": "application/octet-stream", "If-None-Match": "*" };
+  if (auth) headers.Authorization = auth;
+  try {
+    return await sealedRequest(url.href, { method: "PUT", headers, body: wireBytes }, signal, async (response) => {
+      const status = response.status;
+      try { await response.body?.cancel(); } catch { /* closed */ }
+      if (status === 401) throw sealedStop("unauthorized", { status: 401 });
+      if (status === 403) throw sealedStop("forbidden", { status: 403 });
+      if (status === 404) throw sealedStop("collection-missing", { status: 404 });
+      if (status !== 201 && status !== 412) throw sealedStop("http-status", { status });
+      return status;
+    });
+  } catch (error) {
+    if (error instanceof SealedAppendError) {
+      if (error.reason === "network-or-cors") throw sealedStop("lost-response", { causeName: error.causeName, pending: true });
+      if (error.reason === "timeout") throw sealedStop("timeout", { causeName: error.causeName, pending: true });
+      if (error.reason === "aborted") {
+        if (error.preSend) throw error;
+        throw sealedStop("aborted", { causeName: error.causeName, pending: true });
+      }
+    }
+    throw error;
+  }
+}
+
+async function verifyExactSealedReadback(url, auth, wireBytes, signal) {
+  try {
+    await sealedRequest(url.href, {
+      method: "GET", headers: auth ? { Authorization: auth } : {},
+    }, signal, async (response, classify) => {
+      if (response.status === 401) { try { await response.body?.cancel(); } catch { /* closed */ } throw sealedStop("unauthorized", { status: 401 }); }
+      if (response.status === 403) { try { await response.body?.cancel(); } catch { /* closed */ } throw sealedStop("forbidden", { status: 403 }); }
+      if (response.status === 404) { try { await response.body?.cancel(); } catch { /* closed */ } throw sealedStop("readback-missing", { status: 404 }); }
+      if (response.status !== 200) {
+        try { await response.body?.cancel(); } catch { /* closed */ }
+        throw sealedStop("readback-unreadable", { status: response.status });
+      }
+      const read = await sealedReadBounded(response, wireBytes.byteLength, classify);
+      if (read.tooLarge || !bytesEqual(read.bytes, wireBytes)) {
+        throw sealedStop("byte-conflict", { status: 200 });
+      }
+    });
+  } catch (error) {
+    if (error instanceof SealedAppendError) {
+      if (error.reason === "network-or-cors") {
+        throw sealedStop("readback-unreadable", { causeName: error.causeName });
+      }
+      throw error;
+    }
+    throw sealedStop("readback-unreadable", { causeName: error?.name });
+  }
+}
+
+// Sealed format-4 transport: sends the exact persisted wire bytes and verifies
+// the exact same bytes by fresh conditional readback. It never re-seals on
+// retry, so a lost response recovered by 412 is byte-identical and any other
+// ciphertext at the same path fails closed.
+async function appendSealedWebdavBatch(options) {
+  let path = null;
+  let putStatus = null;
+  let wrote = false;
+  let readbackMatched = false;
+  let expectedLength = 0;
+  try {
+    let base;
+    try { base = new URL(options.endpoint); } catch { throw sealedStop("invalid-endpoint"); }
+    if (base.username || base.password || base.search || base.hash) throw sealedStop("invalid-endpoint");
+    let pinned;
+    try { pinned = parseWebdavVaultHeader(options.vaultHeader); } catch { throw sealedStop("malformed-vault"); }
+    if (pinned.format !== 4) throw sealedStop("vault-changed");
+    const targetPath = options.path;
+    const match = /^lists\/log\/([0-9a-f]{12})-(\d{10})\.jsonl$/.exec(targetPath ?? "");
+    if (!match) throw sealedStop("invalid-path");
+    const seq = Number(match[2]);
+    if (!Number.isSafeInteger(seq) || seq < 1) throw sealedStop("invalid-path");
+    let url;
+    try { url = new URL(targetPath, base); } catch { throw sealedStop("invalid-path"); }
+    if (url.origin !== base.origin || url.pathname !== `${base.pathname}${targetPath}`
+      || url.username || url.password || url.search || url.hash) throw sealedStop("invalid-path");
+    path = targetPath;
+    if (!(options.bytes instanceof Uint8Array) || !options.bytes.byteLength) throw sealedStop("invalid-bytes");
+    if (!(options.wireBytes instanceof Uint8Array) || !options.wireBytes.byteLength
+      || options.wireBytes.byteLength > MAX_SEALED_BATCH_BYTES
+      || options.wireBytes.byteLength !== sealedLength(options.bytes.byteLength)) {
+      throw sealedStop("invalid-wire");
+    }
+    const expected = new Uint8Array(options.bytes);
+    const wire = new Uint8Array(options.wireBytes);
+    expectedLength = expected.byteLength;
+    let auth = null;
+    const hasUser = options.username !== undefined && options.username !== null;
+    const hasPass = options.password !== undefined && options.password !== null;
+    if (hasUser || hasPass) {
+      if (!hasUser || !hasPass || typeof options.username !== "string" || typeof options.password !== "string"
+        || !options.username || /[\r\n:]/.test(options.username) || /[\r\n]/.test(options.password)) {
+        throw sealedStop("invalid-credentials");
+      }
+      const encoded = utf8.encode(`${options.username}:${options.password}`);
+      let binary = "";
+      for (let index = 0; index < encoded.length; index += 1) binary += String.fromCharCode(encoded[index]);
+      auth = `Basic ${btoa(binary)}`;
+    }
+    const signal = options.signal;
+    if (signal?.aborted) throw sealedStop("aborted", { preSend: true });
+    await verifyPinnedSealedVault(base, auth, pinned.bytes, pinned.header, signal);
+    putStatus = await putSealedConditional(url, auth, wire, signal);
+    wrote = putStatus === 201;
+    await verifyExactSealedReadback(url, auth, wire, signal);
+    readbackMatched = true;
+    await verifyPinnedSealedVault(base, auth, pinned.bytes, pinned.header, signal);
+    return sealedOutcome({
+      state: "acked", reason: null, wrote, httpStatus: putStatus, path,
+      readback: true, verifiedBytes: expectedLength,
+    });
+  } catch (error) {
+    if (error instanceof SealedAppendError) {
+      if (error.pending) {
+        return sealedOutcome({
+          state: "pending", reason: error.reason, wrote: null, httpStatus: null,
+          path, readback: false, verifiedBytes: 0, causeName: error.causeName,
+        });
+      }
+      return sealedOutcome({
+        state: "failed", reason: error.reason, wrote, httpStatus: putStatus ?? error.status,
+        path, readback: readbackMatched, verifiedBytes: readbackMatched ? expectedLength : 0,
+        causeName: error.causeName,
+      });
+    }
+    return sealedOutcome({
+      reason: "internal-error", path, wrote,
+      httpStatus: putStatus ?? null, readback: readbackMatched,
+      verifiedBytes: readbackMatched ? expectedLength : 0,
+      causeName: typeof error?.name === "string" ? error.name : null,
+    });
+  }
 }
 
 function nativeListSummaries(inventory) {
@@ -281,8 +644,8 @@ function inventoryMatchesSelection(inventory, selection, label) {
   if (inventory.endpoint !== selection.endpoint) {
     fail("endpoint-mismatch", "WebDAV inventory endpoint does not match the selected endpoint.");
   }
-  if (inventory.vault.format !== 2) {
-    fail("unsupported-vault", "Only plaintext format-2 WebDAV vaults are supported.");
+  if (inventory.vault.format !== 2 && inventory.vault.format !== 4) {
+    fail("unsupported-vault", "Only plaintext format-2 and encrypted format-4 WebDAV vaults are supported.");
   }
   if (inventory.vault.id !== selection.vaultId) {
     fail("vault-mismatch", "WebDAV vault identifier does not match the inspected vault.");
@@ -302,6 +665,7 @@ export async function readStableInventory(selected) {
     endpoint: selected.endpoint,
     username: selected.username,
     password: selected.password,
+    passphrase: selected.passphrase,
     signal: selected.signal,
   });
   inventoryMatchesSelection(first, selected, "first");
@@ -309,6 +673,7 @@ export async function readStableInventory(selected) {
     endpoint: selected.endpoint,
     username: selected.username,
     password: selected.password,
+    passphrase: selected.passphrase,
     signal: selected.signal,
   });
   inventoryMatchesSelection(second, selected, "second");
@@ -338,6 +703,30 @@ function validateStoredBinding(row) {
     || typeof row.device !== "string" || !DEVICE_RE.test(row.device)
     || !Number.isSafeInteger(row.seq) || row.seq < 0) {
     fail("invalid-binding", "Stored WebDAV binding is malformed.");
+  }
+  let parsedHeader;
+  try { parsedHeader = parseWebdavVaultHeader(row.vaultHeader); } catch {
+    fail("invalid-binding", "Stored WebDAV binding vault header is malformed.");
+  }
+  if (parsedHeader.id !== row.vaultId) {
+    fail("invalid-binding", "Stored WebDAV binding vault id does not match its header.");
+  }
+  if (row.format !== undefined
+    && (!Number.isInteger(row.format) || (row.format !== 2 && row.format !== 4))) {
+    fail("invalid-binding", "Stored WebDAV binding has an unsupported vault format.");
+  }
+  if (parsedHeader.format === 4 && row.format !== 4) {
+    fail("invalid-binding", "Encrypted WebDAV binding has no pinned format-4 identity.");
+  }
+  if (parsedHeader.format === 2 && row.format === 4) {
+    fail("invalid-binding", "Plaintext WebDAV binding claims format 4.");
+  }
+  if (row.format === 4
+    && (typeof row.headerFingerprint !== "string" || !HEX64.test(row.headerFingerprint))) {
+    fail("invalid-binding", "Stored format-4 WebDAV binding has no valid header fingerprint.");
+  }
+  if (row.format !== 4 && row.headerFingerprint !== undefined) {
+    fail("invalid-binding", "Stored plaintext WebDAV binding has an unexpected encryption fingerprint.");
   }
   if (!hasOwn(row, ACCOUNT_FIELD)) {
     fail("account-unverified", "WebDAV binding has no verified account identity; refusing to write.");
@@ -373,7 +762,7 @@ async function findExistingBinding(db, selection) {
   return matched;
 }
 
-function checkBindingScope(binding, selection, inventory, expectedDevice = null) {
+function checkBindingScope(binding, selection, inventory, expectedDevice = null, vaultState = null) {
   if (!isPlainObject(binding) || !hasOwn(binding, ACCOUNT_FIELD)) return false;
   if (typeof binding[ACCOUNT_FIELD] !== "string") return false;
   if (binding.endpoint !== selection.endpoint
@@ -383,6 +772,13 @@ function checkBindingScope(binding, selection, inventory, expectedDevice = null)
     || binding.endpoint !== inventory.endpoint
     || binding.vaultId !== inventory.vault.id
     || !bytesEqual(binding.vaultHeader, inventory.vaultHeader)) return false;
+  const bindingFormat = binding.format === undefined ? 2 : binding.format;
+  if (bindingFormat !== inventory.vault.format) return false;
+  if (bindingFormat === 4) {
+    if (!vaultState || vaultState.format !== 4
+      || typeof binding.headerFingerprint !== "string"
+      || binding.headerFingerprint !== vaultState.fingerprint) return false;
+  }
   if (expectedDevice !== null && binding.device !== expectedDevice) return false;
   return true;
 }
@@ -553,12 +949,12 @@ function buildObservation(previous, inventory, projection, extra = {}) {
   return { version: 1, cursors: cursorsObject, registers: registersObject, eligibility: eligibilityObject };
 }
 
-async function reconcileObservedSidecars(db, listId, selection, inventory, projection) {
+async function reconcileObservedSidecars(db, listId, selection, inventory, projection, vaultState) {
   return runTransaction(db, [BINDINGS, TASKS], "readwrite", async (tx) => {
     const bindingStore = tx.objectStore(BINDINGS);
     const binding = await request(bindingStore.get(listId));
     if (!isPlainObject(binding)) fail("binding-missing", "WebDAV binding disappeared while recording observation.");
-    if (!checkBindingScope(binding, selection, inventory)) {
+    if (!checkBindingScope(binding, selection, inventory, null, vaultState)) {
       fail("binding-changed", "WebDAV binding changed while recording observation.");
     }
     const eligible = new Set(projection.tasks.map((task) => task.remoteId));
@@ -609,7 +1005,7 @@ function localTaskFromProjection(task, listId, id) {
   };
 }
 
-function parseOutboxBatch(record, listId) {
+function parseOutboxBatch(record, listId, expectation = { format: 2, headerFingerprint: null }) {
   if (!isPlainObject(record) || record.listId !== listId
     || typeof record.device !== "string" || !DEVICE_RE.test(record.device)
     || !Number.isSafeInteger(record.seq) || record.seq < 1
@@ -617,6 +1013,25 @@ function parseOutboxBatch(record, listId) {
     || record.path !== `lists/log/${record.device}-${String(record.seq).padStart(10, "0")}.jsonl`
     || !(record.bytes instanceof Uint8Array) || !record.bytes.byteLength) {
     fail("invalid-outbox", "WebDAV pending batch record is malformed.");
+  }
+  const expectedFormat = expectation?.format === 4 ? 4 : 2;
+  if (expectedFormat === 4) {
+    if (record.format !== 4) {
+      fail("invalid-outbox", "WebDAV pending batch record is not a format-4 encrypted batch.");
+    }
+    if (typeof expectation.headerFingerprint !== "string"
+      || !HEX64.test(expectation.headerFingerprint)
+      || record.headerFingerprint !== expectation.headerFingerprint) {
+      fail("header-changed", "WebDAV pending batch encryption header does not match the binding.");
+    }
+    if (record.wireBytes !== undefined) {
+      if (!(record.wireBytes instanceof Uint8Array) || !record.wireBytes.byteLength
+        || record.wireBytes.byteLength !== sealedLength(record.bytes.byteLength)) {
+        fail("invalid-outbox", "WebDAV pending batch sealed wire bytes are malformed.");
+      }
+    }
+  } else if ((record.format !== undefined && record.format !== 2) || record.wireBytes !== undefined) {
+    fail("invalid-outbox", "Plaintext WebDAV pending batch has unexpected encrypted fields.");
   }
   let text;
   try { text = utf8Fatal.decode(record.bytes); } catch {
@@ -668,22 +1083,30 @@ function parseOutboxBatch(record, listId) {
   return { header, changes };
 }
 
-function pendingFieldKeys(records, listId) {
+function pendingFieldKeys(records, listId, expectation) {
   const fields = new Set();
   for (const record of records) {
-    const parsed = parseOutboxBatch(record, listId);
+    const parsed = parseOutboxBatch(record, listId, expectation);
     for (const change of parsed.changes) fields.add(`${change.id}\u0000${change.field}`);
   }
   return fields;
 }
 
+function bindingBatchExpectation(binding) {
+  const format = binding?.format === undefined ? 2 : binding.format;
+  return {
+    format,
+    headerFingerprint: typeof binding?.headerFingerprint === "string" ? binding.headerFingerprint : null,
+  };
+}
+
 async function pullWebdav(db, options) {
-  const { listId, selection, binding: expected, inventory, projection } = options;
+  const { listId, selection, binding: expected, inventory, projection, vaultState } = options;
   return runTransaction(db, ["lists", "tasks", "order", ...WEBDAV_STORES], "readwrite", async (tx) => {
     const bindingStore = tx.objectStore(BINDINGS);
     const binding = await request(bindingStore.get(listId));
     if (!isPlainObject(binding)) return { ok: false, reason: "binding-missing", imported: 0, skippedExtra: 0 };
-    if (!checkBindingScope(binding, selection, inventory)) {
+    if (!checkBindingScope(binding, selection, inventory, null, vaultState)) {
       return { ok: false, reason: "binding-changed", imported: 0, skippedExtra: 0 };
     }
     const list = await request(tx.objectStore("lists").get(listId));
@@ -693,7 +1116,7 @@ async function pullWebdav(db, options) {
     const ackRows = await request(tx.objectStore(ACKS).index("listId").getAll(listId));
     const acked = new Set(ackRows.map((entry) => entry?.path));
     const pendingRows = outboxRows.filter((record) => !acked.has(record?.path));
-    const pendingFields = pendingFieldKeys(pendingRows, listId);
+    const pendingFields = pendingFieldKeys(pendingRows, listId, bindingBatchExpectation(binding));
 
     const sidecars = await request(tx.objectStore(TASKS).index("listId").getAll(listId));
     const allTasks = await request(tx.objectStore("tasks").getAll());
@@ -847,15 +1270,9 @@ function sourceIndex(sources) {
 
 async function validateBatchForUpload(options) {
   const { selection, binding, inventory, projection, snapshot, record, parsed,
-    cursor, freshCapacity, freshBytesRemaining, storedNames, sources } = options;
+    cursor, freshCapacity, freshBytesRemaining, storedNames, sources, vaultState } = options;
   if (record.device !== binding.device) return { ok: false, code: "identity-mismatch" };
-  if (binding.endpoint !== selection.endpoint
-    || binding.vaultId !== selection.vaultId
-    || binding.remoteListId !== selection.listId
-    || binding[ACCOUNT_FIELD] !== selection.account
-    || binding.endpoint !== inventory.endpoint
-    || binding.vaultId !== inventory.vault.id
-    || !bytesEqual(binding.vaultHeader, inventory.vaultHeader)) {
+  if (!checkBindingScope(binding, selection, inventory, record.device, vaultState)) {
     return { ok: false, code: "binding-changed" };
   }
 
@@ -885,10 +1302,20 @@ async function validateBatchForUpload(options) {
   const fileName = `${record.device}-${String(record.seq).padStart(10, "0")}.jsonl`;
   if (storedNames.has(fileName)) {
     if (!(cursor >= record.seq)) return { ok: false, code: "sequence-mismatch" };
-    const digest = await sha256Hex(new Uint8Array(record.bytes));
+    // For format 4 the stored object is the exact persisted sealed wire bytes;
+    // matching its raw digest proves it is our pending batch, not a plaintext
+    // or differently-sealed collision at the same path.
+    let expectedStored = record.bytes;
+    if (vaultState?.format === 4) {
+      if (!(record.wireBytes instanceof Uint8Array) || !record.wireBytes.byteLength) {
+        return { ok: false, code: "foreign-collision" };
+      }
+      expectedStored = record.wireBytes;
+    }
+    const digest = await sha256Hex(new Uint8Array(expectedStored));
     const entries = sources.get(`${record.device}\u0000${record.seq}\u0000${fileName}`) ?? [];
     const matching = entries.filter((source) => source.root === "lists"
-      && source.size === record.bytes.byteLength && source.sha256 === digest);
+      && source.size === expectedStored.byteLength && source.sha256 === digest);
     if (entries.length !== 1 || matching.length !== 1) {
       return { ok: false, code: "foreign-collision" };
     }
@@ -898,9 +1325,12 @@ async function validateBatchForUpload(options) {
     // The reader's conservative fresh-file capacity covers its global file and
     // source/response byte budgets. Without it, or when it is exhausted, only
     // exact recovery of an already stored slot is allowed.
+    const requiredBytes = vaultState?.format === 4
+      ? sealedLength(record.bytes.byteLength)
+      : record.bytes.byteLength;
     if (!Number.isSafeInteger(freshCapacity) || freshCapacity < 1
       || !Number.isSafeInteger(freshBytesRemaining)
-      || record.bytes.byteLength > freshBytesRemaining) {
+      || requiredBytes > freshBytesRemaining) {
       return { ok: false, code: "append-capacity" };
     }
   }
@@ -1005,13 +1435,23 @@ async function mergeChangesInTransaction(tx, context, changes) {
   return { ok: true, reason: null };
 }
 
-function recordIdentityMatches(stored, expected, listId) {
+function recordIdentityMatches(stored, expected, listId, wireBytes = null, expectation = { format: 2, headerFingerprint: null }) {
   if (!isPlainObject(stored) || stored.listId !== listId
     || stored.device !== expected.device || stored.seq !== expected.seq
     || stored.path !== expected.path || !(stored.bytes instanceof Uint8Array)) return false;
   if (!(expected.bytes instanceof Uint8Array) || stored.bytes.byteLength !== expected.bytes.byteLength) return false;
   for (let i = 0; i < stored.bytes.byteLength; i += 1) {
     if (stored.bytes[i] !== expected.bytes[i]) return false;
+  }
+  if (expectation.format === 4) {
+    if (stored.format !== 4 || stored.headerFingerprint !== expectation.headerFingerprint) return false;
+    if (!(wireBytes instanceof Uint8Array) || !(stored.wireBytes instanceof Uint8Array)
+      || stored.wireBytes.byteLength !== wireBytes.byteLength) return false;
+    for (let i = 0; i < wireBytes.byteLength; i += 1) {
+      if (stored.wireBytes[i] !== wireBytes[i]) return false;
+    }
+  } else if ((stored.format !== undefined && stored.format !== 2) || stored.wireBytes !== undefined) {
+    return false;
   }
   return true;
 }
@@ -1034,18 +1474,19 @@ async function writeMergeCaches(tx, context) {
 }
 
 async function commitAckedBatch(db, options) {
-  const { listId, selection, inventory, projection, record, parsed, bytes } = options;
+  const { listId, selection, inventory, projection, record, parsed, bytes, wireBytes, vaultState } = options;
   return runTransaction(db, ["tasks", BINDINGS, OUTBOX, ACKS, TASKS], "readwrite", async (tx) => {
     const bindingStore = tx.objectStore(BINDINGS);
     const binding = await request(bindingStore.get(listId));
     if (!isPlainObject(binding)) return { ok: false, reason: "binding-missing" };
-    if (!checkBindingScope(binding, selection, inventory, record.device)) {
+    if (!checkBindingScope(binding, selection, inventory, record.device, vaultState)) {
       return { ok: false, reason: "binding-changed" };
     }
     const outboxStore = tx.objectStore(OUTBOX);
     const ackStore = tx.objectStore(ACKS);
+    const expectation = bindingBatchExpectation(binding);
     const storedRecord = await request(outboxStore.get(record.path));
-    if (!recordIdentityMatches(storedRecord, { ...record, bytes }, listId)) {
+    if (!recordIdentityMatches(storedRecord, { ...record, bytes }, listId, wireBytes ?? null, expectation)) {
       return { ok: false, reason: "outbox-mismatch" };
     }
     const existingAck = await request(ackStore.get(record.path));
@@ -1061,7 +1502,7 @@ async function commitAckedBatch(db, options) {
     const acked = new Set(ackRows.map((entry) => entry?.path));
     acked.add(record.path);
     const pendingRows = outboxRows.filter((entry) => !acked.has(entry?.path));
-    const pendingFields = pendingFieldKeys(pendingRows, listId);
+    const pendingFields = pendingFieldKeys(pendingRows, listId, expectation);
     const context = {
       listId,
       remoteTasks: new Map(projection.tasks.map((task) => [task.remoteId, task])),
@@ -1096,12 +1537,12 @@ async function commitAckedBatch(db, options) {
 }
 
 async function replayAckedMerges(db, options) {
-  const { listId, selection, inventory, projection } = options;
+  const { listId, selection, inventory, projection, vaultState } = options;
   return runTransaction(db, ["tasks", BINDINGS, OUTBOX, ACKS, TASKS], "readwrite", async (tx) => {
     const bindingStore = tx.objectStore(BINDINGS);
     const binding = await request(bindingStore.get(listId));
     if (!isPlainObject(binding)) return { ok: false, reason: "binding-missing", replayed: 0 };
-    if (!checkBindingScope(binding, selection, inventory)) {
+    if (!checkBindingScope(binding, selection, inventory, null, vaultState)) {
       return { ok: false, reason: "binding-changed", replayed: 0 };
     }
     const mergedSeq = binding.mergedSeq === undefined ? 0 : binding.mergedSeq;
@@ -1119,8 +1560,9 @@ async function replayAckedMerges(db, options) {
         && record.seq > mergedSeq && ackByPath.has(record.path))
       .sort((left, right) => left.seq - right.seq || (left.path < right.path ? -1 : 1));
     if (!ackedRecords.length) return { ok: true, reason: null, replayed: 0 };
+    const expectation = bindingBatchExpectation(binding);
     const pendingRows = outboxRows.filter((record) => !ackByPath.has(record?.path));
-    const pendingFields = pendingFieldKeys(pendingRows, listId);
+    const pendingFields = pendingFieldKeys(pendingRows, listId, expectation);
     const context = {
       listId,
       remoteTasks: new Map(projection.tasks.map((task) => [task.remoteId, task])),
@@ -1135,7 +1577,7 @@ async function replayAckedMerges(db, options) {
       if (record.listId !== listId || record.device !== binding.device) {
         return { ok: false, reason: "identity-mismatch", replayed: 0 };
       }
-      const parsed = parseOutboxBatch(record, listId);
+      const parsed = parseOutboxBatch(record, listId, expectation);
       const ack = ackByPath.get(record.path);
       if (!isPlainObject(ack) || ack.path !== record.path || ack.listId !== listId
         || ack.device !== record.device || ack.seq !== record.seq
@@ -1165,28 +1607,271 @@ export async function inspectWebdavVault(options) {
     endpoint,
     username: credentials.username,
     password: credentials.password,
+    passphrase: input.passphrase,
     signal: input.signal,
   });
   return {
     vaultId: inventory.vault.id,
+    format: inventory.vault.format,
     lists: nativeListSummaries(inventory),
   };
 }
 
+// Explicit verified local binding re-pin after a format-4 passphrase rotation.
+// The remote header has already been rewrapped (same vault id and data key) by
+// the rotation step; call this before syncWebdavList. It refuses downgrades,
+// different keys, account/endpoint changes, rollback, stale inventory, altered
+// outbox batches and concurrent local changes. No network writes and no
+// passphrase/key persistence occur. `syncWebdavList` itself still fails closed
+// on any changed header until this step has committed.
+export async function repinWebdavBinding(db, selection) {
+  if (!db || typeof db.transaction !== "function") {
+    throw new TypeError("repinWebdavBinding requires an IndexedDB database.");
+  }
+  const selected = normalizeSelection(selection);
+  return withVaultLock(identityValue(selected), selected.signal, async () => {
+    const existing = await findExistingBinding(db, selected);
+    if (!existing) {
+      fail("binding-missing", "No WebDAV binding exists for the selected list; nothing to re-pin.");
+    }
+    const existingFormat = existing.format === undefined ? 2 : existing.format;
+    if (existingFormat !== 4) {
+      fail("unsupported-vault", "Only format-4 encrypted WebDAV bindings can be re-pinned; plaintext migration is not supported.");
+    }
+    let existingParsed;
+    try { existingParsed = parseWebdavVaultHeader(existing.vaultHeader); } catch {
+      fail("invalid-binding", "Stored WebDAV binding vault header is malformed.");
+    }
+    if (existingParsed.format !== 4 || existingParsed.id !== existing.vaultId) {
+      fail("invalid-binding", "Stored WebDAV binding is not a format-4 header for its vault.");
+    }
+    const second = await readStableInventory(selected);
+    const vaultState = await unlockVaultContext(second, selected.passphrase);
+    if (vaultState.format !== 4 || second.vault.format !== 4) {
+      fail("vault-changed", "WebDAV vault is no longer format 4; refusing a format downgrade during re-pin.");
+    }
+    if (second.endpoint !== existing.endpoint || second.vault.id !== existing.vaultId
+      || existing.remoteListId !== selected.listId || existing.endpoint !== selected.endpoint
+      || existing.vaultId !== selected.vaultId
+      || existing[ACCOUNT_FIELD] !== selected.account) {
+      fail("vault-changed", "WebDAV vault or account identity changed for the existing binding; refusing to re-pin.");
+    }
+    const projection = projectionFor(second, selected.listId);
+    // Authenticate the old persisted pin with the current unlocked data key
+    // (the private pin subkey is derived from that same data key and never
+    // leaves the codec). A new header wrapping a different key fails here.
+    const oldWrapped = {
+      salt: existingParsed.header.salt,
+      nonce: existingParsed.header.nonce,
+      key: existingParsed.header.key,
+    };
+    let pinMatches = false;
+    try {
+      pinMatches = await vaultState.seal.matchesHeaderPin(oldWrapped, existing.headerFingerprint);
+    } catch {
+      pinMatches = false;
+    }
+    if (!pinMatches) {
+      fail("key-mismatch", "The rotated format-4 header does not wrap the data key pinned by the local binding; refusing to re-pin.");
+    }
+    if (selected.signal?.aborted) fail("aborted", "WebDAV re-pin was cancelled.");
+
+    const state = await loadWebdavBindingRepinState(db, existing.listId);
+    if (!state || !isPlainObject(state.binding)) {
+      fail("binding-missing", "WebDAV binding disappeared while preparing re-pin.");
+    }
+    const currentFormat = state.binding.format === undefined ? 2 : state.binding.format;
+    if (currentFormat !== 4 || state.binding.listId !== existing.listId
+      || state.binding.endpoint !== selected.endpoint
+      || state.binding.vaultId !== selected.vaultId
+      || state.binding.remoteListId !== selected.listId
+      || state.binding[ACCOUNT_FIELD] !== selected.account) {
+      fail("binding-changed", "WebDAV binding changed while preparing re-pin.");
+    }
+    const alreadyTarget = bytesEqual(state.binding.vaultHeader, second.vaultHeader)
+      && state.binding.headerFingerprint === vaultState.fingerprint;
+    let expectedFingerprint;
+    if (alreadyTarget) {
+      expectedFingerprint = vaultState.fingerprint;
+    } else {
+      if (!bytesEqual(state.binding.vaultHeader, existing.vaultHeader)
+        || state.binding.headerFingerprint !== existing.headerFingerprint) {
+        fail("binding-changed", "WebDAV binding changed while preparing re-pin.");
+      }
+      expectedFingerprint = state.binding.headerFingerprint;
+    }
+    verifyObservedCursorsAndRegisters(state.binding.observed, second);
+    verifyObservedEligibility(state.binding.observed, second, projection);
+    if (selected.signal?.aborted) fail("aborted", "WebDAV re-pin was cancelled.");
+
+    if (!Number.isSafeInteger(state.binding.seq) || state.binding.seq < 0) {
+      fail("invalid-binding", "Stored WebDAV binding sequence is malformed; refusing to re-pin.");
+    }
+    let mergedSeq = 0;
+    if (state.binding.mergedSeq !== undefined) {
+      if (!Number.isSafeInteger(state.binding.mergedSeq) || state.binding.mergedSeq < 0
+        || state.binding.mergedSeq > state.binding.seq) {
+        fail("invalid-binding", "Stored WebDAV binding merged sequence is malformed; refusing to re-pin.");
+      }
+      mergedSeq = state.binding.mergedSeq;
+    }
+    const ackByPath = new Map();
+    for (const ack of state.acks) {
+      if (!isPlainObject(ack) || ack.listId !== state.binding.listId
+        || typeof ack.path !== "string" || !ack.path
+        || typeof ack.device !== "string" || !DEVICE_RE.test(ack.device)
+        || !Number.isSafeInteger(ack.seq) || ack.seq < 1
+        || !Number.isSafeInteger(ack.byteLength) || ack.byteLength < 1) {
+        fail("ack-mismatch", "Stored WebDAV ACK is malformed; refusing to re-pin.");
+      }
+      if (ackByPath.has(ack.path)) {
+        fail("ack-mismatch", "Stored WebDAV ACKs have duplicate paths; refusing to re-pin.");
+      }
+      ackByPath.set(ack.path, ack);
+    }
+    let wireVerified = 0;
+    const outboxByPath = new Map();
+    for (const record of state.outbox) {
+      const plaintextHistory = Boolean(record)
+        && (record.format === undefined || record.format === 2);
+      let kind;
+      if (plaintextHistory) {
+        if (!Number.isSafeInteger(record.seq) || record.seq < 1 || record.seq > mergedSeq) {
+          fail("invalid-outbox", "Unmerged plaintext outbox batch cannot remain in a format-4 binding; refusing to re-pin.");
+        }
+        if (record.headerFingerprint !== undefined || record.wireBytes !== undefined) {
+          fail("invalid-outbox", "Historical plaintext outbox batch has unexpected encrypted fields; refusing to re-pin.");
+        }
+        parseOutboxBatch(record, state.binding.listId, { format: 2, headerFingerprint: null });
+        const ack = ackByPath.get(record.path);
+        if (!ack || ack.listId !== state.binding.listId || ack.device !== record.device
+          || ack.seq !== record.seq || ack.byteLength !== record.bytes.byteLength) {
+          fail("ack-mismatch", "Historical plaintext outbox batch lacks an exact ACK receipt; refusing to re-pin.");
+        }
+        if (ack.format !== undefined || ack.headerFingerprint !== undefined || ack.wireBytes !== undefined) {
+          fail("header-changed", "Historical plaintext ACK has unexpected encrypted fields; refusing to re-pin.");
+        }
+        kind = "history2";
+      } else {
+        parseOutboxBatch(record, state.binding.listId, {
+          format: 4,
+          headerFingerprint: expectedFingerprint,
+        });
+        kind = "format4";
+      }
+      let physical;
+      try { physical = await vaultState.seal.physicalPath(record.path); } catch {
+        fail("invalid-outbox", "WebDAV staged batch path is not valid for the current vault.");
+      }
+      if (physical !== record.path) {
+        fail("invalid-outbox", "WebDAV staged batch path no longer maps to its original logical path.");
+      }
+      if (kind === "format4" && record.wireBytes !== undefined) {
+        let opened;
+        try {
+          opened = vaultState.seal.open(record.path, new Uint8Array(record.wireBytes));
+        } catch {
+          opened = null;
+        }
+        if (!(opened instanceof Uint8Array) || !bytesEqual(opened, record.bytes)) {
+          fail("wire-mismatch", "A staged encrypted batch does not open to its original plaintext at its original path; refusing to re-pin.");
+        }
+        wireVerified += 1;
+      }
+      if (outboxByPath.has(record.path)) {
+        fail("invalid-outbox", "Stored WebDAV outbox batches have duplicate paths; refusing to re-pin.");
+      }
+      outboxByPath.set(record.path, { record, kind });
+    }
+    for (const ack of state.acks) {
+      const entry = outboxByPath.get(ack.path);
+      if (!entry) {
+        fail("ack-mismatch", "Stored WebDAV ACK has no matching outbox batch; refusing to re-pin.");
+      }
+      const record = entry.record;
+      if (record.device !== ack.device || record.seq !== ack.seq
+        || record.bytes.byteLength !== ack.byteLength) {
+        fail("ack-mismatch", "Stored WebDAV ACK does not match its immutable outbox batch; refusing to re-pin.");
+      }
+      if (entry.kind === "history2") continue;
+      if (hasOwn(ack, "headerFingerprint") && ack.headerFingerprint !== expectedFingerprint) {
+        fail("header-changed", "Stored WebDAV ACK encryption header does not match the binding; refusing to re-pin.");
+      }
+    }
+
+    if (alreadyTarget) {
+      return {
+        repinned: false,
+        unchanged: true,
+        listId: selected.listId,
+        vaultId: selected.vaultId,
+        format: 4,
+        fromFingerprint: expectedFingerprint,
+        toFingerprint: expectedFingerprint,
+        outboxUpdated: 0,
+        acksUpdated: 0,
+        wireVerified,
+      };
+    }
+    const fromFingerprint = state.binding.headerFingerprint;
+    const toFingerprint = vaultState.fingerprint;
+    const committed = await commitWebdavBindingRepin(db, {
+      listId: state.binding.listId,
+      endpoint: selected.endpoint,
+      vaultId: selected.vaultId,
+      account: selected.account,
+      fromVaultHeader: new Uint8Array(state.binding.vaultHeader),
+      fromHeaderFingerprint: fromFingerprint,
+      toVaultHeader: new Uint8Array(second.vaultHeader),
+      toHeaderFingerprint: toFingerprint,
+      binding: state.binding,
+      outbox: state.outbox,
+      acks: state.acks,
+    });
+    if (!committed.ok) {
+      if (committed.reason === "binding-missing") {
+        fail("binding-missing", "WebDAV binding disappeared during re-pin; no changes were made.");
+      }
+      if (committed.reason === "concurrent-change") {
+        fail("concurrent-change", "WebDAV binding, outbox or ACK rows changed during re-pin; no changes were made.");
+      }
+      fail(committed.reason ?? "repin-failed", "WebDAV binding re-pin was refused; no changes were made.");
+    }
+    return {
+      repinned: committed.applied,
+      unchanged: !committed.applied,
+      listId: selected.listId,
+      vaultId: selected.vaultId,
+      format: 4,
+      fromFingerprint: committed.fromFingerprint,
+      toFingerprint: committed.toFingerprint,
+      outboxUpdated: committed.outboxUpdated,
+      acksUpdated: committed.acksUpdated,
+      wireVerified,
+    };
+  });
+}
+
+// Explicit alias for callers that name the rotation context in the API.
+export const repinWebdavBindingAfterRotation = repinWebdavBinding;
+
 // Explicit manual sync pass for one selected native list.
-// selection: {endpoint, username, password, vaultId, listId, signal}.
+// selection: {endpoint, username, password, passphrase, vaultId, listId, signal}.
 // Returns counts {imported, uploaded, pending, skipped, failed} plus status.
-// Never persists the password; a fresh binding records only the account name.
+// Never persists the password or passphrase; a fresh binding records only the
+// account name, the pinned exact header and (for format 4) its key fingerprint.
 export async function syncWebdavList(db, selection) {
   if (!db || typeof db.transaction !== "function") {
     throw new TypeError("syncWebdavList requires an IndexedDB database.");
   }
   const selected = normalizeSelection(selection);
   return withVaultLock(identityValue(selected), selected.signal, async () => {
+    await requireWebdavWriteReady(selected.endpoint);
     const existing = await findExistingBinding(db, selected);
     const initialMaxSeq = existing ? existing.seq : 0;
 
     const second = await readStableInventory(selected);
+    const vaultState = await unlockVaultContext(second, selected.passphrase);
     const projection = projectionFor(second, selected.listId);
     let listId;
     let binding;
@@ -1205,6 +1890,7 @@ export async function syncWebdavList(db, selection) {
         vaultHeader: second.vaultHeader,
         account: selected.account,
         observed: initialObserved,
+        ...(vaultState.format === 4 ? { headerFingerprint: vaultState.fingerprint } : {}),
       });
       listId = created.list.id;
       binding = created.binding;
@@ -1227,17 +1913,21 @@ export async function syncWebdavList(db, selection) {
 
     binding = existing;
     listId = binding.listId;
+    const bindingFormat = binding.format === undefined ? 2 : binding.format;
     if (binding.endpoint !== second.endpoint
       || binding.vaultId !== second.vault.id
-      || !bytesEqual(binding.vaultHeader, second.vaultHeader)) {
-      fail("vault-changed", "WebDAV vault changed for the existing binding; refusing to write.");
+      || bindingFormat !== second.vault.format
+      || !bytesEqual(binding.vaultHeader, second.vaultHeader)
+      || (vaultState.format === 4
+        && (binding.headerFingerprint !== vaultState.fingerprint))) {
+      fail("vault-changed", "WebDAV vault format, header or key changed for the existing binding; refusing to write.");
     }
     verifyObservedCursorsAndRegisters(binding.observed, second);
     verifyObservedEligibility(binding.observed, second, projection);
     if (selected.signal?.aborted) fail("aborted", "WebDAV sync was cancelled.");
 
     const replayed = await replayAckedMerges(db, {
-      listId, selection: selected, inventory: second, projection,
+      listId, selection: selected, inventory: second, projection, vaultState,
     });
     if (!replayed.ok) {
       const pending = (await listPendingWebdavBatches(db, listId)).length;
@@ -1251,7 +1941,7 @@ export async function syncWebdavList(db, selection) {
       };
     }
     const pulled = await pullWebdav(db, {
-      listId, selection: selected, binding, inventory: second, projection,
+      listId, selection: selected, binding, inventory: second, projection, vaultState,
     });
     if (!pulled.ok) {
       const pending = (await listPendingWebdavBatches(db, listId)).length;
@@ -1281,7 +1971,8 @@ export async function syncWebdavList(db, selection) {
     };
     let cursor = readCursor(currentInventory);
     let freshCapacity = currentInventory.appendCapacity;
-    let freshBytesRemaining = MAX_FRESH_BYTES_PER_PASS;
+    const freshWireBudget = vaultState.format === 4 ? MAX_SEALED_BATCH_BYTES : MAX_FRESH_BYTES_PER_PASS;
+    let freshBytesRemaining = freshWireBudget;
     let storedNames = new Set(currentInventory.collections?.["lists/log"]?.names ?? []);
     let sources = sourceIndex(currentInventory.sources ?? []);
     let snapshot = await loadWebdavSnapshot(db, listId);
@@ -1309,19 +2000,19 @@ export async function syncWebdavList(db, selection) {
           const fresh = await readStableInventory(selected);
           const freshProjection = projectionFor(fresh, selected.listId);
           const freshBinding = await loadWebdavBinding(db, listId);
-          if (!freshBinding || !checkBindingScope(freshBinding, selected, fresh)) {
+          if (!freshBinding || !checkBindingScope(freshBinding, selected, fresh, null, vaultState)) {
             failed += 1;
             stopReason = "refused:binding-changed";
             break;
           }
           verifyObservedCursorsAndRegisters(freshBinding.observed, fresh);
           verifyObservedEligibility(freshBinding.observed, fresh, freshProjection);
-          await reconcileObservedSidecars(db, listId, selected, fresh, freshProjection);
+          await reconcileObservedSidecars(db, listId, selected, fresh, freshProjection, vaultState);
           currentInventory = fresh;
           currentProjection = freshProjection;
           cursor = readCursor(currentInventory);
           freshCapacity = currentInventory.appendCapacity;
-          freshBytesRemaining = MAX_FRESH_BYTES_PER_PASS;
+          freshBytesRemaining = freshWireBudget;
           storedNames = new Set(currentInventory.collections?.["lists/log"]?.names ?? []);
           sources = sourceIndex(currentInventory.sources ?? []);
           snapshot = await loadWebdavSnapshot(db, listId);
@@ -1338,18 +2029,18 @@ export async function syncWebdavList(db, selection) {
           break;
         }
       }
+      const currentBinding = await loadWebdavBinding(db, listId);
+      if (!currentBinding || !checkBindingScope(currentBinding, selected, currentInventory, record.device, vaultState)) {
+        failed += 1;
+        stopReason = "refused:binding-changed";
+        break;
+      }
       let parsed;
       try {
-        parsed = parseOutboxBatch(record, listId);
+        parsed = parseOutboxBatch(record, listId, bindingBatchExpectation(currentBinding));
       } catch (error) {
         failed += 1;
         stopReason = `refused:${error?.code ?? "invalid-outbox"}`;
-        break;
-      }
-      const currentBinding = await loadWebdavBinding(db, listId);
-      if (!currentBinding || !checkBindingScope(currentBinding, selected, currentInventory, record.device)) {
-        failed += 1;
-        stopReason = "refused:binding-changed";
         break;
       }
       const fileName = `${record.device}-${String(record.seq).padStart(10, "0")}.jsonl`;
@@ -1367,6 +2058,7 @@ export async function syncWebdavList(db, selection) {
         freshBytesRemaining,
         storedNames,
         sources,
+        vaultState,
       });
       if (!checked.ok) {
         failed += 1;
@@ -1374,15 +2066,93 @@ export async function syncWebdavList(db, selection) {
         break;
       }
       const bytes = new Uint8Array(record.bytes);
-      const receipt = await appendWebdavBatch({
-        endpoint: selected.endpoint,
-        username: selected.username,
-        password: selected.password,
-        vaultHeader: new Uint8Array(currentBinding.vaultHeader),
-        path: record.path,
-        bytes,
-        signal: selected.signal,
-      });
+      let wireBytes = null;
+      if (vaultState.format === 4) {
+        const seal = vaultState.seal;
+        if (currentBinding.headerFingerprint !== vaultState.fingerprint) {
+          failed += 1;
+          stopReason = "refused:binding-changed";
+          break;
+        }
+        let physical;
+        try { physical = await seal.physicalPath(record.path); } catch {
+          failed += 1;
+          stopReason = "refused:invalid-path";
+          break;
+        }
+        if (physical !== record.path) {
+          failed += 1;
+          stopReason = "refused:invalid-path";
+          break;
+        }
+        if (record.wireBytes !== undefined) {
+          let opened;
+          try { opened = seal.open(record.path, new Uint8Array(record.wireBytes)); } catch { opened = null; }
+          if (!(opened instanceof Uint8Array) || !bytesEqual(opened, bytes)) {
+            failed += 1;
+            stopReason = "refused:invalid-wire";
+            break;
+          }
+          wireBytes = new Uint8Array(record.wireBytes);
+        } else {
+          let sealedBytes;
+          try { sealedBytes = seal.seal(record.path, bytes); } catch {
+            failed += 1;
+            stopReason = "failed:seal-failed";
+            break;
+          }
+          if (!(sealedBytes instanceof Uint8Array)
+            || sealedBytes.byteLength !== sealedLength(bytes.byteLength)) {
+            failed += 1;
+            stopReason = "failed:seal-failed";
+            break;
+          }
+          let opened;
+          try { opened = seal.open(record.path, sealedBytes); } catch { opened = null; }
+          if (!(opened instanceof Uint8Array) || !bytesEqual(opened, bytes)) {
+            failed += 1;
+            stopReason = "failed:seal-failed";
+            break;
+          }
+          // Persist the exact sealed bytes atomically before any PUT; later
+          // retries reuse them verbatim rather than sealing a fresh prefix.
+          const persisted = await persistWebdavBatchWire(db, {
+            listId,
+            path: record.path,
+            device: record.device,
+            seq: record.seq,
+            bytes,
+            wireBytes: sealedBytes,
+            headerFingerprint: currentBinding.headerFingerprint,
+          });
+          if (!persisted.ok) {
+            failed += 1;
+            stopReason = `refused:${persisted.reason ?? "wire-mismatch"}`;
+            break;
+          }
+          wireBytes = persisted.wireBytes;
+        }
+      }
+      const receipt = vaultState.format === 4
+        ? await appendSealedWebdavBatch({
+          endpoint: selected.endpoint,
+          username: selected.username,
+          password: selected.password,
+          vaultHeader: new Uint8Array(currentBinding.vaultHeader),
+          path: record.path,
+          bytes,
+          wireBytes,
+          signal: selected.signal,
+        })
+        : await appendWebdavBatch({
+          endpoint: selected.endpoint,
+          username: selected.username,
+          password: selected.password,
+          vaultHeader: new Uint8Array(currentBinding.vaultHeader),
+          path: record.path,
+          bytes,
+          signal: selected.signal,
+        });
       const receiptOk = receipt?.state === "acked"
         && receipt.readback === true
         && receipt.path === record.path
@@ -1408,6 +2178,8 @@ export async function syncWebdavList(db, selection) {
         record,
         parsed,
         bytes,
+        wireBytes,
+        vaultState,
       });
       if (!committed.ok) {
         failed += 1;
@@ -1418,7 +2190,9 @@ export async function syncWebdavList(db, selection) {
       cursor = Math.max(cursor, record.seq);
       if (!wasStored) {
         freshCapacity = Math.max(0, freshCapacity - 1);
-        freshBytesRemaining = Math.max(0, freshBytesRemaining - record.bytes.byteLength);
+        const usedBytes = vaultState.format === 4 && wireBytes instanceof Uint8Array
+          ? wireBytes.byteLength : record.bytes.byteLength;
+        freshBytesRemaining = Math.max(0, freshBytesRemaining - usedBytes);
       }
     }
 

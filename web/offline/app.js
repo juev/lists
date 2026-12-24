@@ -217,40 +217,42 @@ class TaskConflictError extends Error {
 async function updateTask(id, apply, options = {}) {
   const expected = options.expected || null;
   const db = await openDB();
-  const tx = db.transaction(taskTransactionStores(), "readwrite");
-  const done = txDone(tx);
-  try {
-    const current = await requestPromise(tx.objectStore("tasks").get(id));
-    if (!current) throw new Error("This task no longer exists.");
-    const updated = apply(current);
-    if (expected) {
-      const conflicts = Object.keys(expected).filter(field =>
-        current[field] !== expected[field] && updated[field] !== current[field]);
-      if (conflicts.length) throw new TaskConflictError(conflicts);
-    }
-    const bound = await webdavBindingFor(tx, current.list);
-    const nextBound = updated.list === current.list ? bound : await webdavBindingFor(tx, updated.list);
-    if (bound || nextBound) {
-      const changed = changedTaskFields(current, updated);
-      if (changed.some(field => field !== "title" && field !== "notes")) {
-        if (changed.includes("done") || changed.includes("wontDo")) throw new Error(WEBDAV_COMPLETE_BLOCKED);
-        throw new Error(WEBDAV_FIELDS_BLOCKED);
+  return webdavStore.withWebdavLocalEditGuard(db, { taskId: id }, async () => {
+    const tx = db.transaction(taskTransactionStores(), "readwrite");
+    const done = txDone(tx);
+    try {
+      const current = await requestPromise(tx.objectStore("tasks").get(id));
+      if (!current) throw new Error("This task no longer exists.");
+      const updated = apply(current);
+      if (expected) {
+        const conflicts = Object.keys(expected).filter(field =>
+          current[field] !== expected[field] && updated[field] !== current[field]);
+        if (conflicts.length) throw new TaskConflictError(conflicts);
       }
-      const sidecar = await webdavTaskFor(tx, id);
-      if (!sidecar || sidecar.taskId !== id || sidecar.listId !== current.list) {
-        throw new Error(WEBDAV_SIDECAR_MISSING);
+      const bound = await webdavBindingFor(tx, current.list);
+      const nextBound = updated.list === current.list ? bound : await webdavBindingFor(tx, updated.list);
+      if (bound || nextBound) {
+        const changed = changedTaskFields(current, updated);
+        if (changed.some(field => field !== "title" && field !== "notes")) {
+          if (changed.includes("done") || changed.includes("wontDo")) throw new Error(WEBDAV_COMPLETE_BLOCKED);
+          throw new Error(WEBDAV_FIELDS_BLOCKED);
+        }
+        const sidecar = await webdavTaskFor(tx, id);
+        if (!sidecar || sidecar.taskId !== id || sidecar.listId !== current.list) {
+          throw new Error(WEBDAV_SIDECAR_MISSING);
+        }
       }
+      tx.objectStore("tasks").put(updated);
+      await caldavStore.recordCaldavEdit(tx, current, updated);
+      await webdavStore.recordWebdavEdit(tx, current, updated);
+      await done;
+      return updated;
+    } catch (err) {
+      try { tx.abort(); } catch {}
+      await done.catch(() => {});
+      throw err;
     }
-    tx.objectStore("tasks").put(updated);
-    await caldavStore.recordCaldavEdit(tx, current, updated);
-    await webdavStore.recordWebdavEdit(tx, current, updated);
-    await done;
-    return updated;
-  } catch (err) {
-    try { tx.abort(); } catch {}
-    await done.catch(() => {});
-    throw err;
-  }
+  });
 }
 const setDone = (id, value) => updateTask(id, current => ({ ...current, done: value, wontDo: false }));
 function notifyChanged() {
@@ -459,7 +461,7 @@ function setMenuOpen(open, { focusToggle = false } = {}) {
   if (els.sidebar) els.sidebar.classList.toggle("open", menuOpen);
   if (els.menuButton) els.menuButton.setAttribute("aria-expanded", menuOpen ? "true" : "false");
   if (!menuOpen && mobileQuery.matches) {
-    for (const panel of [$("caldav-panel"), $("webdav-panel"), $("webdav-attachment-panel")]) {
+    for (const panel of [$("caldav-panel"), $("webdav-panel"), $("webdav-attachment-panel"), $("webdav-migration-panel")]) {
       panel.querySelector("details[open]")?.removeAttribute("open");
     }
   }
@@ -787,10 +789,11 @@ async function inspectWebdavAttachments(selection) {
     endpoint: selection?.endpoint,
     username: credentials.username,
     password: credentials.password,
+    passphrase: selection?.passphrase,
     signal: selection?.signal,
   });
   if (!inventory || inventory.strict !== true || inventory.complete !== true
-    || inventory.vault?.format !== 2 || typeof inventory.vault?.id !== "string" || !inventory.vault.id
+    || ![2, 4].includes(inventory.vault?.format) || typeof inventory.vault?.id !== "string" || !inventory.vault.id
     || typeof inventory.endpoint !== "string" || !inventory.endpoint
     || !(inventory.vaultHeader instanceof Uint8Array) || !(inventory.registers instanceof Map)) {
     throw new Error("WebDAV vault inventory is incomplete.");
@@ -931,6 +934,7 @@ async function downloadWebdavAttachmentForSession(selection) {
       endpoint: session.endpoint,
       username: credentials.username,
       password: credentials.password,
+      passphrase: selection?.passphrase,
       vaultHeader: new Uint8Array(session.vaultHeader),
       metadata: { sha256: attachment.sha256, size: attachment.size },
       signal,
@@ -966,6 +970,46 @@ async function downloadWebdavAttachmentForSession(selection) {
       return { state: "failed", reason: "stored-invalid" };
     }
   });
+}
+
+async function createWebdavAttachmentForSession(selection) {
+  const { sessionId, username, password, passphrase, listId, taskId, file, signal, preview } = selection;
+  const session = attachmentSession(sessionId);
+  return withAttachmentWorkLock(async () => {
+    const {
+      previewWebdavAttachmentCreate,
+      applyWebdavAttachmentCreate,
+      assertWebdavAttachmentTaskNotBound,
+    } = await import("./webdav-attachment-create.mjs");
+    const guard = async ({ endpoint, vaultId, listId: guardListId, taskId: guardTaskId }) => {
+      const db = await openDB();
+      await assertWebdavAttachmentTaskNotBound(db, {
+        endpoint, vaultId, listId: guardListId, taskId: guardTaskId,
+      });
+    };
+    const options = { endpoint: session.endpoint, username, password, passphrase, file, signal, guard };
+    return preview ? applyWebdavAttachmentCreate(options, preview) : previewWebdavAttachmentCreate({
+      ...options, vaultId: session.vaultId, vaultHeader: session.vaultHeader, listId, taskId,
+    });
+  });
+}
+
+async function administerWebdavVault(operation, options) {
+  const { migrateWebdavVault, rotateWebdavPassphrase } = await import("./webdav-migration.mjs");
+  const { preflightWebdavMigrationBindings, finalizeWebdavMigrationBindings } = await import("./webdav-migration-bindings.mjs");
+  const { requireNoStagedWebdavReturns } = await import("./browser-return-run.mjs");
+  const { requireNoStagedWebdavAttachments } = await import("./webdav-attachment-create.mjs");
+  const db = await openDB();
+  const hooks = {
+    beforeMigration: async (info) => {
+      await requireNoStagedWebdavReturns(info.endpoint);
+      await requireNoStagedWebdavAttachments(info.endpoint);
+      if (operation === "migrate") await preflightWebdavMigrationBindings(db, info);
+    },
+  };
+  return operation === "migrate"
+    ? migrateWebdavVault({ ...options, ...hooks, afterMigration: info => finalizeWebdavMigrationBindings(db, info) })
+    : rotateWebdavPassphrase({ ...options, ...hooks });
 }
 
 async function listLocalWebdavAttachments() {
@@ -1141,13 +1185,28 @@ async function init() {
     import("./webdav-panel.mjs").then(({ mountWebdavPanel }) => mountWebdavPanel(webdavPanel, {
       onInspect: async selection => (await import("./webdav-run.mjs")).inspectWebdavVault(selection),
       onSync: async selection => syncAndRefresh((await import("./webdav-run.mjs")).syncWebdavList, selection),
+      onRepin: async selection => (await import("./webdav-run.mjs")).repinWebdavBinding(await openDB(), selection),
     })).catch(() => { webdavPanel.textContent = "WebDAV unavailable."; });
+    const migrationPanel = $("webdav-migration-panel");
+    import("./webdav-migration-panel.mjs").then(({ mountWebdavMigrationPanel }) =>
+      mountWebdavMigrationPanel(migrationPanel, {
+        migrate: options => administerWebdavVault("migrate", options),
+        rotate: options => administerWebdavVault("rotate", options),
+      })).catch(() => { migrationPanel.textContent = "WebDAV migration unavailable."; });
     const attachmentPanel = $("webdav-attachment-panel");
     import("./webdav-attachment-panel.mjs").then(({ mountWebdavAttachmentPanel }) =>
       mountWebdavAttachmentPanel(attachmentPanel, {
         onInspect: inspectWebdavAttachments,
         onAttachments: loadWebdavAttachments,
         onDownload: downloadWebdavAttachmentForSession,
+        onCreateTargets: async ({ sessionId, listId }) => {
+          const { inventory } = attachmentSession(sessionId);
+          if (inventory.vault.format !== 4) return { tasks: [] };
+          const { projectWebdavAttachmentTargets } = await import("./webdav-attachment-create.mjs");
+          return projectWebdavAttachmentTargets(inventory.registers, { listId });
+        },
+        onCreatePreview: createWebdavAttachmentForSession,
+        onCreateAttachment: createWebdavAttachmentForSession,
         onListLocal: listLocalWebdavAttachments,
         onLocalOpen: openLocalWebdavAttachment,
         onLocalSave: saveLocalWebdavAttachment,

@@ -1,17 +1,23 @@
-// Durable IndexedDB bookkeeping for the plaintext WebDAV write slice (WW1–WW4).
-// Records contain no passwords, authorization headers or other credentials.
+// Durable IndexedDB bookkeeping for the WebDAV write slice (WW1–WW4, WW8).
+// Records contain no passwords, passphrases, authorization headers, keys or
+// other credentials. Format-4 bindings pin a session header fingerprint and
+// pending batches keep the exact sealed wire bytes once prepared for upload.
 //
 // Version-3 stores (createWebdavStores is idempotent, call from onupgradeneeded):
 //   webdavBindings, keyPath listId:
-//     {listId, endpoint, vaultId, vaultHeader: Uint8Array, remoteListId,
-//      remoteList, maxStamp, device, seq, hlc: {ms, counter}, account, observed?}
+//     {listId, endpoint, vaultId, vaultHeader: Uint8Array, format: 2 | 4,
+//      headerFingerprint?, remoteListId, remoteList, maxStamp, device, seq,
+//      hlc: {ms, counter}, account, observed?}
 //     One explicitly selected native list is bound to a dedicated fresh local
 //     list. `device` is a stable independent lower-case 12-hex id; `seq` is the
 //     last allocated log sequence (0 before the first edit); `hlc` is the last
 //     native hybrid-clock state after observing stored/remote max stamps.
 //     `account` is the exact normalized account identity string passed by the
-//     caller (empty string for no credentials; never a password). `observed` is
-//     the runner's complete prior-observation witness {version: 1, cursors,
+//     caller (empty string for no credentials; never a password). `format` is
+//     the vault format pinned from the exact header bytes; a format-4 binding
+//     also pins `headerFingerprint`, the codec session HMAC over the public
+//     format/vault/wrapped fields (it changes on rewrap and fails closed).
+//     `observed` is the runner's complete prior-observation witness {version: 1, cursors,
 //     registers, eligibility}, cloned synchronously at create time when supplied.
 //   webdavTasks, keyPath taskId:
 //     {taskId, listId, remoteId, remoteTask, inactive?}
@@ -22,10 +28,14 @@
 //     `inactive: true` while keeping the last valid `remoteTask` baseline; the
 //     edit hook refuses inactive tasks before writing task, seq or outbox rows.
 //   webdavOutbox, keyPath path:
-//     {path, listId, device, seq, count, bytes: Uint8Array}
-//     Immutable packed format-2 log batch. Bytes are exact UTF-8 JSONL and are
-//     never rewritten; adding a batch and advancing binding seq/hlc happen in
-//     the caller's single readwrite transaction, so aborting leaves no gap.
+//     {path, listId, device, seq, count, bytes: Uint8Array, format?,
+//      headerFingerprint?, wireBytes?}
+//     Immutable packed log batch. `bytes` are exact UTF-8 JSONL and are never
+//     rewritten; adding a batch and advancing binding seq/hlc happen in the
+//     caller's single readwrite transaction, so aborting leaves no gap. A
+//     format-4 batch pins its binding header fingerprint and gains exact
+//     immutable `wireBytes` (sealed before PUT) through one atomic update;
+//     retries reuse those exact bytes and never re-seal.
 //   webdavAcks, keyPath path:
 //     {path, listId, device, seq, byteLength}
 //     Immutable receipt proving an exact pending batch was verified. The
@@ -33,8 +43,11 @@
 //
 // Edit hook shape for integration: include ["tasks", "order", ...WEBDAV_STORES]
 // in the task readwrite transaction, put the updated task, then await
-// recordWebdavEdit(tx, previous, next). It returns null for unrelated tasks or
-// unchanged title/notes. The coordinator reads the binding + oldest pending
+// recordWebdavEdit(tx, previous, next). Wrap the local edit transaction in
+// withWebdavLocalEditGuard(db, { listId | taskId }, work) so bound edits take
+// the shared vault Web Lock and fail closed while migration progress is active
+// or retained; unbound local lists bypass the guard. It returns null for
+// unrelated tasks or unchanged title/notes. The coordinator reads the binding + oldest pending
 // batch, calls webdav-append.mjs with the binding's endpoint/vaultHeader/path/
 // bytes, then calls acknowledgeWebdavBatch with that exact record identity.
 
@@ -98,6 +111,12 @@ const MAX_SEQUENCE = 9_999_999_999;
 const MAX_VAULT_BYTES = 512;
 const utf8 = new TextEncoder();
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const B64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const SEALED_OVERHEAD = 23;
+const SEALED_CHUNK = 64 * 1024;
+const SEALED_TAG = 16;
+const sealedWireLength = (plain) => SEALED_OVERHEAD + plain + Math.ceil(plain / SEALED_CHUNK) * SEALED_TAG;
 
 function cloneJson(value) {
   if (Array.isArray(value)) return value.map(cloneJson);
@@ -105,6 +124,53 @@ function cloneJson(value) {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneJson(item)]));
   }
   return value;
+}
+
+function cloneRepinValue(value) {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (Array.isArray(value)) return value.map(cloneRepinValue);
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = cloneRepinValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function repinValueEqual(left, right) {
+  if (left === right) return true;
+  if (left instanceof Uint8Array || right instanceof Uint8Array) {
+    if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array)
+      || left.byteLength !== right.byteLength) return false;
+    for (let index = 0; index < left.byteLength; index += 1) {
+      if (left[index] !== right[index]) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!repinValueEqual(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  if (isPlainObject(left) && isPlainObject(right)) {
+    const leftKeys = Object.keys(left);
+    if (leftKeys.length !== Object.keys(right).length) return false;
+    for (const key of leftKeys) {
+      if (!hasOwn(right, key) || !repinValueEqual(left[key], right[key])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function repinRowsByPath(rows) {
+  return rows.slice().sort((left, right) => {
+    const leftPath = typeof left?.path === "string" ? left.path : "";
+    const rightPath = typeof right?.path === "string" ? right.path : "";
+    return leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0;
+  });
 }
 
 function isLoopbackHost(hostname) {
@@ -142,7 +208,26 @@ function canonicalEndpoint(input) {
   return url.href;
 }
 
-function vaultHeaderValue(input) {
+function decodeHeaderBase64(text, label) {
+  if (typeof text !== "string" || !B64.test(text)) {
+    fail("malformed-vault", `WebDAV vault header ${label} is malformed.`);
+  }
+  let binary;
+  try { binary = atob(text); } catch {
+    fail("malformed-vault", `WebDAV vault header ${label} is malformed.`);
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  if (btoa(binary) !== text) {
+    fail("malformed-vault", `WebDAV vault header ${label} is malformed.`);
+  }
+  return bytes;
+}
+
+// Parse and validate exact `lists/vault.json` bytes for formats 2 and 4.
+// Format-4 wrapped fields are checked structurally here; the codec performs
+// authentication and yields the session fingerprint that bindings pin.
+export function parseWebdavVaultHeader(input) {
   let bytes;
   if (typeof input === "string") bytes = utf8.encode(input);
   else if (input instanceof Uint8Array) bytes = new Uint8Array(input);
@@ -161,13 +246,30 @@ function vaultHeaderValue(input) {
   if (!isPlainObject(value) || !Number.isInteger(value.format)) {
     fail("malformed-vault", "WebDAV vault header is malformed.");
   }
-  if (value.format === 4) fail("encrypted-vault", "Encrypted WebDAV vaults are not supported.");
-  if (value.format !== 2) fail("unsupported-vault", "Only plaintext format-2 WebDAV vaults are supported.");
+  if (value.format !== 2 && value.format !== 4) {
+    fail("unsupported-vault", "Only plaintext format-2 and encrypted format-4 WebDAV vaults are supported.");
+  }
+  const allowed = value.format === 4
+    ? ["format", "vault", "salt", "nonce", "key"]
+    : ["format", "vault"];
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) {
+      fail("malformed-vault", "WebDAV vault header has an unexpected field.");
+    }
+  }
   if (typeof value.vault !== "string" || !value.vault || value.vault.length > 128
     || CONTROL_RE.test(value.vault)) {
     fail("malformed-vault", "WebDAV vault identifier is malformed.");
   }
-  return { bytes, id: value.vault };
+  if (value.format === 4) {
+    const salt = decodeHeaderBase64(value.salt, "salt");
+    const nonce = decodeHeaderBase64(value.nonce, "nonce");
+    const key = decodeHeaderBase64(value.key, "key");
+    if (salt.byteLength < 8 || nonce.byteLength !== 24 || key.byteLength !== 48) {
+      fail("malformed-vault", "WebDAV vault wrapped key is malformed.");
+    }
+  }
+  return { bytes, id: value.vault, format: value.format, header: value };
 }
 
 function newHexDevice() {
@@ -486,10 +588,25 @@ export function createWebdavStores(db) {
 // `options.observed` optionally initializes the binding's complete prior-
 // observation witness in that same transaction; it is cloned before any await.
 export async function createWebdavBinding(db, options) {
-  assertOptions(options, new Set(["projection", "endpoint", "vaultHeader", "name", "device", "account", "observed"]), "binding");
+  assertOptions(options, new Set(["projection", "endpoint", "vaultHeader", "name", "device", "account", "observed", "headerFingerprint", "sealFingerprint"]), "binding");
   const projection = validateProjection(options.projection);
   const endpoint = canonicalEndpoint(options.endpoint);
-  const vault = vaultHeaderValue(options.vaultHeader);
+  const vault = parseWebdavVaultHeader(options.vaultHeader);
+  if (options.headerFingerprint !== undefined && options.sealFingerprint !== undefined
+    && options.headerFingerprint !== options.sealFingerprint) {
+    fail("invalid-header-fingerprint", "WebDAV binding header fingerprints disagree.");
+  }
+  const suppliedFingerprint = options.headerFingerprint ?? options.sealFingerprint;
+  if (suppliedFingerprint !== undefined
+    && (typeof suppliedFingerprint !== "string" || !HEX64.test(suppliedFingerprint))) {
+    fail("invalid-header-fingerprint", "WebDAV binding header fingerprint must be 64 lowercase hex digits.");
+  }
+  if (vault.format === 4 && suppliedFingerprint === undefined) {
+    fail("invalid-header-fingerprint", "A format-4 WebDAV binding requires a verified header fingerprint.");
+  }
+  if (vault.format === 2 && suppliedFingerprint !== undefined) {
+    fail("invalid-header-fingerprint", "A plaintext format-2 WebDAV binding must not pin an encryption fingerprint.");
+  }
   const account = options.account === undefined ? undefined : accountValue(options.account);
   const observed = options.observed === undefined ? undefined : observationValue(options.observed);
   const remoteListId = projection.list.remoteId;
@@ -546,6 +663,7 @@ export async function createWebdavBinding(db, options) {
       endpoint,
       vaultId: vault.id,
       vaultHeader: vault.bytes,
+      format: vault.format,
       remoteListId,
       remoteList: cloneJson(projection.list),
       maxStamp: typeof projection.maxStamp === "string" ? projection.maxStamp : null,
@@ -555,6 +673,7 @@ export async function createWebdavBinding(db, options) {
     };
     if (account !== undefined) binding.account = account;
     if (observed !== undefined) binding.observed = observed;
+    if (suppliedFingerprint !== undefined) binding.headerFingerprint = suppliedFingerprint;
 
     await request(lists.put(list));
     await request(tx.objectStore("order").put({ key: `list:${listId}`, value: Date.now() * 1000000 }));
@@ -597,6 +716,119 @@ export async function loadWebdavSnapshot(db, listId) {
   });
 }
 
+// Run a local task edit transaction under the shared WebDAV vault lock when
+// the target list is bound to a native WebDAV vault. The guard loads the
+// binding first (without holding an IndexedDB transaction), acquires the exact
+// vault identity the migration/rotation/sync admin path locks, then checks
+// durable migration progress read-only under that lock before the caller opens
+// its edit transaction. Bound edits are refused while a migration is active
+// (lock busy, including another tab) or while progress is retained
+// (migration-pending), while unbound local lists bypass the guard entirely.
+// The binding is re-read under the lock so a concurrent identity change cannot
+// redirect the edit to another vault.
+export async function withWebdavLocalEditGuard(db, options, work) {
+  assertOptions(options, new Set(["listId", "taskId", "signal"]), "local-edit");
+  if (!db || typeof db.transaction !== "function") {
+    throw new TypeError("WebDAV local edit guard requires an IndexedDB database.");
+  }
+  if (typeof work !== "function") {
+    throw new TypeError("WebDAV local edit guard requires an edit callback.");
+  }
+  if (options.signal !== undefined && options.signal !== null
+    && typeof options.signal.aborted !== "boolean") {
+    throw new TypeError("WebDAV local edit guard signal must be an AbortSignal.");
+  }
+  let listId = options.listId;
+  if (listId !== undefined) {
+    if (typeof listId !== "string" || !listId) {
+      throw new TypeError("WebDAV local edit guard list id must be a non-empty string.");
+    }
+  } else if (typeof options.taskId === "string" && options.taskId) {
+    listId = await runTransaction(db, ["tasks"], "readonly", async (tx) => {
+      const task = await request(tx.objectStore("tasks").get(options.taskId));
+      return typeof task?.list === "string" && task.list ? task.list : null;
+    });
+    if (!listId) return work();
+  } else {
+    throw new TypeError("WebDAV local edit guard requires a listId or taskId.");
+  }
+
+  const binding = await loadWebdavBinding(db, listId);
+  if (!binding) return work();
+
+  const identityOf = (row) => {
+    let endpoint;
+    try { endpoint = canonicalEndpoint(row.endpoint); } catch {
+      fail("invalid-binding", "Stored WebDAV binding endpoint is malformed.");
+    }
+    if (endpoint !== row.endpoint) {
+      fail("invalid-binding", "Stored WebDAV binding endpoint is not canonical.");
+    }
+    if (typeof row.vaultId !== "string" || !row.vaultId || row.vaultId.length > 128
+      || CONTROL_RE.test(row.vaultId)) {
+      fail("invalid-binding", "Stored WebDAV binding vault identifier is malformed.");
+    }
+    const account = hasOwn(row, "account") ? accountValue(row.account) : "";
+    return { endpoint, vaultId: row.vaultId, account };
+  };
+  const expected = identityOf(binding);
+  const locks = globalThis.navigator?.locks;
+  if (!locks || typeof locks.request !== "function") {
+    fail("locks-unavailable",
+      "Exclusive Web Locks are unavailable; the bound WebDAV edit was not started.");
+  }
+  if (options.signal?.aborted) fail("aborted", "WebDAV local edit was cancelled.");
+  const { withVaultLock, webdavLockIdentity } = await import("./webdav-run.mjs");
+  const vaultIdentity = webdavLockIdentity(expected.endpoint, expected.vaultId);
+  // Two local editors on the same vault must serialize instead of racing on
+  // the shared vault try-lock. This short queue lock is held only around the
+  // local edit transaction; the shared vault lock is still acquired with
+  // ifAvailable so an active migration/rotation/sync in another tab fails
+  // closed with locks-busy rather than waiting.
+  const queueOptions = { mode: "exclusive" };
+  if (options.signal) queueOptions.signal = options.signal;
+  let result;
+  try {
+    result = await locks.request(`lists-webdav-local-edit:${vaultIdentity}`, queueOptions, async () => {
+      if (options.signal?.aborted) fail("aborted", "WebDAV local edit was cancelled.");
+      return await withVaultLock(vaultIdentity, options.signal, async () => {
+        const current = await loadWebdavBinding(db, listId);
+        if (!current) return work();
+        const actual = identityOf(current);
+        if (actual.endpoint !== expected.endpoint || actual.vaultId !== expected.vaultId
+          || actual.account !== expected.account) {
+          fail("concurrent-change", "WebDAV binding identity changed while acquiring the local edit lock; no local edit was made.");
+        }
+        let progress;
+        try {
+          const { readWebdavMigrationProgress } = await import("./webdav-migration.mjs");
+          progress = await readWebdavMigrationProgress({ endpoint: expected.endpoint });
+        } catch (error) {
+          fail(error?.code || "progress-unavailable",
+            error?.message || "Could not read WebDAV migration progress; no local edit was made.");
+        }
+        if (progress?.incomplete) {
+          fail("migration-pending",
+            "Finish or resume the staged WebDAV migration or rotation before editing a bound WebDAV list.");
+        }
+        return work();
+      });
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") fail("aborted", "WebDAV local edit was cancelled.");
+    if (error?.code === "locks-busy") {
+      fail("locks-busy",
+        "Another WebDAV migration, rotation or sync is already running for this vault. Wait for it to finish and retry; no local edit was made.");
+    }
+    if (error?.code === "locks-unavailable") {
+      fail("locks-unavailable",
+        "Exclusive Web Locks are unavailable; the bound WebDAV edit was not started.");
+    }
+    throw error;
+  }
+  return result;
+}
+
 // Append one edit's changed title/notes registers and advance clock/seq inside
 // the caller's task transaction. No writes when the task is unbound, has no
 // sidecar, or title/notes did not change. `options.now` is the local epoch ms
@@ -612,6 +844,18 @@ export async function recordWebdavEdit(tx, previous, next, options = {}) {
 
   const binding = await request(tx.objectStore(BINDINGS).get(listId));
   if (!binding) return null;
+  const bindingFormat = binding.format === undefined ? 2 : binding.format;
+  if (bindingFormat !== 2 && bindingFormat !== 4) {
+    fail("invalid-binding", "Stored WebDAV binding has an unsupported vault format.");
+  }
+  let bindingFingerprint = null;
+  if (bindingFormat === 4) {
+    if (!(binding.vaultHeader instanceof Uint8Array)
+      || typeof binding.headerFingerprint !== "string" || !HEX64.test(binding.headerFingerprint)) {
+      fail("invalid-binding", "Stored format-4 WebDAV binding has no valid header fingerprint.");
+    }
+    bindingFingerprint = binding.headerFingerprint;
+  }
   const sidecar = await request(tx.objectStore(TASKS).get(taskId));
   if (!sidecar || sidecar.listId !== listId || sidecar.taskId !== taskId) return null;
   if (typeof sidecar.remoteId !== "string" || !sidecar.remoteId) {
@@ -701,6 +945,10 @@ export async function recordWebdavEdit(tx, previous, next, options = {}) {
     count: encodedChanges.length,
     bytes,
   };
+  if (bindingFormat === 4) {
+    record.format = 4;
+    record.headerFingerprint = bindingFingerprint;
+  }
   const updatedBinding = {
     ...binding,
     seq: nextSeq,
@@ -735,6 +983,77 @@ export async function getOldestPendingWebdavBatch(db, listId) {
   return pending[0] ?? null;
 }
 
+// Persist the exact sealed wire bytes for one pending format-4 batch before
+// any PUT, atomically and only once. The binding header fingerprint, plaintext
+// bytes and path/identity are rechecked inside the transaction. A retry that
+// already sees stored wire bytes must present identical bytes; any different
+// ciphertext (or changed header/key/format) is refused without overwriting.
+export async function persistWebdavBatchWire(db, options) {
+  assertOptions(options, new Set(["listId", "path", "device", "seq", "bytes", "wireBytes", "headerFingerprint"]), "wire");
+  const { listId, path, device, seq, bytes, wireBytes, headerFingerprint } = options;
+  if (typeof listId !== "string" || !listId) throw new TypeError("WebDAV list id is required.");
+  checkedDevice(device);
+  if (!Number.isInteger(seq) || seq < 1 || seq > MAX_SEQUENCE) {
+    throw new TypeError("WebDAV batch seq is invalid.");
+  }
+  if (!(bytes instanceof Uint8Array) || !bytes.byteLength) {
+    throw new TypeError("WebDAV batch plaintext bytes are required.");
+  }
+  if (!(wireBytes instanceof Uint8Array) || wireBytes.byteLength !== sealedWireLength(bytes.byteLength)) {
+    throw new TypeError("WebDAV batch wire bytes have the wrong sealed length.");
+  }
+  if (typeof headerFingerprint !== "string" || !HEX64.test(headerFingerprint)) {
+    throw new TypeError("WebDAV batch header fingerprint is required.");
+  }
+  const expectedPath = `lists/log/${device}-${String(seq).padStart(10, "0")}.jsonl`;
+  if (path !== expectedPath) return { ok: false, reason: "identity-mismatch", newlyPersisted: false, wireBytes: null };
+  // Snapshot both byte sequences before any IndexedDB await.
+  const expectedBytes = new Uint8Array(bytes);
+  const expectedWire = new Uint8Array(wireBytes);
+  return runTransaction(db, [BINDINGS, OUTBOX], "readwrite", async (tx) => {
+    const binding = await request(tx.objectStore(BINDINGS).get(listId));
+    if (!binding) return { ok: false, reason: "binding-missing", newlyPersisted: false, wireBytes: null };
+    if (binding.format !== 4) return { ok: false, reason: "format-mismatch", newlyPersisted: false, wireBytes: null };
+    if (binding.device !== device) return { ok: false, reason: "identity-mismatch", newlyPersisted: false, wireBytes: null };
+    if (binding.headerFingerprint !== headerFingerprint) {
+      return { ok: false, reason: "header-changed", newlyPersisted: false, wireBytes: null };
+    }
+    const outbox = tx.objectStore(OUTBOX);
+    const record = await request(outbox.get(path));
+    if (!record) return { ok: false, reason: "missing", newlyPersisted: false, wireBytes: null };
+    if (record.listId !== listId || record.device !== device || record.seq !== seq
+      || record.path !== path || !(record.bytes instanceof Uint8Array)
+      || record.bytes.byteLength !== expectedBytes.byteLength) {
+      return { ok: false, reason: "identity-mismatch", newlyPersisted: false, wireBytes: null };
+    }
+    for (let index = 0; index < expectedBytes.byteLength; index += 1) {
+      if (record.bytes[index] !== expectedBytes[index]) {
+        return { ok: false, reason: "identity-mismatch", newlyPersisted: false, wireBytes: null };
+      }
+    }
+    if (record.format !== 4) return { ok: false, reason: "format-mismatch", newlyPersisted: false, wireBytes: null };
+    if (record.headerFingerprint !== headerFingerprint) {
+      return { ok: false, reason: "header-changed", newlyPersisted: false, wireBytes: null };
+    }
+    if (record.wireBytes !== undefined) {
+      if (!(record.wireBytes instanceof Uint8Array)
+        || record.wireBytes.byteLength !== expectedWire.byteLength) {
+        return { ok: false, reason: "wire-mismatch", newlyPersisted: false, wireBytes: null };
+      }
+      for (let index = 0; index < expectedWire.byteLength; index += 1) {
+        if (record.wireBytes[index] !== expectedWire[index]) {
+          return { ok: false, reason: "wire-mismatch", newlyPersisted: false, wireBytes: null };
+        }
+      }
+      return {
+        ok: true, reason: null, newlyPersisted: false, wireBytes: new Uint8Array(record.wireBytes),
+      };
+    }
+    await request(outbox.put({ ...record, wireBytes: expectedWire }));
+    return { ok: true, reason: null, newlyPersisted: true, wireBytes: new Uint8Array(expectedWire) };
+  });
+}
+
 // Acknowledge only the exact immutable outbox record after a verified append.
 // Wrong bytes/path/device/seq return acknowledged:false without writing.
 export async function acknowledgeWebdavBatch(db, options) {
@@ -759,11 +1078,23 @@ export async function acknowledgeWebdavBatch(db, options) {
     if (binding.device !== device) {
       return { acknowledged: false, reason: "identity-mismatch", path };
     }
+    const bindingFormat = binding.format === undefined ? 2 : binding.format;
+    if (bindingFormat !== 2 && bindingFormat !== 4) {
+      return { acknowledged: false, reason: "identity-mismatch", path };
+    }
     const record = await request(tx.objectStore(OUTBOX).get(path));
     if (!record) return { acknowledged: false, reason: "missing", path };
     const storedBytes = record.bytes instanceof Uint8Array ? record.bytes : null;
     if (record.path !== path || record.listId !== listId || record.device !== device
       || record.seq !== seq || !storedBytes || storedBytes.byteLength !== expectedBytes.byteLength) {
+      return { acknowledged: false, reason: "identity-mismatch", path };
+    }
+    if (bindingFormat === 4) {
+      if (record.format !== 4 || record.headerFingerprint !== binding.headerFingerprint
+        || !(record.wireBytes instanceof Uint8Array) || !record.wireBytes.byteLength) {
+        return { acknowledged: false, reason: "identity-mismatch", path };
+      }
+    } else if ((record.format !== undefined && record.format !== 2) || record.wireBytes !== undefined) {
       return { acknowledged: false, reason: "identity-mismatch", path };
     }
     for (let i = 0; i < storedBytes.byteLength; i += 1) {
@@ -783,5 +1114,223 @@ export async function acknowledgeWebdavBatch(db, options) {
       path, listId, device, seq, byteLength: storedBytes.byteLength,
     }));
     return { acknowledged: true, newlyAcked: true, path };
+  });
+}
+
+// Read the complete re-pin comparison snapshot for one bound list in one
+// readonly transaction: the exact binding plus every outbox and ACK row.
+export async function loadWebdavBindingRepinState(db, listId) {
+  if (typeof listId !== "string" || !listId) throw new TypeError("WebDAV list id is required.");
+  return runTransaction(db, [BINDINGS, OUTBOX, ACKS], "readonly", async (tx) => {
+    const binding = await request(tx.objectStore(BINDINGS).get(listId));
+    if (!binding) return null;
+    const outbox = repinRowsByPath(await request(tx.objectStore(OUTBOX).index("listId").getAll(listId)));
+    const acks = repinRowsByPath(await request(tx.objectStore(ACKS).index("listId").getAll(listId)));
+    return { binding, outbox, acks };
+  });
+}
+
+function validateRepinOutboxRow(record, listId, fingerprint, mergedSeq) {
+  if (!isPlainObject(record) || record.listId !== listId
+    || typeof record.device !== "string" || !DEVICE_RE.test(record.device)
+    || !Number.isSafeInteger(record.seq) || record.seq < 1 || record.seq > MAX_SEQUENCE
+    || typeof record.path !== "string"
+    || record.path !== `lists/log/${record.device}-${String(record.seq).padStart(10, "0")}.jsonl`
+    || !(record.bytes instanceof Uint8Array) || !record.bytes.byteLength) {
+    fail("invalid-outbox", "Staged outbox batch is not eligible for a safe binding re-pin.");
+  }
+  if (record.format === 4) {
+    if (record.headerFingerprint !== fingerprint) {
+      fail("invalid-outbox", "Staged format-4 outbox batch fingerprint does not match the binding being replaced.");
+    }
+    if (record.wireBytes !== undefined) {
+      if (!(record.wireBytes instanceof Uint8Array) || !record.wireBytes.byteLength
+        || record.wireBytes.byteLength !== sealedWireLength(record.bytes.byteLength)) {
+        fail("invalid-outbox", "Staged format-4 outbox wire bytes are malformed.");
+      }
+    }
+    return "format4";
+  }
+  if (record.format === undefined || record.format === 2) {
+    if (record.seq > mergedSeq) {
+      fail("invalid-outbox", "Unmerged plaintext outbox batch cannot remain in a format-4 binding.");
+    }
+    if (record.headerFingerprint !== undefined || record.wireBytes !== undefined) {
+      fail("invalid-outbox", "Historical plaintext outbox batch has unexpected encrypted fields.");
+    }
+    return "history2";
+  }
+  fail("invalid-outbox", "Staged outbox batch has an unsupported format.");
+}
+
+// Atomically compare the complete binding/outbox/ACK snapshot verified by the
+// caller and, only if every row still matches, re-pin the binding header and
+// every applicable format-4 fingerprint in one IndexedDB transaction. Staged
+// plaintext and wire bytes are written back byte-for-byte unchanged. A strictly
+// validated acknowledged+merged historical format-2 subset (seq <= mergedSeq,
+// ACK confirms exact provenance, no encrypted claims or wire) is left unchanged,
+// including its ACK receipts. ACK rows gain the new fingerprint only when they
+// already carry a fingerprint field for an active format-4 batch.
+export async function commitWebdavBindingRepin(db, options) {
+  assertOptions(options, new Set([
+    "listId", "endpoint", "vaultId", "account",
+    "fromVaultHeader", "fromHeaderFingerprint",
+    "toVaultHeader", "toHeaderFingerprint",
+    "binding", "outbox", "acks",
+  ]), "repin");
+  const {
+    listId, endpoint, vaultId, account,
+    fromVaultHeader, fromHeaderFingerprint,
+    toVaultHeader, toHeaderFingerprint,
+    binding: expectedBinding, outbox: expectedOutbox, acks: expectedAcks,
+  } = options;
+  if (typeof listId !== "string" || !listId) throw new TypeError("WebDAV list id is required.");
+  const canonical = canonicalEndpoint(endpoint);
+  if (typeof vaultId !== "string" || !vaultId) throw new TypeError("WebDAV vault id is required.");
+  const accountId = accountValue(account);
+  if (!(fromVaultHeader instanceof Uint8Array) || !(toVaultHeader instanceof Uint8Array)) {
+    throw new TypeError("WebDAV re-pin requires exact old and new vault header bytes.");
+  }
+  if (typeof fromHeaderFingerprint !== "string" || !HEX64.test(fromHeaderFingerprint)
+    || typeof toHeaderFingerprint !== "string" || !HEX64.test(toHeaderFingerprint)) {
+    throw new TypeError("WebDAV re-pin header fingerprints must be 64 lowercase hex digits.");
+  }
+  let fromParsed;
+  let toParsed;
+  try { fromParsed = parseWebdavVaultHeader(fromVaultHeader); } catch {
+    fail("invalid-repin", "WebDAV old re-pin vault header is malformed.");
+  }
+  try { toParsed = parseWebdavVaultHeader(toVaultHeader); } catch {
+    fail("invalid-repin", "WebDAV new re-pin vault header is malformed.");
+  }
+  if (fromParsed.format !== 4 || toParsed.format !== 4
+    || fromParsed.id !== vaultId || toParsed.id !== vaultId) {
+    fail("invalid-repin", "WebDAV re-pin only accepts format-4 headers for the same vault.");
+  }
+  if (!isPlainObject(expectedBinding) || expectedBinding.listId !== listId
+    || expectedBinding.endpoint !== canonical || expectedBinding.vaultId !== vaultId
+    || !hasOwn(expectedBinding, "account") || expectedBinding.account !== accountId
+    || expectedBinding.format !== 4 || expectedBinding.headerFingerprint !== fromHeaderFingerprint
+    || !(expectedBinding.vaultHeader instanceof Uint8Array)
+    || !repinValueEqual(expectedBinding.vaultHeader, fromVaultHeader)) {
+    fail("invalid-repin", "Expected WebDAV binding snapshot is not the old pin being replaced.");
+  }
+  let mergedSeq = 0;
+  if (expectedBinding.mergedSeq !== undefined) {
+    if (!Number.isSafeInteger(expectedBinding.mergedSeq) || expectedBinding.mergedSeq < 0) {
+      fail("invalid-repin", "Expected WebDAV binding merged sequence is malformed.");
+    }
+    mergedSeq = expectedBinding.mergedSeq;
+  }
+  if (Number.isSafeInteger(expectedBinding.seq) && mergedSeq > expectedBinding.seq) {
+    fail("invalid-repin", "Expected WebDAV binding merged sequence exceeds its sequence.");
+  }
+  if (!Array.isArray(expectedOutbox) || !Array.isArray(expectedAcks)) {
+    throw new TypeError("WebDAV re-pin requires expected outbox and ACK row snapshots.");
+  }
+  const snapshotBinding = cloneRepinValue(expectedBinding);
+  const snapshotOutbox = repinRowsByPath(expectedOutbox.map(cloneRepinValue));
+  const snapshotAcks = repinRowsByPath(expectedAcks.map(cloneRepinValue));
+  const outboxByPath = new Map();
+  for (const record of snapshotOutbox) {
+    const kind = validateRepinOutboxRow(record, listId, fromHeaderFingerprint, mergedSeq);
+    if (outboxByPath.has(record.path)) {
+      fail("invalid-outbox", "Staged outbox paths must be unique.");
+    }
+    outboxByPath.set(record.path, { record, kind });
+  }
+  const ackPaths = new Set();
+  for (const ack of snapshotAcks) {
+    if (!isPlainObject(ack) || ack.listId !== listId
+      || typeof ack.path !== "string" || !ack.path
+      || typeof ack.device !== "string" || !DEVICE_RE.test(ack.device)
+      || !Number.isSafeInteger(ack.seq) || ack.seq < 1 || ack.seq > MAX_SEQUENCE
+      || !Number.isSafeInteger(ack.byteLength) || ack.byteLength < 1
+      || ackPaths.has(ack.path)) {
+      fail("invalid-ack", "WebDAV ACK snapshot is malformed.");
+    }
+    ackPaths.add(ack.path);
+    const entry = outboxByPath.get(ack.path);
+    const record = entry?.record;
+    if (!record || record.device !== ack.device || record.seq !== ack.seq
+      || record.bytes.byteLength !== ack.byteLength) {
+      fail("ack-mismatch", "WebDAV ACK snapshot does not match its immutable outbox batch.");
+    }
+    if (entry.kind === "history2") {
+      if (ack.format !== undefined || ack.headerFingerprint !== undefined || ack.wireBytes !== undefined) {
+        fail("header-changed", "Historical plaintext ACK snapshot has unexpected encrypted fields.");
+      }
+    } else if (hasOwn(ack, "headerFingerprint")) {
+      if (typeof ack.headerFingerprint !== "string" || ack.headerFingerprint !== fromHeaderFingerprint) {
+        fail("header-changed", "WebDAV ACK encryption header does not match the binding being replaced.");
+      }
+    }
+  }
+  for (const [path, entry] of outboxByPath) {
+    if (entry.kind === "history2" && !ackPaths.has(path)) {
+      fail("ack-mismatch", "Historical plaintext outbox batch has no matching ACK receipt; refusing to re-pin.");
+    }
+  }
+  const oldHeader = new Uint8Array(fromVaultHeader);
+  const newHeader = new Uint8Array(toVaultHeader);
+
+  return runTransaction(db, [BINDINGS, OUTBOX, ACKS], "readwrite", async (tx) => {
+    const bindingStore = tx.objectStore(BINDINGS);
+    const outboxStore = tx.objectStore(OUTBOX);
+    const ackStore = tx.objectStore(ACKS);
+    const currentBinding = await request(bindingStore.get(listId));
+    if (!isPlainObject(currentBinding)) {
+      return {
+        ok: false, reason: "binding-missing", applied: false,
+        outboxUpdated: 0, acksUpdated: 0,
+        fromFingerprint: fromHeaderFingerprint, toFingerprint: toHeaderFingerprint,
+      };
+    }
+    const currentOutbox = repinRowsByPath(await request(outboxStore.index("listId").getAll(listId)));
+    const currentAcks = repinRowsByPath(await request(ackStore.index("listId").getAll(listId)));
+    if (!repinValueEqual(currentBinding, snapshotBinding)
+      || !repinValueEqual(currentOutbox, snapshotOutbox)
+      || !repinValueEqual(currentAcks, snapshotAcks)) {
+      return {
+        ok: false, reason: "concurrent-change", applied: false,
+        outboxUpdated: 0, acksUpdated: 0,
+        fromFingerprint: fromHeaderFingerprint, toFingerprint: toHeaderFingerprint,
+      };
+    }
+    const unchangedHeader = toHeaderFingerprint === fromHeaderFingerprint
+      && repinValueEqual(oldHeader, newHeader);
+    if (unchangedHeader) {
+      return {
+        ok: true, reason: null, applied: false,
+        outboxUpdated: 0, acksUpdated: 0,
+        fromFingerprint: fromHeaderFingerprint, toFingerprint: toHeaderFingerprint,
+      };
+    }
+    let outboxUpdated = 0;
+    let acksUpdated = 0;
+    if (toHeaderFingerprint !== fromHeaderFingerprint) {
+      for (const record of snapshotOutbox) {
+        if (outboxByPath.get(record.path)?.kind !== "format4") continue;
+        await request(outboxStore.put({ ...record, headerFingerprint: toHeaderFingerprint }));
+        outboxUpdated += 1;
+      }
+      for (const ack of snapshotAcks) {
+        if (!hasOwn(ack, "headerFingerprint")) continue;
+        if (outboxByPath.get(ack.path)?.kind !== "format4") continue;
+        await request(ackStore.put({ ...ack, headerFingerprint: toHeaderFingerprint }));
+        acksUpdated += 1;
+      }
+    }
+    const nextBinding = {
+      ...currentBinding,
+      vaultHeader: newHeader,
+      headerFingerprint: toHeaderFingerprint,
+    };
+    await request(bindingStore.put(nextBinding));
+    return {
+      ok: true, reason: null, applied: true,
+      outboxUpdated, acksUpdated,
+      fromFingerprint: fromHeaderFingerprint, toFingerprint: toHeaderFingerprint,
+    };
   });
 }

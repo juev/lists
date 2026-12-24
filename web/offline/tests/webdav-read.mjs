@@ -302,6 +302,21 @@ function renameSnapshot(lists, seq, { keepOld = false, writeMarker = true } = {}
   }
   if (writeMarker) fs.writeFileSync(path.join(lists, "log", `${SNAP_DEVICE}-${String(seq).padStart(10, "0")}.snap`), "");
 }
+function makeSeparatorCollision(lists) {
+  const file = tailPath(lists);
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  lines.pop();
+  const header = JSON.parse(lines[0]);
+  header.count += 2;
+  lines[0] = JSON.stringify(header);
+  const first = { k: "task", i: "a\u0000b", f: "title", v: "Original", t: "01a2a4ceffee-0001-1472e9d06223" };
+  const second = { k: "task", i: "a", f: "b\u0000title", v: "Shadow", t: "01a2a4ceffef-0001-1472e9d06223" };
+  const key = (change) => `${change.k}\u0000${change.i}\u0000${change.f}`;
+  assert.equal(key(first), key(second), "the two distinct native tuples must collide with a NUL delimiter");
+  lines.push(JSON.stringify(first), JSON.stringify(second));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+}
 function makeDivergentStamp(lists) {
   const snapLines = snapshotText(lists).split("\n").filter(Boolean);
   const old = new Map();
@@ -537,6 +552,7 @@ async function main() {
         '\n  { "vault": "01a2a4ce-fed9-731a-bbfb-12f5700d4ca4",\n    "format": 2 }\n\n');
     });
     prepareScenario(scenarios, "divergent-stamp", makeDivergentStamp);
+    prepareScenario(scenarios, "separator-collision", makeSeparatorCollision);
     prepareScenario(scenarios, "missing-log", (lists) => fs.rmSync(path.join(lists, "log"), { recursive: true }));
     prepareScenario(scenarios, "cross-log-snap", (lists) => renameSnapshot(lists, 2));
     prepareScenario(scenarios, "marker-missing-snapshot", (lists) => {
@@ -947,6 +963,7 @@ async function main() {
       ["bad-v", "unsupported-batch"],
       ["bad-device", "corrupt-batch"],
       ["bad-seq", "corrupt-batch"],
+      ["separator-collision", "corrupt-batch"],
       ["legacy-log", "migration-needed"],
       ["legacy-snap", "migration-needed"],
     ];
@@ -981,6 +998,7 @@ async function main() {
       ["bad-v", "unsupported-batch"],
       ["bad-device", "corrupt-batch"],
       ["bad-seq", "corrupt-batch"],
+      ["separator-collision", "corrupt-batch"],
       ["legacy-log", "migration-needed"],
       ["legacy-snap", "migration-needed"],
       ["snapshot-own-cover-ahead", "corrupt-batch"],

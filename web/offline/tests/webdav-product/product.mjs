@@ -307,6 +307,7 @@ export async function inspectAndSelect(page, ctx, endpoint, remoteListId = HOME)
   await panel.locator("input.webdav-endpoint").fill(endpoint);
   await panel.locator("input.webdav-username").fill(ctx.username);
   await panel.locator("input.webdav-password").fill(ctx.password);
+  if (ctx.passphrase) await panel.locator("input.webdav-passphrase").fill(ctx.passphrase);
   await panel.locator("button.webdav-inspect").click();
   await page.waitForFunction(() => {
     const root = document.querySelector("details.webdav-panel");

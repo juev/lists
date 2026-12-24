@@ -169,40 +169,50 @@ Native consume pulled 2 / pushed 0; 162 untouched rows matched. Encrypted
 format-4 inspection without a vault passphrase failed closed after `vault.json`,
 with 0 writes and an unchanged tree.
 
-## Encrypted browser return lane (WW8)
+## Browser return lane (WW6–WW7)
 
-`--return-sealed` drives the manual return of selected browser trial changes
-into an existing encrypted format-4 WebDAV vault. It starts from a disposable
-copy of the pinned Rust-generated format-4 fixture (passphrase and wrapped key
-are pinned test data in its manifest). The pinned Rust binary opens the vault,
-applies a divergent native edit, exports the version-1 baseline, and consumes
-the journal written from the Chromium UI. The test drops the reply after the
-browser's sealed LSE1 journal PUT commits, reloads the same profile, and
-verifies the retained journal through **Resume staged return** without another
-PUT. It authenticates and opens the journal at its native logical path, checks
-that only selected registers landed, and compares original/browser-generated
-IDs, untouched registers, Trash and the original encrypted blob bytes. Preview,
-repeat and stale confirmation issue zero PUTs. This lane has no attachment
-download/upload UI steps and no migration/rotation mode; the native blob is an
-unchanged oracle only.
+Use the same command below with `--return-sealed` for WW8. That lane starts
+from a disposable copy of the pinned Rust-generated format-4 fixture. The
+pinned Rust binary opens them, writes encrypted changes and attachment bytes,
+exports the baseline, and consumes the journal written from the Chromium UI.
+The test drops the reply after the browser's LSE1 journal PUT commits,
+reloads, and verifies the retained journal through the resume button without
+another PUT. It authenticates and parses the journal, verifies that only
+selected registers landed, and compares the native conflict, original and
+browser-generated IDs, untouched registers, Trash, and original encrypted
+blob. Repeat and stale previews issue zero PUTs. Chromium also downloads the
+native attachment and uploads a new multi-chunk attachment, then a fresh Rust
+client downloads its exact bytes. See the migration lane for rotation and
+backup restoration.
+
+## Format-4 migration and rotation lane (WW9)
+
+Use the same loopback dependencies and binary pin as above. Build the restore
+peer from the repository's original Rust core, then run the separate lane:
 
 ```sh
-CHROMIUM=/path/to/chrome \
-PLAYWRIGHT_PATH="$SCRATCH/pw/node_modules/playwright-core" \
-WSGIDAV_PYTHON="$SCRATCH/wsgidav-venv/bin/python" \
-NODE=/path/to/node \
-LISTS_NATIVE_BIN=/path/to/lists-web \
-TMPDIR="$SCRATCH/short-tmp" \
-  timeout 180 node web/offline/tests/webdav-product/run.mjs --return-sealed
+cargo build --locked --manifest-path core/Cargo.toml --example webdav_backup_restore
+LISTS_BACKUP_RESTORE_BIN="$PWD/core/target/debug/examples/webdav_backup_restore" \
+  node web/offline/tests/webdav-product/run.mjs --migration
 ```
 
-Limits: only disposable loopback WsgiDAV 4.4.1/cheroot 11.1.2 and the pinned
-Rust v0.8.10 binary are exercised. Hosted providers, concurrent or unsynced
-writers, format-2→4 migration, passphrase rotation, browser attachment
-download/upload, local database encryption, HTTPS deployment and CalDAV remain
-outside this slice.
+Rust adds a 70,000-byte attachment and generates a plaintext storage backup.
+After Rust stops, Chromium binds a browser list and uses the administration
+panel to preview without writes and start migration. It reloads first with a
+sealed snapshot staged under the format-2 header, then again with the format-4
+header already committed but its PUT reply withheld. Ordinary sync is blocked
+while recovery is pending. The panel resumes with the same IndexedDB, removes
+the verified clear originals and re-pins the same bound list. It then rotates
+the passphrase with a dropped reply. The old phrase is rejected, the browser
+verifies its binding with the new phrase, and the entire remote file tree
+except `vault.json` is byte-identical across rotation.
+A fresh Rust client reads the same registers (including Trash) and saves the
+exact attachment bytes; the restore peer opens the new native encrypted
+storage backup and compares its restored registers. Old plaintext backups are
+removed per S61, not converted. The lane uses disposable data only and does
+not exercise concurrent native writers or hosted WebDAV implementations.
 
-## Plaintext browser return lane (WW6–WW7)
+## Plaintext browser return lane (continued)
 
 `--return` drives the manual return of selected browser trial changes into an
 existing plaintext format-2 WebDAV vault. It uses the same pinned fixture,
@@ -278,8 +288,7 @@ acceptance` line) for exact hashes/IDs of each run.
 
 Limits: only disposable loopback WsgiDAV 4.4.1/cheroot 11.1.2 and the pinned
 Rust v0.8.10 binary are exercised; hosted providers, concurrent administrative
-vault transitions, unsynced peers, format-4 migration/rotation, browser
-attachment upload/download and mobile/native browser variants and real-device
-offline behavior remain outside this lane. The low-level
+vault transitions, unsynced peers, encryption/migration, mobile/native browser
+variants and real-device offline behavior remain outside this lane. The low-level
 return runner test injects one dropped response; other uncertain-response cases
 (timeout, 412 after partial write, repeated failures) are not separately injected.

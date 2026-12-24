@@ -260,6 +260,68 @@ async function testCommitVerifyAndCap(browser, origin) {
   console.log("PASS commit/load validation, inert MIME and 32 MiB cap");
 }
 
+async function testFormat4Header(browser, origin) {
+  console.log("== format-4 header local copy partition, no key material persisted");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = await setupPage(page, origin);
+  const result = await page.evaluate(async () => {
+    const {
+      store, openStore, all, makeCase, commitOptions, captureError,
+    } = window.__att;
+    const format4Header = await fetch("/tests/fixtures/webdav-encrypted/vault/lists/vault.json")
+      .then((response) => response.text());
+    const format4 = JSON.parse(format4Header);
+    const manifest = await fetch("/tests/fixtures/webdav-encrypted/manifest.json")
+      .then((response) => response.json());
+    const db = await openStore("attach-format4");
+    const entry = await makeCase("att-format4", 41);
+    const stored = await store.commitWebdavAttachment(db, commitOptions(entry, {
+      vaultId: format4.vault, vaultHeader: format4Header,
+    }));
+    const listed = await store.listWebdavAttachments(db, {
+      vaultId: format4.vault, vaultHeader: format4Header, listRemoteId: window.__att.LIST_ID,
+    });
+    const loaded = await store.loadWebdavAttachment(db, stored.key);
+    const rows = await all(db, store.WEBDAV_ATTACHMENT_STORES[0]);
+    const headerSha256 = await window.__att.sha256Hex(new TextEncoder().encode(format4Header));
+    const malformed = await captureError(() => store.commitWebdavAttachment(db, commitOptions(entry, {
+      vaultId: format4.vault,
+      vaultHeader: JSON.stringify({ format: 4, vault: format4.vault, salt: format4.salt, nonce: format4.nonce }),
+    })));
+    const future = await captureError(() => store.commitWebdavAttachment(db, commitOptions(entry, {
+      vaultId: format4.vault,
+      vaultHeader: JSON.stringify({ format: 5, vault: format4.vault }),
+    })));
+    db.close();
+    return {
+      stored, listed: listed.map((item) => item.key), loaded: {
+        mime: loaded.mime, bytes: Array.from(loaded.bytes), sha256: loaded.sha256,
+      },
+      inputBytes: Array.from(entry.bytes),
+      rowsText: JSON.stringify(rows),
+      headerSha256,
+      rowVaultHeaderSha256: rows[0]?.vaultHeaderSha256,
+      malformed, future,
+      forbidden: [format4.salt, format4.nonce, format4.key, manifest.passphrase],
+    };
+  });
+  assert.equal(result.stored.vaultHeaderSha256, result.headerSha256);
+  assert.deepEqual(result.listed, [result.stored.key]);
+  assert.equal(result.loaded.mime, "application/octet-stream");
+  assert.deepEqual(result.loaded.bytes, result.inputBytes, "format-4 verified local copy reopens intact");
+  assert.equal(result.rowVaultHeaderSha256, result.headerSha256);
+  for (const secret of result.forbidden) {
+    assert.equal(result.rowsText.includes(secret), false,
+      "local attachment record must not persist wrapped key fields or passphrase");
+  }
+  assert.equal(result.malformed?.code, "malformed-vault");
+  assert.equal(result.future?.code, "unsupported-vault");
+  await context.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS format-4 header accepted, partitioned by exact header digest, no key material persisted");
+}
+
 async function testAbortDuringRehash(browser, origin) {
   console.log("== abort during commit rehash writes no local copy");
   const context = await browser.newContext();
@@ -451,6 +513,7 @@ async function main() {
   });
   try {
     await testCommitVerifyAndCap(browser, origin);
+    await testFormat4Header(browser, origin);
     await testAbortDuringRehash(browser, origin);
     await testAbortActiveTransaction(browser, origin);
     await testListingValidation(browser, origin);

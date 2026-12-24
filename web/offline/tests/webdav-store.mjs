@@ -360,7 +360,7 @@ async function testBindingEditReloadAck(browser, origin) {
   assert.deepEqual(created.errors, {
     duplicate: "duplicate-binding",
     credentialsOption: "unsupported-option",
-    encrypted: "encrypted-vault",
+    encrypted: "malformed-vault",
     endpointCreds: "invalid-endpoint",
   });
 
@@ -1539,6 +1539,778 @@ async function testObservedInitializationAtomic(browser, origin) {
   console.log("PASS initial observed witness stored atomically with binding/list/tasks/sidecars; synchronous clone and malformed rollback verified");
 }
 
+async function testEncryptedBindingWire(browser, origin) {
+  console.log("== format-4 binding fingerprint, immutable plaintext and exact persisted wire bytes");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const result = await page.evaluate(async () => {
+    const { store, openV3, put, projectionFor, bindingView, recordView, read, all, editTask, HOME, TARGET } = window.__ws;
+    const db = await openV3("webdav-encrypted-wire");
+    await put(db, "lists", { id: "inbox", name: "", archived: false });
+    const headerText = await fetch("/tests/fixtures/webdav-encrypted/vault/lists/vault.json").then((response) => response.text());
+    const fingerprint = "a".repeat(64);
+    const home = projectionFor(HOME);
+    const created = await store.createWebdavBinding(db, {
+      projection: home,
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: headerText,
+      headerFingerprint: fingerprint,
+    });
+    const binding = bindingView(await read(db, "webdavBindings", created.list.id));
+    const errors = {};
+    const capture = async (name, options) => {
+      try { await store.createWebdavBinding(db, options); errors[name] = null; }
+      catch (error) { errors[name] = error.code || error.name; }
+    };
+    await capture("missingFingerprint", {
+      projection: projectionFor("01a2a4ce-fe8a-74da-be1f-7e4503d6f7d1"),
+      endpoint: "https://dav.example/other/", vaultHeader: headerText,
+    });
+    await capture("badFingerprint", {
+      projection: projectionFor("01a2a4ce-fe8a-74da-be1f-7e4503d6f7d1"),
+      endpoint: "https://dav.example/other/", vaultHeader: headerText, headerFingerprint: "xyz",
+    });
+    const targetSidecar = created.sidecars.find((item) => item.remoteId === TARGET);
+    const edited = await editTask(db, targetSidecar.taskId, {
+      title: "Encrypted local edit",
+      notes: "queued before unlock",
+    }, { now: 0x01b000000000 });
+    const record = edited.record;
+    const wireLength = 23 + record.bytes.length + Math.ceil(record.bytes.length / 65536) * 16;
+    const wire = new Uint8Array(wireLength).fill(0xab);
+    const wrongHeader = await store.persistWebdavBatchWire(db, {
+      listId: created.list.id, path: record.path, device: record.device, seq: record.seq,
+      bytes: new Uint8Array(record.bytes), wireBytes: wire,
+      headerFingerprint: "b".repeat(64),
+    });
+    const storedBefore = (await read(db, "webdavOutbox", record.path))?.wireBytes ?? null;
+    const firstWire = await store.persistWebdavBatchWire(db, {
+      listId: created.list.id, path: record.path, device: record.device, seq: record.seq,
+      bytes: new Uint8Array(record.bytes), wireBytes: wire, headerFingerprint: fingerprint,
+    });
+    const storedAfter = recordView(await read(db, "webdavOutbox", record.path));
+    const repeatWire = await store.persistWebdavBatchWire(db, {
+      listId: created.list.id, path: record.path, device: record.device, seq: record.seq,
+      bytes: new Uint8Array(record.bytes), wireBytes: wire, headerFingerprint: fingerprint,
+    });
+    const different = new Uint8Array(wireLength).fill(0xcd);
+    const conflict = await store.persistWebdavBatchWire(db, {
+      listId: created.list.id, path: record.path, device: record.device, seq: record.seq,
+      bytes: new Uint8Array(record.bytes), wireBytes: different, headerFingerprint: fingerprint,
+    });
+    const storedAfterConflict = recordView(await read(db, "webdavOutbox", record.path));
+    const ackWrong = await store.acknowledgeWebdavBatch(db, {
+      listId: created.list.id, path: record.path, device: record.device, seq: record.seq,
+      bytes: new Uint8Array(different),
+    });
+    const ack = await store.acknowledgeWebdavBatch(db, {
+      listId: created.list.id, path: record.path, device: record.device, seq: record.seq,
+      bytes: new Uint8Array(record.bytes),
+    });
+    db.close();
+    return {
+      binding, errors, record, wireLength, wrongHeader, storedBefore,
+      firstWire: { ...firstWire, wireBytes: Array.from(firstWire.wireBytes ?? []) },
+      storedAfter, repeatWire: { ...repeatWire, wireBytes: Array.from(repeatWire.wireBytes ?? []) },
+      conflict, storedAfterConflict, ackWrong, ack,
+    };
+  });
+  assert.equal(result.binding.format, 4);
+  assert.equal(result.binding.headerFingerprint, "a".repeat(64));
+  assert.equal(result.binding.format, 4);
+  assert.deepEqual(result.errors, {
+    missingFingerprint: "invalid-header-fingerprint",
+    badFingerprint: "invalid-header-fingerprint",
+  });
+  assert.equal(result.record.format, 4);
+  assert.equal(result.record.headerFingerprint, "a".repeat(64));
+  assert.equal("wireBytes" in result.record, false, "plaintext edit queues without sealing or storing wire bytes");
+  assert.deepEqual(result.wrongHeader, { ok: false, reason: "header-changed", newlyPersisted: false, wireBytes: null });
+  assert.equal(result.storedBefore, null);
+  assert.equal(result.firstWire.ok, true);
+  assert.equal(result.firstWire.newlyPersisted, true);
+  assert.equal(result.firstWire.wireBytes.length, result.wireLength);
+  assert.equal(result.storedAfter.wireBytes.length, result.wireLength);
+  assert.deepEqual(result.storedAfter.bytes, result.record.bytes);
+  assert.equal(result.repeatWire.ok, true);
+  assert.equal(result.repeatWire.newlyPersisted, false);
+  assert.equal(result.conflict.ok, false);
+  assert.equal(result.conflict.reason, "wire-mismatch");
+  assert.deepEqual(result.storedAfterConflict, result.storedAfter, "conflicting ciphertext never overwrites persisted wire");
+  assert.equal(result.ackWrong.acknowledged, false);
+  assert.equal(result.ack.acknowledged, true);
+  await context.close();
+  console.log("PASS format-4 binding pins header fingerprint; edits queue plaintext; exact wire persists once and conflicts fail closed");
+}
+
+async function testEncryptedBindingRepin(browser, origin) {
+  console.log("== format-4 atomic binding re-pin compare/write preserves bytes and refuses concurrent changes");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const result = await page.evaluate(async () => {
+    const {
+      store, openV3, put, projectionFor, read, all, editTask, HOME, TARGET,
+    } = window.__ws;
+    const seal = await import("/webdav-seal.mjs");
+    const headerText = await fetch("/tests/fixtures/webdav-encrypted/vault/lists/vault.json")
+      .then((response) => response.text());
+    const header = JSON.parse(headerText);
+    const base = await seal.unlockSealedVault("browser-encrypted-fixture-passphrase", header.vault, header);
+    const rotated = await base.rewrap("re-pin rotated passphrase 🧪");
+    const oldHeader = new TextEncoder().encode(headerText);
+    const newHeader = new TextEncoder().encode(JSON.stringify({
+      format: 4, vault: header.vault,
+      salt: rotated.wrapped.salt, nonce: rotated.wrapped.nonce, key: rotated.wrapped.key,
+    }));
+    const oldFp = base.fingerprint;
+    const newFp = rotated.fingerprint;
+    const endpoint = "https://dav.example/dav/";
+    const view = (value) => {
+      if (value === null || value === undefined) return value;
+      if (value instanceof Uint8Array) return Array.from(value);
+      if (Array.isArray(value)) return value.map(view);
+      if (typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, view(item)]));
+      }
+      return value;
+    };
+    const setup = async (name) => {
+      const db = await openV3(name);
+      await put(db, "lists", { id: "inbox", name: "", archived: false });
+      const created = await store.createWebdavBinding(db, {
+        projection: projectionFor(HOME),
+        endpoint,
+        vaultHeader: headerText,
+        headerFingerprint: oldFp,
+        account: "probe",
+      });
+      const sidecar = created.sidecars.find((row) => row.remoteId === TARGET);
+      const first = await editTask(db, sidecar.taskId, { title: "Re-pin batch one" }, { now: 0x01b000000000 });
+      const second = await editTask(db, sidecar.taskId, { notes: "Re-pin batch two" }, { now: 0x01b000000001 });
+      const record1 = await read(db, "webdavOutbox", first.record.path);
+      const record2 = await read(db, "webdavOutbox", second.record.path);
+      const wire1 = base.seal(record1.path, new Uint8Array(record1.bytes));
+      const persisted = await store.persistWebdavBatchWire(db, {
+        listId: created.list.id, path: record1.path, device: record1.device, seq: record1.seq,
+        bytes: new Uint8Array(record1.bytes), wireBytes: wire1, headerFingerprint: oldFp,
+      });
+      const ack = await store.acknowledgeWebdavBatch(db, {
+        listId: created.list.id, path: record1.path, device: record1.device, seq: record1.seq,
+        bytes: new Uint8Array(record1.bytes),
+      });
+      const ackRows = await all(db, "webdavAcks");
+      const ack1 = ackRows.find((row) => row.path === record1.path);
+      await put(db, "webdavAcks", {
+        ...ack1, path: record2.path, seq: record2.seq, byteLength: record2.bytes.byteLength,
+        headerFingerprint: oldFp,
+      });
+      return {
+        db, listId: created.list.id, record1: record1.path, record2: record2.path,
+        persisted: persisted.ok && persisted.newlyPersisted, ack: ack.acknowledged,
+        device: record1.device,
+      };
+    };
+    const rows = async (db, listId) => ({
+      binding: view(await read(db, "webdavBindings", listId)),
+      outbox: view(await all(db, "webdavOutbox")),
+      acks: view(await all(db, "webdavAcks")),
+    });
+
+    const okSetup = await setup("webdav-repin-ok");
+    const okState = await store.loadWebdavBindingRepinState(okSetup.db, okSetup.listId);
+    const okBefore = await rows(okSetup.db, okSetup.listId);
+    const okCommit = await store.commitWebdavBindingRepin(okSetup.db, {
+      listId: okSetup.listId, endpoint, vaultId: header.vault, account: "probe",
+      fromVaultHeader: oldHeader, fromHeaderFingerprint: oldFp,
+      toVaultHeader: newHeader, toHeaderFingerprint: newFp,
+      binding: okState.binding, outbox: okState.outbox, acks: okState.acks,
+    });
+    const okAfter = await rows(okSetup.db, okSetup.listId);
+    const okState2 = await store.loadWebdavBindingRepinState(okSetup.db, okSetup.listId);
+    const unchanged = await store.commitWebdavBindingRepin(okSetup.db, {
+      listId: okSetup.listId, endpoint, vaultId: header.vault, account: "probe",
+      fromVaultHeader: newHeader, fromHeaderFingerprint: newFp,
+      toVaultHeader: newHeader, toHeaderFingerprint: newFp,
+      binding: okState2.binding, outbox: okState2.outbox, acks: okState2.acks,
+    });
+    const okAfterUnchanged = await rows(okSetup.db, okSetup.listId);
+    const structural = {};
+    const capture = async (label, overrides) => {
+      try {
+        await store.commitWebdavBindingRepin(okSetup.db, {
+          listId: okSetup.listId, endpoint, vaultId: header.vault, account: "probe",
+          fromVaultHeader: newHeader, fromHeaderFingerprint: newFp,
+          toVaultHeader: newHeader, toHeaderFingerprint: newFp,
+          binding: okState2.binding, outbox: okState2.outbox, acks: okState2.acks,
+          ...overrides,
+        });
+        structural[label] = null;
+      } catch (error) {
+        structural[label] = error?.code || error?.name || "error";
+      }
+    };
+    await capture("outboxFormat", {
+      outbox: okState2.outbox.map((row, index) => (index === 0 ? { ...row, format: 2 } : row)),
+    });
+    await capture("outboxHeader", {
+      outbox: okState2.outbox.map((row, index) => (index === 0 ? { ...row, headerFingerprint: "f".repeat(64) } : row)),
+    });
+    await capture("outboxWireLength", {
+      outbox: okState2.outbox.map((row, index) => (index === 0 && row.path === okSetup.record1
+        ? { ...row, wireBytes: new Uint8Array(row.wireBytes.byteLength - 1) } : row)),
+    });
+    await capture("ackMismatch", {
+      acks: okState2.acks.map((row, index) => (index === 0 ? { ...row, byteLength: row.byteLength + 1 } : row)),
+    });
+    await capture("ackHeader", {
+      acks: okState2.acks.map((row) => ({ ...row, headerFingerprint: "e".repeat(64) })),
+    });
+    await capture("wrongBinding", {
+      binding: { ...okState2.binding, headerFingerprint: "d".repeat(64) },
+    });
+
+    const conflictSetup = await setup("webdav-repin-conflict");
+    const conflictState0 = await store.loadWebdavBindingRepinState(conflictSetup.db, conflictSetup.listId);
+    const conflictRow = conflictState0.outbox.find((row) => row.path === conflictSetup.record1);
+    const mutatedWire = new Uint8Array(conflictRow.wireBytes);
+    mutatedWire[mutatedWire.byteLength - 1] ^= 0x01;
+    await put(conflictSetup.db, "webdavOutbox", { ...conflictRow, wireBytes: mutatedWire });
+    const conflictAfterOutboxMutation = await rows(conflictSetup.db, conflictSetup.listId);
+    const conflictOutbox = await store.commitWebdavBindingRepin(conflictSetup.db, {
+      listId: conflictSetup.listId, endpoint, vaultId: header.vault, account: "probe",
+      fromVaultHeader: oldHeader, fromHeaderFingerprint: oldFp,
+      toVaultHeader: newHeader, toHeaderFingerprint: newFp,
+      binding: conflictState0.binding, outbox: conflictState0.outbox, acks: conflictState0.acks,
+    });
+    const afterOutboxConflict = await rows(conflictSetup.db, conflictSetup.listId);
+
+    const conflictState1 = await store.loadWebdavBindingRepinState(conflictSetup.db, conflictSetup.listId);
+    await put(conflictSetup.db, "webdavBindings", {
+      ...conflictState1.binding, seq: conflictState1.binding.seq + 5,
+    });
+    const conflictBinding = await store.commitWebdavBindingRepin(conflictSetup.db, {
+      listId: conflictSetup.listId, endpoint, vaultId: header.vault, account: "probe",
+      fromVaultHeader: oldHeader, fromHeaderFingerprint: oldFp,
+      toVaultHeader: newHeader, toHeaderFingerprint: newFp,
+      binding: conflictState1.binding, outbox: conflictState1.outbox, acks: conflictState1.acks,
+    });
+    const afterBindingConflict = await rows(conflictSetup.db, conflictSetup.listId);
+
+    const conflictState2 = await store.loadWebdavBindingRepinState(conflictSetup.db, conflictSetup.listId);
+    const conflictAck = conflictState2.acks.find((row) => row.path === conflictSetup.record2);
+    await put(conflictSetup.db, "webdavAcks", { ...conflictAck, mutated: true });
+    const conflictAckResult = await store.commitWebdavBindingRepin(conflictSetup.db, {
+      listId: conflictSetup.listId, endpoint, vaultId: header.vault, account: "probe",
+      fromVaultHeader: oldHeader, fromHeaderFingerprint: oldFp,
+      toVaultHeader: newHeader, toHeaderFingerprint: newFp,
+      binding: conflictState2.binding, outbox: conflictState2.outbox, acks: conflictState2.acks,
+    });
+    const afterAckConflict = await rows(conflictSetup.db, conflictSetup.listId);
+
+    // A missing binding also refuses without writing.
+    const missingDb = await openV3("webdav-repin-missing");
+    const missing = await store.loadWebdavBindingRepinState(missingDb, "absent-list");
+
+    return {
+      oldHeader: Array.from(oldHeader),
+      newHeader: Array.from(newHeader),
+      oldFp, newFp,
+      okSetup: { listId: okSetup.listId, record1: okSetup.record1, record2: okSetup.record2, persisted: okSetup.persisted, ack: okSetup.ack },
+      okBefore, okAfter, okCommit, unchanged, okAfterUnchanged, structural,
+      conflictSetup: { listId: conflictSetup.listId, record1: conflictSetup.record1, record2: conflictSetup.record2 },
+      conflictState0: view(conflictState0),
+      conflictAfterOutboxMutation, conflictOutbox, afterOutboxConflict,
+      conflictBinding, afterBindingConflict,
+      conflictAckResult, afterAckConflict,
+      missing,
+    };
+  });
+  assert.equal(result.okSetup.persisted, true);
+  assert.equal(result.okSetup.ack, true);
+  assert.deepEqual(result.okCommit, {
+    ok: true, reason: null, applied: true, outboxUpdated: 2, acksUpdated: 1,
+    fromFingerprint: result.oldFp, toFingerprint: result.newFp,
+  });
+  assert.equal(result.okAfter.binding.headerFingerprint, result.newFp);
+  assert.deepEqual(result.okAfter.binding.vaultHeader, result.newHeader);
+  const stripHeader = (binding) => {
+    const { vaultHeader, headerFingerprint, ...rest } = binding;
+    return rest;
+  };
+  assert.deepEqual(stripHeader(result.okAfter.binding), stripHeader(result.okBefore.binding),
+    "re-pin preserves observation, cursor, seq, HLC and list identity fields");
+  assert.equal(result.okAfter.outbox.length, 2);
+  for (const afterRow of result.okAfter.outbox) {
+    const beforeRow = result.okBefore.outbox.find((row) => row.path === afterRow.path);
+    assert.ok(beforeRow);
+    assert.equal(afterRow.headerFingerprint, result.newFp);
+    assert.deepEqual(afterRow.bytes, beforeRow.bytes, "plaintext bytes are unchanged");
+    assert.deepEqual(afterRow.wireBytes, beforeRow.wireBytes, "staged ciphertext bytes are unchanged");
+    const { headerFingerprint: _a, ...afterRest } = afterRow;
+    const { headerFingerprint: _b, ...beforeRest } = beforeRow;
+    assert.deepEqual(afterRest, beforeRest);
+  }
+  assert.equal(result.okAfter.acks.length, 2);
+  const ack1Before = result.okBefore.acks.find((row) => !("headerFingerprint" in row));
+  const ack1After = result.okAfter.acks.find((row) => row.path === ack1Before.path);
+  assert.deepEqual(ack1After, ack1Before, "ACK without a fingerprint field is left byte-for-byte unchanged");
+  const ack2Before = result.okBefore.acks.find((row) => "headerFingerprint" in row);
+  const ack2After = result.okAfter.acks.find((row) => row.path === ack2Before.path);
+  assert.equal(ack2After.headerFingerprint, result.newFp);
+  assert.deepEqual({ ...ack2After, headerFingerprint: ack2Before.headerFingerprint }, ack2Before);
+  assert.deepEqual(result.unchanged, {
+    ok: true, reason: null, applied: false, outboxUpdated: 0, acksUpdated: 0,
+    fromFingerprint: result.newFp, toFingerprint: result.newFp,
+  });
+  assert.deepEqual(result.okAfterUnchanged, result.okAfter, "unchanged re-pin is a strict no-op");
+  assert.deepEqual(result.structural, {
+    outboxFormat: "invalid-outbox",
+    outboxHeader: "invalid-outbox",
+    outboxWireLength: "invalid-outbox",
+    ackMismatch: "ack-mismatch",
+    ackHeader: "header-changed",
+    wrongBinding: "invalid-repin",
+  });
+  assert.deepEqual(result.conflictOutbox, {
+    ok: false, reason: "concurrent-change", applied: false, outboxUpdated: 0, acksUpdated: 0,
+    fromFingerprint: result.oldFp, toFingerprint: result.newFp,
+  });
+  assert.deepEqual(result.afterOutboxConflict, result.conflictAfterOutboxMutation,
+    "outbox change between snapshot and transaction refuses atomically");
+  assert.equal(result.afterOutboxConflict.binding.headerFingerprint, result.oldFp);
+  assert.deepEqual(result.conflictBinding, {
+    ok: false, reason: "concurrent-change", applied: false, outboxUpdated: 0, acksUpdated: 0,
+    fromFingerprint: result.oldFp, toFingerprint: result.newFp,
+  });
+  assert.equal(result.afterBindingConflict.binding.seq, result.conflictState0.binding.seq + 5);
+  assert.equal(result.afterBindingConflict.binding.headerFingerprint, result.oldFp);
+  assert.deepEqual(result.afterBindingConflict.outbox, result.conflictAfterOutboxMutation.outbox);
+  assert.deepEqual(result.conflictAckResult, {
+    ok: false, reason: "concurrent-change", applied: false, outboxUpdated: 0, acksUpdated: 0,
+    fromFingerprint: result.oldFp, toFingerprint: result.newFp,
+  });
+  assert.equal(result.afterAckConflict.binding.headerFingerprint, result.oldFp);
+  assert.equal(result.afterAckConflict.acks.some((row) => row.mutated === true), true);
+  assert.equal(result.missing, null);
+  await context.close();
+  console.log("PASS atomic re-pin updates binding/outbox/applicable ACK fingerprints, keeps bytes exact and refuses concurrent changes");
+}
+
+async function testEncryptedBindingRepinHistory(browser, origin) {
+  console.log("== format-4 re-pin permits strict acknowledged+merged format-2 history and rejects bad mixed rows");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const result = await page.evaluate(async () => {
+    const { store, openV3, put } = window.__ws;
+    const seal = await import("/webdav-seal.mjs");
+    const headerText = await fetch("/tests/fixtures/webdav-encrypted/vault/lists/vault.json")
+      .then((response) => response.text());
+    const header = JSON.parse(headerText);
+    const base = await seal.unlockSealedVault("browser-encrypted-fixture-passphrase", header.vault, header);
+    const rotated = await base.rewrap("history re-pin passphrase 🧪");
+    const oldHeader = new TextEncoder().encode(headerText);
+    const newHeader = new TextEncoder().encode(JSON.stringify({
+      format: 4, vault: header.vault,
+      salt: rotated.wrapped.salt, nonce: rotated.wrapped.nonce, key: rotated.wrapped.key,
+    }));
+    const oldFp = base.fingerprint;
+    const newFp = rotated.fingerprint;
+    const endpoint = "https://dav.example/dav/";
+    const listId = "list-history";
+    const device = "aaaaaaaaaaaa";
+    const view = (value) => {
+      if (value === null || value === undefined) return value;
+      if (value instanceof Uint8Array) return Array.from(value);
+      if (Array.isArray(value)) return value.map(view);
+      if (typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, view(item)]));
+      }
+      return value;
+    };
+    const batch = (seq, field, value) => store.encodeWebdavBatch(device, seq, [{
+      id: "task-a", field, value,
+      stamp: `${(0x01b000000000 + seq).toString(16).padStart(12, "0")}-0000-${device}`,
+    }]);
+    const row = (seq, extra = {}) => {
+      const bytes = batch(seq, seq === 1 ? "title" : "notes",
+        seq === 1 ? "History one" : "History two");
+      return {
+        path: `lists/log/${device}-${String(seq).padStart(10, "0")}.jsonl`,
+        listId, device, seq, count: 1, bytes, ...extra,
+      };
+    };
+    const ackFor = (record) => ({
+      path: record.path, listId, device, seq: record.seq, byteLength: record.bytes.byteLength,
+    });
+    const seed = async (name, options = {}) => {
+      const db = await openV3(name);
+      const first = row(1);
+      const second = row(2, { format: 2 });
+      const thirdBase = row(3);
+      const third = {
+        ...thirdBase, format: 4, headerFingerprint: oldFp,
+        wireBytes: base.seal(thirdBase.path, new Uint8Array(thirdBase.bytes)),
+      };
+      let outbox = [first, second, third];
+      let acks = [ackFor(first), ackFor(second)];
+      const binding = {
+        listId,
+        endpoint,
+        vaultId: header.vault,
+        vaultHeader: new Uint8Array(oldHeader),
+        format: 4,
+        headerFingerprint: oldFp,
+        remoteListId: "list-home",
+        remoteList: { remoteId: "list-home", name: "Home", registers: {} },
+        maxStamp: null,
+        device,
+        seq: 3,
+        hlc: { ms: 0x01b000000003, counter: 3 },
+        account: "probe",
+        observed: {
+          version: 1, cursors: { [device]: 3 }, registers: {},
+          eligibility: { "list-home": { eligible: true, reasons: [] } },
+        },
+        mergedSeq: 2,
+      };
+      const state = { binding, outbox, acks };
+      if (options.binding) Object.assign(binding, options.binding);
+      if (options.outbox) options.outbox(outbox);
+      if (options.acks) options.acks(acks);
+      await put(db, "webdavBindings", binding);
+      for (const record of outbox) await put(db, "webdavOutbox", record);
+      for (const ack of acks) await put(db, "webdavAcks", ack);
+      return state;
+    };
+    const snapshot = async (db) => {
+      const state = await store.loadWebdavBindingRepinState(db, listId);
+      return view({ binding: state.binding, outbox: state.outbox, acks: state.acks });
+    };
+    const commit = (db, state) => store.commitWebdavBindingRepin(db, {
+      listId, endpoint, vaultId: header.vault, account: "probe",
+      fromVaultHeader: oldHeader, fromHeaderFingerprint: oldFp,
+      toVaultHeader: newHeader, toHeaderFingerprint: newFp,
+      binding: state.binding, outbox: state.outbox, acks: state.acks,
+    });
+
+    await seed("webdav-repin-history-ok");
+    const okDb = await openV3("webdav-repin-history-ok");
+    const okBefore = await store.loadWebdavBindingRepinState(okDb, listId);
+    const okBeforeView = await snapshot(okDb);
+    const okCommit = await commit(okDb, okBefore);
+    const okAfterView = await snapshot(okDb);
+    const okAfter = await store.loadWebdavBindingRepinState(okDb, listId);
+
+    const bad = {};
+    const define = async (name, options) => {
+      await seed(name, options);
+      const db = await openV3(name);
+      const state = await store.loadWebdavBindingRepinState(db, listId);
+      const before = view({ binding: state.binding, outbox: state.outbox, acks: state.acks });
+      let code = null;
+      try { await commit(db, state); } catch (error) { code = error?.code || error?.name || "error"; }
+      const after = await snapshot(db);
+      bad[name] = { code, unchanged: JSON.stringify(before) === JSON.stringify(after) };
+    };
+    await define("bad-unmerged", { binding: { mergedSeq: 1 } });
+    await define("bad-missing-ack", { acks: (rows) => rows.splice(1, 1) });
+    await define("bad-history-fp", { outbox: (rows) => { rows[1].headerFingerprint = oldFp; } });
+    await define("bad-history-wire", { outbox: (rows) => { rows[1].wireBytes = new Uint8Array(16); } });
+    await define("bad-history-format4", { outbox: (rows) => { rows[1].format = 4; } });
+    await define("bad-history-ack-fp", { acks: (rows) => { rows[1].headerFingerprint = oldFp; } });
+    await define("bad-history-ack-format", { acks: (rows) => { rows[1].format = 4; } });
+    await define("bad-ack-mismatch", { acks: (rows) => { rows[1].byteLength += 1; } });
+    await define("bad-merged-overflow", { binding: { mergedSeq: 4 } });
+
+    return {
+      oldHeader: Array.from(oldHeader),
+      newHeader: Array.from(newHeader),
+      oldFp, newFp,
+      okBefore: okBeforeView,
+      okAfter: okAfterView,
+      okCommit,
+      okAfterBindingFp: okAfter.binding.headerFingerprint,
+      bad,
+    };
+  });
+  assert.deepEqual(result.okCommit, {
+    ok: true, reason: null, applied: true, outboxUpdated: 1, acksUpdated: 0,
+    fromFingerprint: result.oldFp, toFingerprint: result.newFp,
+  });
+  assert.equal(result.okAfterBindingFp, result.newFp);
+  assert.deepEqual(result.okAfter.binding.vaultHeader, result.newHeader);
+  const beforeOutbox = Object.fromEntries(result.okBefore.outbox.map((row) => [row.path, row]));
+  const afterOutbox = Object.fromEntries(result.okAfter.outbox.map((row) => [row.path, row]));
+  const beforeAcks = Object.fromEntries(result.okBefore.acks.map((row) => [row.path, row]));
+  const afterAcks = Object.fromEntries(result.okAfter.acks.map((row) => [row.path, row]));
+  for (const row of result.okBefore.outbox) {
+    if (row.format === 4) {
+      assert.equal(afterOutbox[row.path].headerFingerprint, result.newFp);
+      assert.deepEqual(afterOutbox[row.path].bytes, row.bytes);
+      assert.deepEqual(afterOutbox[row.path].wireBytes, row.wireBytes);
+    } else {
+      assert.deepEqual(afterOutbox[row.path], row,
+        "acknowledged+merged format-2 history row stays byte-for-byte unchanged");
+    }
+  }
+  for (const ack of result.okBefore.acks) {
+    assert.deepEqual(afterAcks[ack.path], ack, "historical ACK receipt stays unchanged");
+  }
+  assert.equal(Object.keys(beforeOutbox).length, 3);
+  assert.equal(Object.keys(afterOutbox).length, 3);
+  assert.equal(Object.keys(beforeAcks).length, 2);
+  assert.deepEqual(result.bad, {
+    "bad-unmerged": { code: "invalid-outbox", unchanged: true },
+    "bad-missing-ack": { code: "ack-mismatch", unchanged: true },
+    "bad-history-fp": { code: "invalid-outbox", unchanged: true },
+    "bad-history-wire": { code: "invalid-outbox", unchanged: true },
+    "bad-history-format4": { code: "invalid-outbox", unchanged: true },
+    "bad-history-ack-fp": { code: "header-changed", unchanged: true },
+    "bad-history-ack-format": { code: "header-changed", unchanged: true },
+    "bad-ack-mismatch": { code: "ack-mismatch", unchanged: true },
+    "bad-merged-overflow": { code: "invalid-repin", unchanged: true },
+  });
+  await context.close();
+  console.log("PASS format-4 re-pin leaves strict historical format-2 rows unchanged and refuses bad mixed rows atomically");
+}
+
+async function testMigrationGuardLocalEdits(browser, origin) {
+  console.log("== bound local edits locked and refused during active/retained migration; ordinary lists stay editable");
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const heldPage = await context.newPage();
+  await setupPage(page, origin);
+  await heldPage.goto(`${origin}/blank`, { waitUntil: "load" });
+  const setup = await page.evaluate(async ({ HOME_ID, TARGET_ID }) => {
+    const { store, openV3, put, projectionFor, read, all, request, txDone, vaultText, STORES } = window.__ws;
+    const db = await openV3("webdav-migration-guard");
+    await put(db, "lists", { id: "inbox", name: "", archived: false });
+    const endpoint = "https://dav.example/dav/";
+    const account = "alice";
+    const created = await store.createWebdavBinding(db, {
+      projection: projectionFor(HOME_ID), endpoint, vaultHeader: vaultText, account,
+    });
+    const listId = created.list.id;
+    const vaultId = created.binding.vaultId;
+    await put(db, "lists", { id: "ordinary-list", name: "Ordinary", archived: false });
+    const ordinaryTask = {
+      id: "ordinary-task", list: "ordinary-list", parent: null, title: "Ordinary task",
+      notes: "", start: null, due: null, remind: null, priority: "none", tags: [],
+      repeat: null, done: null, wontDo: false, project: false, attachments: [],
+    };
+    await put(db, "tasks", ordinaryTask);
+    const sidecar = created.sidecars.find((item) => item.remoteId === TARGET_ID);
+    window.__guardState = {
+      db, endpoint, account, vaultId, listId, targetTaskId: sidecar.taskId, ordinaryTaskId: ordinaryTask.id,
+    };
+    window.__guardEdit = async ({ listId: editListId, taskId, patch, now }) => {
+      let record = null;
+      await store.withWebdavLocalEditGuard(db, { listId: editListId }, async () => {
+        const tx = db.transaction(STORES, "readwrite");
+        const done = txDone(tx);
+        try {
+          const previous = await request(tx.objectStore("tasks").get(taskId));
+          const next = { ...previous, ...patch };
+          tx.objectStore("tasks").put(next);
+          const result = await store.recordWebdavEdit(tx, previous, next, { now });
+          await done;
+          record = result;
+        } catch (error) {
+          try { tx.abort(); } catch { /* settled */ }
+          await done.catch(() => {});
+          throw error;
+        }
+      });
+      return record;
+    };
+    window.__guardSnapshot = async (taskId) => ({
+      task: await read(db, "tasks", taskId),
+      binding: await read(db, "webdavBindings", listId),
+      outbox: (await all(db, "webdavOutbox")).length,
+    });
+    window.__seedProgress = async (progressEndpoint, vault, value) => {
+      await new Promise((resolve, reject) => {
+        const request = indexedDB.open("lists-webdav-migration", 1);
+        request.onupgradeneeded = () => {
+          if (!request.result.objectStoreNames.contains("progress")) {
+            request.result.createObjectStore("progress");
+          }
+        };
+        request.onerror = () => reject(request.error || new Error("progress open failed"));
+        request.onblocked = () => reject(new Error("progress open blocked"));
+        request.onsuccess = () => {
+          const progressDb = request.result;
+          const tx = progressDb.transaction("progress", "readwrite");
+          tx.objectStore("progress").put(value, `lists-webdav-migration:v1:${progressEndpoint}\u0000${vault}`);
+          tx.oncomplete = () => { progressDb.close(); resolve(); };
+          tx.onerror = () => { progressDb.close(); reject(tx.error || new Error("progress write failed")); };
+        };
+      });
+    };
+    return { endpoint, vaultId, listId, targetTaskId: sidecar.taskId, ordinaryTaskId: ordinaryTask.id };
+  }, { HOME_ID: HOME, TARGET_ID: TARGET });
+
+  // A normal bound edit works while no migration progress exists and queues one batch.
+  const first = await page.evaluate(async () => {
+    const state = window.__guardState;
+    const record = await window.__guardEdit({
+      listId: state.listId, taskId: state.targetTaskId,
+      patch: { title: "Queued before migration failure" }, now: 0x01b000000300,
+    });
+    return { seq: record?.seq, path: record?.path, snapshot: await window.__guardSnapshot(state.targetTaskId) };
+  });
+  assert.equal(first.seq, 1);
+  assert.equal(first.snapshot.task.title, "Queued before migration failure");
+  assert.equal(first.snapshot.outbox, 1);
+
+  // A progress record for another canonical endpoint does not block this vault.
+  const otherEndpoint = await page.evaluate(async () => {
+    const state = window.__guardState;
+    const other = "https://other.example/dav/";
+    await window.__seedProgress(other, state.vaultId, {
+      version: 1, type: "encrypt", endpoint: other, vaultId: "another-vault", phase: "committed",
+    });
+    const record = await window.__guardEdit({
+      listId: state.listId, taskId: state.targetTaskId,
+      patch: { title: "Other endpoint unaffected" }, now: 0x01b000000400,
+    });
+    return { seq: record?.seq, snapshot: await window.__guardSnapshot(state.targetTaskId) };
+  });
+  assert.equal(otherEndpoint.seq, 2);
+
+  // Two local bound editors serialize through the short local queue lock
+  // instead of racing on the shared vault try-lock.
+  const simultaneous = await page.evaluate(async () => {
+    const state = window.__guardState;
+    const [firstRecord, secondRecord] = await Promise.all([
+      window.__guardEdit({
+        listId: state.listId, taskId: state.targetTaskId,
+        patch: { title: "Serialized local title" }, now: 0x01b000000450,
+      }),
+      window.__guardEdit({
+        listId: state.listId, taskId: state.targetTaskId,
+        patch: { notes: "Serialized local notes" }, now: 0x01b000000460,
+      }),
+    ]);
+    const snapshot = await window.__guardSnapshot(state.targetTaskId);
+    return {
+      seqs: [firstRecord?.seq, secondRecord?.seq].sort((left, right) => left - right),
+      title: snapshot.task.title,
+      notes: snapshot.task.notes,
+      outbox: snapshot.outbox,
+    };
+  });
+  assert.deepEqual(simultaneous.seqs, [3, 4]);
+  assert.equal(simultaneous.title, "Serialized local title");
+  assert.equal(simultaneous.notes, "Serialized local notes");
+  assert.equal(simultaneous.outbox, 4);
+
+  // Retained progress for this endpoint and vault refuses new bound edits and
+  // leaves the already queued batches and task untouched.
+  const retained = await page.evaluate(async () => {
+    const state = window.__guardState;
+    await window.__seedProgress(state.endpoint, state.vaultId, {
+      version: 1, type: "encrypt", endpoint: state.endpoint, vaultId: state.vaultId, phase: "committed",
+    });
+    const before = await window.__guardSnapshot(state.targetTaskId);
+    let error = null;
+    try {
+      await window.__guardEdit({
+        listId: state.listId, taskId: state.targetTaskId,
+        patch: { title: "Must not be accepted" }, now: 0x01b000000500,
+      });
+    } catch (caught) {
+      error = { code: caught?.code || caught?.name, message: caught?.message };
+    }
+    const after = await window.__guardSnapshot(state.targetTaskId);
+    return { before, after, error };
+  });
+  assert.equal(retained.error?.code, "migration-pending");
+  assert.equal(retained.after.task.title, "Serialized local title");
+  assert.equal(retained.after.task.title, retained.before.task.title);
+  assert.equal(retained.after.binding.seq, retained.before.binding.seq);
+  assert.equal(retained.after.outbox, retained.before.outbox);
+  assert.equal(retained.after.outbox, 4, "already queued edits are preserved");
+
+  // Ordinary local lists stay editable during retained migration and while the
+  // vault lock is held by another tab.
+  const ordinaryDuringProgress = await page.evaluate(async () => {
+    const state = window.__guardState;
+    await window.__guardEdit({
+      listId: "ordinary-list", taskId: state.ordinaryTaskId,
+      patch: { title: "Ordinary edit during progress" }, now: 0x01b000000600,
+    });
+    return (await window.__guardSnapshot(state.ordinaryTaskId)).task;
+  });
+  assert.equal(ordinaryDuringProgress.title, "Ordinary edit during progress");
+
+  const lockName = `lists-webdav:${setup.endpoint}\u0000${setup.vaultId}`;
+  const held = await heldPage.evaluate(async (name) => {
+    let release;
+    let acquiredResolve;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const acquired = new Promise((resolve) => { acquiredResolve = resolve; });
+    const holder = navigator.locks.request(name, { mode: "exclusive" }, async () => {
+      acquiredResolve();
+      await gate;
+    });
+    await acquired;
+    window.__releaseGuardLock = async () => { release(); await holder; return true; };
+    return true;
+  }, lockName);
+  assert.equal(held, true);
+
+  const active = await page.evaluate(async () => {
+    const state = window.__guardState;
+    const before = await window.__guardSnapshot(state.targetTaskId);
+    let boundError = null;
+    try {
+      await window.__guardEdit({
+        listId: state.listId, taskId: state.targetTaskId,
+        patch: { title: "Must not race active migration" }, now: 0x01b000000700,
+      });
+    } catch (caught) {
+      boundError = { code: caught?.code || caught?.name, message: caught?.message };
+    }
+    await window.__guardEdit({
+      listId: "ordinary-list", taskId: state.ordinaryTaskId,
+      patch: { title: "Ordinary edit during active migration" }, now: 0x01b000000800,
+    });
+    const after = await window.__guardSnapshot(state.targetTaskId);
+    return {
+      boundError, before, after,
+      ordinary: (await window.__guardSnapshot(state.ordinaryTaskId)).task,
+    };
+  });
+  assert.equal(active.boundError?.code, "locks-busy");
+  assert.equal(active.after.task.title, active.before.task.title);
+  assert.equal(active.after.binding.seq, active.before.binding.seq);
+  assert.equal(active.after.outbox, active.before.outbox);
+  assert.equal(active.ordinary.title, "Ordinary edit during active migration");
+  await heldPage.evaluate(() => window.__releaseGuardLock());
+
+  // Once the other tab releases the vault lock, retained progress is reported
+  // as migration-pending rather than a lock conflict.
+  const afterRelease = await page.evaluate(async () => {
+    const state = window.__guardState;
+    try {
+      await window.__guardEdit({
+        listId: state.listId, taskId: state.targetTaskId,
+        patch: { title: "Still blocked after release" }, now: 0x01b000000900,
+      });
+      return null;
+    } catch (error) {
+      return { code: error?.code || error?.name, message: error?.message };
+    }
+  });
+  assert.equal(afterRelease?.code, "migration-pending");
+  await context.close();
+  console.log("PASS bound local edits acquire the admin vault lock, refuse active/retained migration in other tabs, and keep ordinary lists editable");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://127.0.0.1:${started.port}`;
@@ -1557,6 +2329,10 @@ async function main() {
     await testInactiveSidecarAbortsEdit(browser, origin);
     await testAccountIdentityAtomic(browser, origin);
     await testObservedInitializationAtomic(browser, origin);
+    await testEncryptedBindingWire(browser, origin);
+    await testEncryptedBindingRepin(browser, origin);
+    await testEncryptedBindingRepinHistory(browser, origin);
+    await testMigrationGuardLocalEdits(browser, origin);
     await testTwoTabs(browser, origin);
     assert.deepEqual(pageErrors, []);
     console.log("ALL WEBDAV STORE CHECKS PASSED");

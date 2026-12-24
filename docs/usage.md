@@ -385,6 +385,14 @@ Do not import the browser export into the original app to return edits. Start th
 
 This is not a backup restore or a general migration tool. It returns only title and notes for eligible tasks and can create simple new tasks under their browser IDs. It does not return deletes, complex task fields, attachments, Trash, lists, filters, or pending sync batches; it cannot recover a baseline from a trial imported before the baseline was saved. See the [return contract](specs/sync.md#offline-browser-candidate-manual-webdav-writes-521).
 
+### Encrypted WebDAV in the experimental offline browser
+
+For a format-4 vault, enter its passphrase in the WebDAV panel in addition to the server credentials. Under **WebDAV attachments**, inspect the vault and choose a list. Downloads are verified before they are kept offline. To add a file, select an existing task, choose the file, preview it and confirm. A retried upload uses the same retained journal; after a reload, choose the same task and file to verify or resume it. The browser limits files to 32 MiB. Uploads to tasks with an active browser edit binding or pending bound edits are refused; use native Lists for those tasks after syncing pending browser edits. Stop other writers when attaching a new file: WebDAV cannot publish a blob and its metadata atomically.
+
+For migration or passphrase rotation, finish pending browser edits, returns and uploads, then sync and pause all other clients. In **WebDAV vault migration**, inspect the vault, confirm that other writers are paused, then choose migration or rotation. Keep this browser profile and leave other writers paused if the operation is interrupted. Reinspect before resuming with the same endpoint and passphrases. Migration preserves stored registers and attachment content, removes old plaintext storage backups as in S61, and lets native Lists generate new encrypted backups. Rotation rewrites only `vault.json`. To continue a bound browser list after rotation, inspect with the new passphrase and choose **Verify changed passphrase for this binding** before syncing. If the server cannot confirm the header or recovery writes, stop rather than clearing browser storage or starting a new vault at the same address.
+
+Administration requires compatible WebDAV conditional writes and strong ETags exposed to the browser. The browser does not store passphrases or unwrapped keys, but these operations do not encrypt its local database. Use disposable data for this experimental client. See the [interoperability checks and limits](research/offline-web/encrypted-webdav-interop.md).
+
 ## Version and author
 
 The version of the app and its author, with a link to https://denis.evsyukov.org, are in Lists → About Lists on macOS, at the bottom of Settings on Android and at the bottom of the sidebar in the web interface. Give the version when reporting a problem.
