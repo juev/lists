@@ -1,0 +1,132 @@
+# Real Chromium ↔ WsgiDAV ↔ original Rust WebDAV product acceptance
+
+Test-only harness for the manual WebDAV write slice (`WW1–WW4`). It runs against
+the actual `web/offline` app and the real product modules; it does not patch or
+enable any test-only mode in the product.
+
+## Current readiness
+
+- **Prerequisites: PASS.** It verifies the pinned checked-in fixture (manifest,
+  format-2 vault header, 159-row oracle), the pinned original Rust `lists`
+  v0.8.10 binary (size + SHA-256), runs the existing unchanged
+  `docs/research/offline-web/webdav-append/probe.py`, and exercises real
+  Chromium → harness proxy → real WsgiDAV network-failure injection: a PUT
+  commits exact bytes, the harness truncates/aborts the response, the browser
+  sees a network error, the conditional retry gets `412`, and a fresh `GET`
+  readback returns the exact bytes under exact-origin CORS.
+- **Product phase: GREEN on the wired worktree.** Against the actual app panel
+  and `webdav-run.mjs` coordinator, the full suite passes lost-response recovery,
+  reload/revisit of the same IndexedDB, ordinary delivered `201`, equal-length
+  mismatch without overwrite, two same-context pages with serialized sync, and
+  the original Rust pull/push round trip. It takes about 20 seconds on the
+  development host, so a 90–120 second bounded deadline is ample. If the panel
+  wiring is absent, the harness still verifies prerequisites and fails with
+  `PRODUCT RED [ui-not-wired]` plus DOM evidence rather than pretending green.
+
+## Run
+
+Use Node 26, Chromium, a test-only WsgiDAV/cheroot Python environment, and
+test-only `playwright-core`. Use a short disposable `TMPDIR` so Chromium's
+socket path stays short.
+
+```sh
+SCRATCH=/short/disposable/scratch
+python3 -m venv "$SCRATCH/wsgidav-venv"
+"$SCRATCH/wsgidav-venv/bin/pip" install 'wsgidav==4.4.1' 'cheroot==11.1.2'
+npm install --prefix "$SCRATCH/pw" --no-audit --no-fund playwright-core@1.65.0
+
+CHROMIUM=/path/to/chrome \
+PLAYWRIGHT_PATH="$SCRATCH/pw/node_modules/playwright-core" \
+WSGIDAV_PYTHON="$SCRATCH/wsgidav-venv/bin/python" \
+NODE=/path/to/node \
+LISTS_NATIVE_BIN=/path/to/lists-web \
+TMPDIR="$SCRATCH" \
+  node web/offline/tests/webdav-product/run.mjs --prereqs-only
+```
+
+Drop `--prereqs-only` for the full product acceptance run. On the wired worktree
+the full run passes in about 20 seconds; a bounded `timeout 90`–`120` is enough.
+Without panel wiring it exits `1` with `PRODUCT RED [ui-not-wired]` and DOM
+evidence after the prerequisites pass.
+
+Environment:
+
+- `LISTS_NATIVE_BIN` required: Linux amd64 Lists v0.8.10 `lists-web` binary
+  pinned by `binarySha256`/`binarySize` in `run.mjs` (same pin as the fixture
+  manifest and existing probe).
+- `WSGIDAV_PYTHON` required to import `wsgidav==4.4.1` and `cheroot==11.1.2`;
+  `PYTHON` (default `python3`) starts the unchanged append probe and is
+  re-executed under `WSGIDAV_PYTHON`.
+- `CHROMIUM`, `PLAYWRIGHT_PATH`, `NODE` select the browser, Playwright and Node
+  executable. Defaults try the usual system names/PATH.
+- The fixture is fixed to `web/offline/tests/fixtures/webdav/` and verified
+  before and after every run; no remote endpoint or fixture override exists.
+  All WsgiDAV/app/native state lives in disposable loopback temp directories
+  and is removed at the end.
+
+## Product controls (run after the panel/coordinator is wired)
+
+The product phase expects the actual app to expose `details.webdav-panel`
+from `web/offline/webdav-panel.mjs` (mounted in the app; current selectors:
+`.webdav-endpoint`, `.webdav-username`, `.webdav-password`,
+`button.webdav-inspect`, `select.webdav-list`, `button.webdav-confirm`) and a
+coordinator that:
+
+1. On inspection reads the vault and offers the native list id Home
+   (`01a2a4ce-fe89-7480-b50d-ce2b59ab569a`).
+2. On first confirmation binds that list to a fresh local list, imports its
+   eligible tasks and leaves no pending batch.
+3. Records local title/notes edits in the same task transaction as the
+   immutable `webdavOutbox` batch and advances the binding clock/sequence.
+4. On manual confirmation appends the oldest pending batch with the product
+   `webdav-append.mjs` path, acknowledges only after exact fresh readback and
+   keeps failures/losses pending. Reload clears the panel credential inputs,
+   so the harness re-opens the panel and re-enters the synthetic credentials
+   before the next manual pass.
+
+Scenarios:
+
+- **Lost response after exact commit** (`/loss/`): edit title+notes; verify
+  exact IndexedDB outbox bytes, reload and close/reopen the same context with
+  the same IndexedDB; arm a harness proxy drop so WsgiDAV commits `201` then the
+  response is lost; verify pending and remote exact bytes; retry gets `412` +
+  fresh exact `GET` readback + second pinned-vault check; repeat manual sync is
+  a no-op (`GET/PROPFIND/OPTIONS` only, no `PUT`, no extra files).
+- **Ordinary delivered condition** (`/ordinary/`): same edit path with a
+  delivered `201`, exact readback, acknowledgement, reload persistence and
+  repeat no-op.
+- **Equal-length byte mismatch** (`/mismatch/`): seed a same-length different
+  byte object at the pending path; the coordinator refuses the foreign
+  collision (or, if an append is attempted, it gets `412` plus a differing
+  readback), the batch stays pending and the remote bytes are never
+  overwritten.
+- **Two same-context pages** (`/tabs/`): shared IndexedDB across two pages,
+  title edit in tab A and notes edit in tab B produce distinct sequential
+  batches with one device; while tab A's first PUT response is held after
+  upstream commit, tab B must refuse immediately as busy rather than queue a
+  second sync or issue a duplicate PUT. The two batches are acknowledged
+  exactly once.
+- **Original Rust round trip** (`/loss/`): fresh native v0.8.10 state pulls the
+  browser journal, verifies the target title/notes and that the other 157
+  registers equal the oracle unchanged; native sets title+notes, pushes one
+  journal, repeat sync is a `0/0` no-op; a fresh browser context binds/imports
+  the list through the real panel, sees the native reply and its production
+  reader matches all 159 native SQLite registers.
+- **No extra writes/credentials**: every browser `PUT` is conditional
+  (`If-None-Match: *`), exact-origin, correct content type, exact pending body
+  hash and under `lists/log/<device>-<seq>.jsonl`; remote tree diffs contain
+  only the expected immutable log additions; repeat syncs issue no `PUT`;
+  passwords are absent from IndexedDB, local/session storage, cookies and Cache
+  Storage.
+
+## Limits
+
+- This harness does not modify runtime code or add a product test mode. If the
+  app panel/coordinator is removed, it fails RED by design rather than faking a
+  coordinator.
+- Only loopback WsgiDAV 4.4.1 / cheroot 11.1.2 is exercised; hosted providers,
+  concurrent administrative vault transitions, auth challenges, redirects and
+  physical devices remain outside this harness.
+- Native writes (sequence-zero snapshot/marker, backup and its own journal) are
+  expected after the browser phase and are compared separately; the browser
+  phase itself is append-only.

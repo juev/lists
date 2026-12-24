@@ -1410,13 +1410,14 @@ async function testRealRadicale(browser, appOrigin) {
       username: USER,
       password: PASSWORD,
     };
-    await page.locator(".caldav-summary").click();
-    await page.locator(".caldav-endpoint").fill(selection.endpoint);
-    await page.locator(".caldav-username").fill(selection.username);
-    await page.locator(".caldav-password").fill(selection.password);
-    await page.locator(".caldav-discover").click();
-    await page.locator(".caldav-calendar").selectOption({ label: "Radicale Tasks" });
-    await page.locator(".caldav-preview").click();
+    const panel = page.locator("#caldav-panel");
+    await panel.locator(".caldav-summary").click();
+    await panel.locator(".caldav-endpoint").fill(selection.endpoint);
+    await panel.locator(".caldav-username").fill(selection.username);
+    await panel.locator(".caldav-password").fill(selection.password);
+    await panel.locator(".caldav-discover").click();
+    await panel.locator(".caldav-calendar").selectOption({ label: "Radicale Tasks" });
+    await panel.locator(".caldav-preview").click();
     await page.locator(".caldav-sync-confirm").click();
     const completed = "completed 1; partial 0; conflict 0; skip 0; pending 0; error 0.";
     await page.getByText(completed, { exact: true }).waitFor();
