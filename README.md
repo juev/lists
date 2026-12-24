@@ -100,6 +100,8 @@ On Android and macOS, share text, links, or files to Lists. The new task opens w
 
 The [user guide](docs/usage.md) describes lists, tasks and attachments, subtasks and projects, repeats, quick entry, filters, sync, notifications, calendar events, keyboard shortcuts, backups, export and import.
 
+For the separate experimental offline browser, see [how to return selected trial changes to the original Lists](docs/usage.md#return-changes-from-the-experimental-offline-browser). This does not change the shipping web client.
+
 On macOS, built-in sidebar icons return to their usual colours when the selected row loses focus or selection.
 
 ## Sync

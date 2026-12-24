@@ -385,7 +385,7 @@ function buildRelations(index, taskFieldsById) {
       attachmentRemoteIds: attachmentsByTask.get(id) ?? [],
     });
   }
-  return relations;
+  return { relations, parentMap };
 }
 
 function projectTask(remoteId, fields, relations, listId) {
@@ -509,12 +509,15 @@ export function projectWebdavList(registers, options) {
   const listId = options.listId;
   const list = projectList(index, listId);
   const taskFieldsById = index.byKind.get("task") ?? new Map();
-  const relations = buildRelations(index, taskFieldsById);
+  const { relations, parentMap } = buildRelations(index, taskFieldsById);
   const tasks = [];
   const skipped = [];
+  let lastTopLevelPos = "";
   for (const [remoteId, fields] of taskFieldsById) {
     const relation = relations.get(remoteId);
     if (relation.effectiveListRemoteId !== listId) continue;
+    const pos = fields.get("pos")?.value;
+    if (!parentMap.has(remoteId) && typeof pos === "string" && pos > lastTopLevelPos) lastTopLevelPos = pos;
     const projected = projectTask(remoteId, fields, relation, listId);
     if (projected.eligible) tasks.push(projected.task);
     else skipped.push(projected.skipped);
@@ -529,6 +532,7 @@ export function projectWebdavList(registers, options) {
     list,
     tasks,
     skipped,
+    lastTopLevelPos,
     maxStamp: index.maxStamp,
   };
 }

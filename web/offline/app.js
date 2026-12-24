@@ -618,6 +618,7 @@ async function importIntoEmpty(root, sourceName) {
       id: "latest", sourceName: String(sourceName), importedAt: new Date().toISOString(),
       exported: typeof root.exported === "string" ? root.exported : null,
       format: root.format, version: root.version,
+      returnBase: { format: root.format, version: root.version, lists: root.lists, tasks: root.tasks },
       counts: {
         lists: root.lists.filter(list => list.id !== "inbox").length,
         inboxTasks: root.tasks.filter(item => item.list === "inbox").length,
@@ -657,6 +658,7 @@ async function handleImport(file) {
       throw new Error(`Import rejected: invalid JSON (${err && err.message ? err.message : "could not parse file"}).`);
     }
     const meta = await importIntoEmpty(validateImport(parsed), file.name);
+    $("browser-return").dispatchEvent(new Event("baseline-imported"));
     notifyChanged();
     await load();
     setImportStatus(
@@ -1154,6 +1156,13 @@ async function init() {
           else attachmentSessions.clear();
         },
       })).catch(() => { attachmentPanel.textContent = "WebDAV attachments unavailable."; });
+    import("./browser-return-panel.mjs").then(({ mountReturnPanel }) => mountReturnPanel($("browser-return"), async () => {
+      const data = await readAll();
+      const base = data.imports.find(entry => entry.id === "latest")?.returnBase;
+      if (!base) throw new Error("No original baseline was saved at import. This browser trial cannot be returned with this tool.");
+      const { format, version, lists, tasks } = buildExport(data);
+      return { base, browser: { format, version, lists, tasks } };
+    })).catch(() => { $("browser-return-status").textContent = "Browser return unavailable."; });
     registerWorker();
   } catch (err) {
     els.tasks.replaceChildren(node("div", { class: "empty", text: err.message || "Could not open local storage." }));

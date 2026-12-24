@@ -67,7 +67,7 @@ async function runTransaction(db, stores, mode, work) {
   }
 }
 
-function cloneJson(value) {
+export function cloneJson(value) {
   if (Array.isArray(value)) return value.map(cloneJson);
   if (isPlainObject(value)) {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneJson(item)]));
@@ -75,7 +75,7 @@ function cloneJson(value) {
   return value;
 }
 
-function canonicalJson(value) {
+export function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   const keys = Object.keys(value).sort();
@@ -105,7 +105,7 @@ function isLoopbackHost(hostname) {
 
 // Matches webdav-store.mjs canonicalEndpoint exactly so the binding key and
 // the Web Lock key cannot disagree about the remote endpoint.
-function canonicalEndpoint(input) {
+export function canonicalEndpoint(input) {
   if (typeof input !== "string" || !input || input !== input.trim()
     || CONTROL_RE.test(input) || input.includes("\\") || input.includes("?") || input.includes("#")) {
     fail("invalid-endpoint", "WebDAV endpoint must be a canonical HTTPS or loopback HTTP URL.");
@@ -155,7 +155,7 @@ function accountIdentity(username) {
   return username;
 }
 
-function normalizeCredentials(username, password) {
+export function normalizeCredentials(username, password) {
   const noUser = username === undefined || username === null || username === "";
   const noPass = password === undefined || password === null || password === "";
   if (noUser) {
@@ -212,11 +212,15 @@ function normalizeSelection(selection) {
   };
 }
 
-function identityValue(selection) {
-  return `${selection.endpoint}\u0000${selection.vaultId}`;
+export function webdavLockIdentity(endpoint, vaultId) {
+  return `${endpoint}\u0000${vaultId}`;
 }
 
-async function withVaultLock(identity, signal, work) {
+function identityValue(selection) {
+  return webdavLockIdentity(selection.endpoint, selection.vaultId);
+}
+
+export async function withVaultLock(identity, signal, work) {
   const locks = globalThis.navigator?.locks;
   if (!locks || typeof locks.request !== "function") {
     fail("locks-unavailable", "Exclusive Web Locks are unavailable; WebDAV sync was not started.");
@@ -293,7 +297,7 @@ function stableInventory(first, second) {
     && bytesEqual(first.vaultHeader, second.vaultHeader);
 }
 
-async function readStableInventory(selected) {
+export async function readStableInventory(selected) {
   const first = await readWebdavInventory({
     endpoint: selected.endpoint,
     username: selected.username,

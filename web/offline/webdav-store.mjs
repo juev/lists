@@ -370,6 +370,38 @@ function encodeBatch(binding, seq, changes) {
   return utf8.encode(`${lines.join("\n")}\n`);
 }
 
+// Minimal shared encoder/HLC surface for explicit one-shot append callers
+// (browser return, WW6/WW7) that do not own an IndexedDB binding. Behavior is
+// identical to the binding-backed edit path above.
+export function encodeWebdavBatch(device, seq, changes) {
+  checkedDevice(device);
+  if (!Number.isInteger(seq) || seq < 1 || seq > MAX_SEQUENCE) {
+    fail("invalid-sequence", "WebDAV batch sequence is invalid.");
+  }
+  for (const change of changes) {
+    wellFormed(change.id, "Task ID");
+    wellFormed(change.value, change.field);
+  }
+  return encodeBatch({ device }, seq, changes);
+}
+
+export function createWebdavClock(registers) {
+  const clock = { ms: 0, counter: 0 };
+  if (registers instanceof Map) {
+    for (const register of registers.values()) observe(clock, register?.stamp);
+  } else if (isPlainObject(registers)) {
+    observeRegisters(clock, registers);
+  } else {
+    fail("invalid-clock", "WebDAV clock input must be a register Map or object.");
+  }
+  return clock;
+}
+
+export function tickWebdavClock(clock, nowMs, device) {
+  checkedDevice(device);
+  return tick(clock, nowMs, device);
+}
+
 function validateProjection(projection) {
   if (!isPlainObject(projection) || !isPlainObject(projection.list)
     || !Array.isArray(projection.tasks) || !Array.isArray(projection.skipped)) {
