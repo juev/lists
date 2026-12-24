@@ -5,30 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      docker_trial:
-        description: 'Docker Cargo cache trial (stock/candidate skips non-Docker jobs)'
-        type: choice
-        options:
-          - off
-          - stock
-          - candidate
-        default: off
 
 permissions:
   contents: read
 
 concurrency:
-  # Trial dispatches get their own groups so stock/candidate runs and concurrent
-  # full CI on the same ref do not cancel each other; other events are unchanged.
-  group: >-
-    ci-${{ github.ref }}${{ (github.event_name == 'workflow_dispatch' && inputs.docker_trial != 'off') && format('-docker-trial-{0}', inputs.docker_trial) || '' }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   core:
     name: Core and web server
-    if: github.event_name != 'workflow_dispatch' || inputs.docker_trial == 'off'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,7 +47,6 @@ jobs:
 
   android:
     name: Android app
-    if: github.event_name != 'workflow_dispatch' || inputs.docker_trial == 'off'
     runs-on: ubuntu-24.04
     env:
       NDK_VERSION: 28.2.13676358
@@ -205,7 +191,6 @@ jobs:
 
   macos:
     name: macOS app
-    if: github.event_name != 'workflow_dispatch' || inputs.docker_trial == 'off'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -284,55 +269,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Temporary A/B trial for #522: stock and candidate use separate GHA cache
-      # scopes, neither shared with the main branch's image-amd64 scope.
-      - name: Select the Docker build variant
-        id: variant
-        env:
-          TRIAL: ${{ inputs.docker_trial }}
-        run: |
-          set -eu
-          case "${TRIAL:-off}" in
-            stock)
-              echo 'file=Dockerfile' >> "$GITHUB_OUTPUT"
-              echo 'scope=image-trial-stock-amd64' >> "$GITHUB_OUTPUT"
-              ;;
-            candidate)
-              echo 'file=Dockerfile.cargo-cache' >> "$GITHUB_OUTPUT"
-              echo 'scope=image-trial-candidate-amd64' >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo 'file=Dockerfile' >> "$GITHUB_OUTPUT"
-              echo 'scope=image-amd64' >> "$GITHUB_OUTPUT"
-              ;;
-          esac
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: ${{ steps.variant.outputs.file }}
+          # Build the CI-only dependency layer; the default last stage stays stock (#522).
+          target: runtime-cargo-cache
           push: false
           load: true
           tags: lists:ci
-          cache-from: type=gha,scope=${{ steps.variant.outputs.scope }}
-          cache-to: type=gha,scope=${{ steps.variant.outputs.scope }},mode=max
+          cache-from: type=gha,scope=image-amd64
+          cache-to: type=gha,scope=image-amd64,mode=max
       - name: Start the image as compose.yaml does and upload a file
         run: ./scripts/check-image.sh lists:ci
-      - name: Verify the rebuilt binary contains the trial marker
-        if: inputs.docker_trial == 'stock' || inputs.docker_trial == 'candidate'
-        run: |
-          id=$(docker create lists:ci)
-          trap 'docker rm "$id" >/dev/null' EXIT
-          docker cp "$id:/lists-web" "$RUNNER_TEMP/lists-web-trial"
-          for marker in LISTS_CI_CORE_REBUILT_522 LISTS_CI_WEB_REBUILT_522; do
-            if grep -Fq "$marker" core/src/store.rs web/src/index.html; then
-              grep -aFq "$marker" "$RUNNER_TEMP/lists-web-trial"
-              echo "Verified $marker in the rebuilt image"
-            elif grep -aFq "$marker" "$RUNNER_TEMP/lists-web-trial"; then
-              echo "Stale marker $marker in the rebuilt image" >&2
-              exit 1
-            fi
-          done
       # Trivy reads the Dockerfile; it finds no packages in the image, whose only program is a
       # static binary: the dependencies of that binary are checked by cargo-deny in the core job.
       - name: Check the Dockerfile with Trivy
