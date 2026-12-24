@@ -7,7 +7,7 @@ This is an isolated loopback test with the published Lists v0.8.10 binary and re
 ## What the lane does
 
 1. Spawns the existing native JSON round-trip harness with `ROUNDTRIP_KEEP=1` and reads its measured report. That verifies the real Rust export, fresh offline Chromium import/offline edit/add/complete/export, and independent fresh-Rust re-import.
-2. Reconstructs the exact browser download (`JSON.stringify(browserExport, null, 2) + "\n"`), confirms its byte length equals the round-trip's measured download size, and checks that the edits are preserved under the original task ID while Trash and attachment bytes are absent.
+2. Re-serializes the parsed browser download using the app's JSON formatting (`JSON.stringify(browserExport, null, 2) + "\n"`), checks the measured download length, and verifies the original task ID, the edits, and the absence of Trash and attachment bytes.
 3. Hashes the untouched old Rust snapshot (`source/state` and `source/vault`) and copies it byte-for-byte into a separate restored rollback instance.
 4. Starts the old shipping Rust web client from that restored snapshot and opens its real UI in Chromium. Before import it shows only the old snapshot: original IDs and values, the original attachment bytes through `/api/file`, and the original Trash task. Browser-only edits and the browser-added task are absent.
 5. Imports the exact browser JSON through the old client UI file input. The old client keeps every original ID and value unchanged and creates 13 derived-UUID copies beside 12 originals. The browser edit appears on the derived copy, not under the original ID.
@@ -21,11 +21,11 @@ Use Node 26, a short disposable `TMPDIR`, Playwright, Chromium, and the pinned v
 ```sh
 CT_TMP=$(mktemp -d /tmp/lists-cut-XXXXXX)
 
-LISTS_NATIVE_BIN=/opt/data/cache/scratch/lists-offline-web/webdav-native-fixture/bin/lists-web \
-PLAYWRIGHT_PATH=/opt/data/cache/scratch/lists-offline-web/pw/node_modules/playwright-core \
-CHROMIUM=/opt/hermes/tools/chromium-1254/chrome-linux64/chrome \
+LISTS_NATIVE_BIN=/path/to/lists-web \
+PLAYWRIGHT_PATH=/path/to/node_modules/playwright-core \
+CHROMIUM=/path/to/chromium \
 TMPDIR="$CT_TMP" \
-CUTOVER_REPORT=/opt/data/cache/scratch/lists-offline-web/cutover-probe/cutover-report.json \
+CUTOVER_REPORT="$CT_TMP/report.json" \
   node web/offline/tests/cutover-portable.mjs
 ```
 
