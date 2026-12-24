@@ -192,7 +192,7 @@ export async function runMigrationAcceptance(ctx) {
     });
     const restored = (await readNativeState(restoredDir, TASK)).rows;
     assert.deepEqual(canonicalRows(restored), canonicalRows(expected));
-    console.log(`PASS real Chromium migration resume + rotation with lost response -> original Rust: ${rows.length} exact registers, attachment and native restore from encrypted backup; rotation changed only vault.json`);
+    console.log(`PASS real ${ctx.browser.browserType().name()} migration resume + rotation with lost response -> original Rust: ${rows.length} exact registers, attachment and native restore from encrypted backup; rotation changed only vault.json`);
   } finally {
     await native?.stop();
     await context.close();

@@ -6,18 +6,22 @@
 // unchanged append probe and a harness-injected network loss control), then
 // drives the actual app UI. If the product panel/coordinator is not wired yet,
 // the product phase fails explicitly RED; `--prereqs-only` runs only the
-// independent prerequisites.
+// independent prerequisites. Opt-in `--https` serves the static app and fault
+// proxy with a disposable OpenSSL CA trusted only in an isolated browser NSS
+// profile (loopback only; original Rust and WsgiDAV stay on loopback HTTP).
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { startDavProxy } from "./proxy.mjs";
+import { assertCertificateRejected, createHttpsMaterial, prepareBrowserHome, runHttpsSelfCheck, trustTestCa } from "./https.mjs";
 import { ProductRedError, runProductAcceptance } from "./product.mjs";
 import { runCutoverAcceptance } from "./cutover.mjs";
 import { runReturnAcceptance } from "./browser-return.mjs";
@@ -147,9 +151,9 @@ function verifyNativeBinary(binary) {
   assert.equal(sha256(fs.readFileSync(binary)), PIN.binarySha256, "native binary sha256");
 }
 
-function resolveConfig() {
+function resolveConfig(useFirefox) {
   const node = resolveExecutable(process.env.NODE, "NODE", ["node"]);
-  const chromiumPath = resolveExecutable(process.env.CHROMIUM, "CHROMIUM", [
+  const chromiumPath = useFirefox ? undefined : resolveExecutable(process.env.CHROMIUM, "CHROMIUM", [
     "/opt/hermes/tools/chromium-1254/chrome-linux64/chrome",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
@@ -170,6 +174,7 @@ function resolveConfig() {
     node,
     chromiumPath,
     chromium: playwright.module.chromium,
+    firefox: useFirefox ? playwright.module.firefox : null,
     playwrightPath: playwright.resolved,
     python,
     wsgiPython,
@@ -193,7 +198,7 @@ function copyScenarios(davRoot, manifest) {
   return scenarios;
 }
 
-async function startAppServer() {
+async function startAppServer({ tls = null } = {}) {
   const mime = (file) => {
     if (file.endsWith(".html")) return "text/html; charset=utf-8";
     if (file.endsWith(".mjs") || file.endsWith(".js")) return "text/javascript; charset=utf-8";
@@ -203,7 +208,8 @@ async function startAppServer() {
     return "application/octet-stream";
   };
   const requests = [];
-  const server = http.createServer(async (req, res) => {
+  let unavailable = false;
+  const handler = async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       let pathname;
@@ -212,6 +218,10 @@ async function startAppServer() {
         return;
       }
       requests.push({ method: req.method, path: pathname });
+      if (unavailable) {
+        res.writeHead(503, { "Cache-Control": "no-store" }).end();
+        return;
+      }
       if (pathname === "/") pathname = "/index.html";
       const target = path.resolve(APP_ROOT, pathname.replace(/^\/+/, ""));
       if (target !== APP_ROOT && !target.startsWith(`${APP_ROOT}${path.sep}`)) {
@@ -228,19 +238,43 @@ async function startAppServer() {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("not found");
     }
-  });
-  await new Promise((resolve, reject) => {
+  };
+  const makeServer = () => (tls
+    ? https.createServer({ key: tls.key, cert: tls.cert }, handler)
+    : http.createServer(handler));
+  const listen = (server, port, host) => new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
+    server.listen(port, host, resolve);
   });
-  const port = server.address().port;
+  const servers = [];
+  const primary = makeServer();
+  await listen(primary, 0, "127.0.0.1");
+  servers.push(primary);
+  const port = primary.address().port;
+  if (tls) {
+    // Also answer on IPv6 loopback at the same port so https://localhost:<port>
+    // works even when localhost resolves to ::1 first. Both addresses are
+    // loopback-only; nothing is exposed outside the host.
+    const v6 = makeServer();
+    try {
+      await listen(v6, port, "::1");
+      servers.push(v6);
+    } catch {
+      try { v6.close(); } catch { /* not listening */ }
+    }
+  }
+  const scheme = tls ? "https" : "http";
+  const origin = `${scheme}://127.0.0.1:${port}`;
   return {
     port,
-    origin: `http://127.0.0.1:${port}`,
+    origin,
     requests,
+    setUnavailable(value) { unavailable = value; },
     async close() {
-      server.closeAllConnections?.();
-      await new Promise((resolve) => server.close(resolve));
+      for (const server of servers) {
+        server.closeAllConnections?.();
+        await new Promise((resolve) => server.close(resolve));
+      }
     },
   };
 }
@@ -289,6 +323,46 @@ async function startDav({ root, origin, username, password, wsgiPython }) {
       });
     },
   };
+}
+
+async function launchBrowser(config, profile) {
+  const options = {
+    executablePath: config.chromiumPath,
+    headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  };
+  if (profile) {
+    const { home } = profile;
+    // The disposable CA belongs to this browser profile, not the user or system trust store.
+    options.env = {
+      ...process.env,
+      HOME: home,
+      XDG_CONFIG_HOME: path.join(home, ".config"),
+      XDG_CACHE_HOME: path.join(home, ".cache"),
+      XDG_DATA_HOME: path.join(home, ".local", "share"),
+    };
+  }
+  if (config.firefox) {
+    const context = await config.firefox.launchPersistentContext(profile.nssdb, {
+      headless: true, env: options.env,
+    });
+    const browser = context.browser();
+    if (browser) return browser;
+    await context.close();
+    throw new Error("Firefox did not expose its persistent test browser");
+  }
+  return config.chromium.launch(options);
+}
+
+async function runHttpsPrelude({ httpsMaterial, browser, app, proxy, davRoot, username, password, useFirefox }) {
+  if (!httpsMaterial) return;
+  await runHttpsSelfCheck({ browser, app, untrustedCert: useFirefox ? null : httpsMaterial.untrusted });
+  console.log(
+    `PASS HTTPS guard: trusted disposable CA secure context on ${app.origin} `
+      + `and https://localhost:${app.port}; untrusted certificate rejected by ${useFirefox ? "Firefox" : "Chromium"}`,
+  );
+  const { verifyHttpsCors } = await import("./https-cors.mjs");
+  await verifyHttpsCors({ browser, app, proxy, davRoot, username, password });
 }
 
 async function runExistingProbe(config, tempRoot) {
@@ -380,7 +454,8 @@ async function runProxyControl({ browser, appOrigin, proxy, davRoot, username, p
       sleep(10000).then(() => { throw new Error("proxy drop arm did not fire"); }),
     ]);
     assert.deepEqual(fs.readFileSync(diskPath), body, "dropped PUT must have committed exact bytes first");
-    const puts = proxy.events.filter((event) => event.method === "PUT");
+    const puts = proxy.events.filter((event) =>
+      event.method === "PUT" && event.path.startsWith(`/${scenario}/`));
     assert.equal(puts.length, 1);
     assert.equal(puts[0].status, 201);
     assert.equal(puts[0].dropped, true);
@@ -430,7 +505,8 @@ async function runProxyControl({ browser, appOrigin, proxy, davRoot, username, p
     assert.deepEqual(Buffer.from(second.getBytes), body);
     assert.equal(second.vaultStatus, 200);
     assert.equal(second.vaultBytes.length, 59);
-    const after = proxy.events.filter((event) => event.method === "PUT");
+    const after = proxy.events.filter((event) =>
+      event.method === "PUT" && event.path.startsWith(`/${scenario}/`));
     assert.equal(after.length, 2);
     assert.equal(after[1].status, 412);
     assert.equal(after[1].delivered, true);
@@ -456,6 +532,8 @@ async function main() {
   const sealedReturn = process.argv.includes("--return-sealed");
   const migration = process.argv.includes("--migration");
   const returning = sealedReturn || process.argv.includes("--return");
+  const useHttps = process.argv.includes("--https");
+  const useFirefox = process.argv.includes("--firefox");
   let config = null;
   let fixture = null;
   let tempRoot = null;
@@ -463,6 +541,8 @@ async function main() {
   let proxy = null;
   let dav = null;
   let app = null;
+  let httpsMaterial = null;
+  let profile = null;
 
   const cleanup = async () => {
     try { await browser?.close(); } catch { /* closed */ }
@@ -481,14 +561,27 @@ async function main() {
   installSignalCleanup(cleanup);
 
   try {
-    config = resolveConfig();
+    assert.ok(!useFirefox || (useHttps && (returning || migration)), "--firefox requires --https and a return or migration lane");
+    config = resolveConfig(useFirefox);
     fixture = verifyFixture();
     verifyNativeBinary(config.nativeBinary);
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wdp-"));
     const davRoot = path.join(tempRoot, "dav");
+    if (useHttps) {
+      httpsMaterial = createHttpsMaterial({ dir: path.join(tempRoot, "https") });
+      profile = prepareBrowserHome({
+        dir: path.join(tempRoot, "browser-home"),
+        firefox: useFirefox,
+      });
+      if (!useFirefox) trustTestCa(profile, httpsMaterial.caCert);
+      console.log(
+        `HTTPS rehearsal: disposable CA ${httpsMaterial.caCert}; isolated ${useFirefox ? "Firefox" : "Chromium"} HOME ${profile.home}; `
+          + `certutil ${profile.certutil}`,
+      );
+    }
     if (cutover || returning || migration) {
       fs.mkdirSync(davRoot, { recursive: true });
-      app = await startAppServer();
+      app = await startAppServer({ tls: httpsMaterial?.server ?? null });
       dav = await startDav({
         root: davRoot,
         origin: app.origin,
@@ -496,11 +589,30 @@ async function main() {
         password: config.password,
         wsgiPython: config.wsgiPython,
       });
-      proxy = await startDavProxy({ targetPort: dav.port });
-      browser = await config.chromium.launch({
-        executablePath: config.chromiumPath,
-        headless: true,
-        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      proxy = await startDavProxy({
+        targetPort: dav.port,
+        tls: httpsMaterial?.server ?? null,
+      });
+      if (useFirefox) {
+        // Playwright can report a generic SSL error. Retest the exact same origin, server and profile after adding only the CA.
+        const untrusted = await launchBrowser(config, profile);
+        try {
+          await assertCertificateRejected(untrusted, app.origin, /\b(?:SEC_ERROR_UNKNOWN_ISSUER|SSL_ERROR_UNKNOWN)\b/);
+        } finally {
+          await untrusted.close();
+        }
+        trustTestCa(profile, httpsMaterial.caCert);
+      }
+      browser = await launchBrowser(config, profile);
+      await runHttpsPrelude({
+        httpsMaterial,
+        browser,
+        app,
+        proxy,
+        davRoot,
+        username: config.username,
+        password: config.password,
+        useFirefox,
       });
       if (migration) {
         await runMigrationAcceptance({ browser, app, proxy, dav, davRoot, tempRoot, fixtureRows: fixture.rows,
@@ -530,7 +642,7 @@ async function main() {
         verifyFixture();
         verifyNativeBinary(config.nativeBinary);
         console.log(
-          "PASS return acceptance: Rust baseline export -> offline Chromium edits/creation "
+          "PASS return acceptance: Rust baseline export -> offline browser edits/creation "
             + "-> concurrent Rust conflict -> read-only preview -> selected conditional return "
             + "-> original Rust DB/UI with original and browser UUIDs, attachments/Trash/blob "
             + "preserved, repeat no-op and stale preview rejected",
@@ -602,7 +714,7 @@ async function main() {
 
     await runExistingProbe(config, tempRoot);
 
-    app = await startAppServer();
+    app = await startAppServer({ tls: httpsMaterial?.server ?? null });
     dav = await startDav({
       root: davRoot,
       origin: app.origin,
@@ -610,11 +722,19 @@ async function main() {
       password: config.password,
       wsgiPython: config.wsgiPython,
     });
-    proxy = await startDavProxy({ targetPort: dav.port });
-    browser = await config.chromium.launch({
-      executablePath: config.chromiumPath,
-      headless: true,
-      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    proxy = await startDavProxy({
+      targetPort: dav.port,
+      tls: httpsMaterial?.server ?? null,
+    });
+    browser = await launchBrowser(config, profile);
+    await runHttpsPrelude({
+      httpsMaterial,
+      browser,
+      app,
+      proxy,
+      davRoot,
+      username: config.username,
+      password: config.password,
     });
     await runProxyControl({
       browser,
