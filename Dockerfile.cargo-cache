@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+# TEMPORARY benchmark candidate for issue #522, Docker Cargo dependency layer.
+# Build from the repository root with .github/workflows/ci.yml workflow_dispatch
+# input docker_trial=candidate. This file is not used by release or default CI;
+# delete it with the trial branch. The released image stays on Dockerfile.
+
+# Same pinned toolchain and build tools as Dockerfile.
+FROM rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+RUN apk add --no-cache musl-dev tini-static
+WORKDIR /src
+COPY core/Cargo.toml core/Cargo.lock core/
+COPY web/Cargo.toml web/Cargo.lock web/
+# Compile registry dependencies once against stub local targets. Cargo still
+# builds every dependency of both manifests, but the stubs keep this layer
+# independent of the real core/ and web/ sources. Then remove the local crate
+# artifacts and the stub executable so the real build cannot reuse them.
+# Keep Cargo data in this layer: the GHA exporter does not persist cache mounts.
+RUN set -eu; \
+    mkdir -p core/src/bin web/src; \
+    printf '%s\n' 'pub fn stub() {}' > core/src/lib.rs; \
+    printf '%s\n' 'fn main() {}' > core/src/bin/uniffi-bindgen.rs; \
+    printf '%s\n' 'pub fn stub() {}' > web/src/lib.rs; \
+    printf '%s\n' 'fn main() {}' > web/src/main.rs; \
+    cargo build --release --locked --manifest-path web/Cargo.toml; \
+    cargo clean --release --manifest-path web/Cargo.toml -p lists-core -p lists-web; \
+    if [ -e web/target/release/lists-web ] || [ -e web/target/release/uniffi-bindgen ] || \
+       [ -d web/target/release/build/lists-core ] || [ -d web/target/release/build/lists-web ]; then \
+      echo 'stub Cargo artifacts survived cargo clean' >&2; \
+      exit 1; \
+    fi; \
+    rm -f core/src/lib.rs core/src/bin/uniffi-bindgen.rs web/src/lib.rs web/src/main.rs
+COPY core core
+COPY web web
+RUN cargo build --release --locked --manifest-path web/Cargo.toml \
+    && test -s web/target/release/lists-web \
+    && cp web/target/release/lists-web /lists-web \
+    && mkdir -p /data/tmp
+
+FROM scratch
+COPY --from=build /sbin/tini-static /tini
+COPY --from=build /lists-web /lists-web
+COPY --from=build --chown=10001:10001 /data /data
+USER 10001:10001
+WORKDIR /data
+ENV LISTS_WEB_LISTEN=0.0.0.0:8080 \
+    LISTS_WEB_DATA=/data \
+    TMPDIR=/data/tmp
+VOLUME /data
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD ["/lists-web", "healthcheck"]
+ENTRYPOINT ["/tini", "--", "/lists-web"]
