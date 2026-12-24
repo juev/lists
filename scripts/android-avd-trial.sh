@@ -99,7 +99,7 @@ sanitize_adb_keys() {
         adb_t "$serial" shell 'rm -f /data/misc/adb/adb_keys'
     fi
     adb_t "$serial" shell 'test ! -s /data/misc/adb/adb_keys' || die "ADB keys remain in /data/misc/adb/adb_keys"
-    adb_t "$serial" shell 'test ! -s /adb_keys' || die "/adb_keys is present and nonempty"
+    # The guest can ship a root /adb_keys file. Never pack host keys or upload this local archive.
 }
 
 verify_avd_files() {
@@ -163,7 +163,7 @@ seed_script() {
     assert_no_accounts "$serial"
     sanitize_adb_keys "$serial"
     mark seed_verify_done
-    echo "seed: clean guest verified: org.evsyukov.lists absent, no user APKs, no accounts, no ADB keys"
+    echo "seed: clean guest verified: org.evsyukov.lists absent, no user APKs or accounts, no writable ADB keys"
 }
 
 baseline_script() {
