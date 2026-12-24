@@ -3,6 +3,8 @@
 // returned by webdav-read.mjs: key `${kind}\0${id}\0${field}` and value
 // {kind, id, field, value, stamp}. The input Map and its registers are never
 // mutated, and the projection keeps every source register and stamp intact.
+// A source kind, id or field containing U+0000 is rejected by the reader so
+// that the delimiter key cannot collapse two distinct native registers.
 //
 // One explicitly selected existing native list is projected to a read-only view:
 // eligible existing simple active tasks expose editable title/notes plus safe

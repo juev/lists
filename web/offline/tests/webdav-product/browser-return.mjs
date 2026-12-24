@@ -188,6 +188,98 @@ async function fillReturnForm(page, { endpoint, username, password, passphrase, 
     return Boolean(b && !b.disabled && s?.value); }, null, { timeout: 10000 });
 }
 
+async function openAttachmentPanel(page, form) {
+  const panel = page.locator("details.webdav-attachment-panel");
+  await panel.locator("summary").click();
+  for (const field of ["endpoint", "username", "password", "passphrase"]) {
+    await panel.locator(`.webdav-attachment-${field}`).fill(form[field]);
+  }
+  await panel.locator(".webdav-attachment-inspect").click();
+  await panel.locator("select.webdav-attachment-list").selectOption(HOME);
+  return panel;
+}
+
+async function verifySealedAttachment(page, ctx, form, world, scenario, root) {
+  const before = ctx.tree(root), start = ctx.proxy.events.length;
+  const panel = await openAttachmentPanel(page, form);
+  const remote = panel.locator(`li.webdav-attachment-item[data-attachment-id="${world.uploaded.id}"]`);
+  await remote.locator(".webdav-attachment-download").click();
+  const local = panel.locator(`li.webdav-attachment-local-item[data-attachment-id="${world.uploaded.id}"]`);
+  await local.waitFor({ state: "visible", timeout: 15000 });
+  const downloadPromise = page.waitForEvent("download");
+  await local.locator(".webdav-attachment-save").click();
+  const download = await downloadPromise;
+  assert.deepEqual(fs.readFileSync(await download.path()), ATTACHMENT_BYTES);
+  const relative = path.relative(root, world.blobPath);
+  assert.ok(ctx.proxy.events.slice(start).some(({ method, path, status }) =>
+    method === "GET" && path === `/${scenario}/${relative}` && status === 200), "GET must use the hidden blob path");
+  readOnlyEvents(ctx.proxy.events.slice(start), scenario, "sealed attachment download");
+  assert.deepEqual(ctx.tree(root), before, "attachment download must not write to WebDAV");
+  await panel.locator("summary").click();
+}
+
+async function verifyBrowserUpload(page, ctx, form, world, scenario, root, task) {
+  await world.native.stop();
+  const filename = "browser-to-rust.bin", bytes = Buffer.alloc(65791, 41);
+  const chooseFile = async () => {
+    const panel = await openAttachmentPanel(page, form);
+    await panel.locator(".webdav-attachment-task").selectOption(task);
+    await panel.locator(".webdav-attachment-file").setInputFiles({ name: filename, mimeType: "application/octet-stream", buffer: bytes });
+    return panel;
+  };
+  const panel = await chooseFile();
+  const start = ctx.proxy.events.length;
+  await panel.locator(".webdav-attachment-preview").click();
+  await panel.locator(".webdav-attachment-preview-summary").waitFor({ state: "visible" });
+  readOnlyEvents(ctx.proxy.events.slice(start), scenario, "sealed upload preview");
+  const dropped = ctx.proxy.dropNextPut((rel) => rel.startsWith(`/${scenario}/lists/log/`));
+  await panel.locator(".webdav-attachment-confirm").click();
+  await page.waitForFunction(() => {
+    const button = document.querySelector(".webdav-attachment-confirm");
+    const error = document.querySelector(".webdav-attachment-create-error")?.textContent;
+    const status = document.querySelector(".webdav-attachment-create-status")?.textContent;
+    return Boolean(error || (status && !button?.disabled));
+  }, null, { timeout: 20000 });
+  assert.match(await panel.locator(".webdav-attachment-create-status").textContent(), /^Upload is uncertain:/,
+    await panel.locator(".webdav-attachment-create-error").textContent());
+  assert.equal((await dropped).record.dropped, true);
+  await page.reload({ waitUntil: "load" });
+  await waitReady(page);
+  const reopened = await chooseFile();
+  const resumeStart = ctx.proxy.events.length;
+  await reopened.locator(".webdav-attachment-preview").click();
+  await reopened.locator(".webdav-attachment-confirm").click();
+  await reopened.getByText(`Attachment ${filename} is already attached to the task.`, { exact: true }).waitFor({ state: "visible", timeout: 20000 });
+  noPutSince(ctx, scenario, resumeStart, "verified retained attachment metadata");
+  const attempts = ctx.proxy.events.slice(start).filter(({ method }) => method === "PUT");
+  assert.ok(attempts.every(({ ifNoneMatch, bodyLength }) => ifNoneMatch === "*" && bodyLength > 39));
+  const puts = attempts.filter(({ status }) => status === 201);
+  assert.equal(puts.length, 2, "exactly one blob and one metadata journal must be written");
+  assert.ok(puts[0].path.startsWith(`/${scenario}/lists/blobs/`));
+  assert.ok(puts[1].path.startsWith(`/${scenario}/lists/log/`));
+  for (const put of puts) {
+    assert.equal(put.ifNoneMatch, "*");
+    const wire = fs.readFileSync(path.join(root, put.path.slice(scenario.length + 2)));
+    assert.equal(wire.subarray(0, 4).toString(), "LSE1");
+    assert.equal(wire.includes(filename), false);
+  }
+  await panel.locator("summary").click();
+  const peer = path.join(ctx.tempRoot, "native-browser-attachment");
+  const native = await startNativePeer({ binary: ctx.nativeBinary, homeDir: path.join(peer, "home"),
+    dataDir: path.join(peer, "data"), syncUrl: `${ctx.dav.base}${scenario}/`, username: ctx.username,
+    password: ctx.password, passphrase: form.passphrase });
+  try {
+    await native.call("sync");
+    const view = await native.request(`task?id=${encodeURIComponent(task)}`);
+    const uploaded = view.attachments?.find(({ name }) => name === filename);
+    assert.ok(uploaded?.id && uploaded.size === bytes.length, JSON.stringify(view.attachments));
+    assert.deepEqual(await native.downloadAttachment(task, uploaded.id), bytes);
+    return { id: uploaded.id, bytes: bytes.length, putCount: puts.length, verifiedAfterLostResponse: true };
+  } finally {
+    await native.stop();
+  }
+}
+
 async function waitPanelIdle(page, busy) {
   await page.waitForFunction((pending) => {
     const root = document.querySelector("#browser-return");
@@ -398,6 +490,7 @@ export async function runReturnAcceptance(ctx, encrypted) {
     trial = await openTrial(ctx.browser, ctx.app.origin, world.baseline);
     const { context, page, errors } = trial, wiring = await assertReturnPanelWired(page);
     const form = { endpoint, username: ctx.username, password: ctx.password, passphrase, listId: HOME };
+    if (passphrase) await verifySealedAttachment(page, ctx, form, world, scenario, root);
 
     // Offline browser edits and browser-only creation.
     const offlineProxy = ctx.proxy.events.length, offlineApp = ctx.app.requests.length;
@@ -529,6 +622,7 @@ export async function runReturnAcceptance(ctx, encrypted) {
     assert.deepEqual([freshD.kind, freshD.checkbox], ["conflict", false], "fresh preview reports D notes conflict not selectable");
     noPutSince(ctx, scenario, staleStart, "return fresh preview after stale");
     assert.deepEqual(ctx.tree(root), staleTree, "fresh preview after stale must not write");
+    const browserUpload = passphrase ? await verifyBrowserUpload(page, ctx, form, world, scenario, root, created.id) : undefined;
     assert.deepEqual(errors, [], "no page errors in return scenario");
 
     const summary = {
@@ -545,6 +639,7 @@ export async function runReturnAcceptance(ctx, encrypted) {
         attachmentRows: rowChecks.attachmentRows.length, trashTask: TRASH_TASK_ID, untouchedRowsCompared: afterRows.length - rowChecks.createdRows.length - 2,
         blobSha256: world.digest, blobUnchanged: true, remoteTreeUnchangedAfterPull: true },
       oldClientUi: oldUi,
+      browserUpload,
       repeat: { previewStatus: repeated.status, putCount: 0, nativeSyncPulled: repeatSync.pulled, nativeSyncPushed: repeatSync.pushed, duplicateCreatedTask: false },
       stale: { rejectionStatus: stale.status, putCount: 0, freshDConflict: freshD.kind, nativeDNotes: NATIVE_D_NOTES },
     };

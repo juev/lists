@@ -21,6 +21,7 @@ import { startDavProxy } from "./proxy.mjs";
 import { ProductRedError, runProductAcceptance } from "./product.mjs";
 import { runCutoverAcceptance } from "./cutover.mjs";
 import { runReturnAcceptance } from "./browser-return.mjs";
+import { runMigrationAcceptance } from "./migration.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -453,6 +454,7 @@ async function main() {
   const prereqOnly = process.argv.includes("--prereqs-only");
   const cutover = process.argv.includes("--cutover");
   const sealedReturn = process.argv.includes("--return-sealed");
+  const migration = process.argv.includes("--migration");
   const returning = sealedReturn || process.argv.includes("--return");
   let config = null;
   let fixture = null;
@@ -484,7 +486,7 @@ async function main() {
     verifyNativeBinary(config.nativeBinary);
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wdp-"));
     const davRoot = path.join(tempRoot, "dav");
-    if (cutover || returning) {
+    if (cutover || returning || migration) {
       fs.mkdirSync(davRoot, { recursive: true });
       app = await startAppServer();
       dav = await startDav({
@@ -500,6 +502,13 @@ async function main() {
         headless: true,
         args: ["--no-sandbox", "--disable-dev-shm-usage"],
       });
+      if (migration) {
+        await runMigrationAcceptance({ browser, app, proxy, dav, davRoot, tempRoot, fixtureRows: fixture.rows,
+          username: config.username, password: config.password, nativeBinary: config.nativeBinary, tree, sha256 });
+        verifyFixture();
+        verifyNativeBinary(config.nativeBinary);
+        return;
+      }
       if (returning) {
         const result = await runReturnAcceptance({
           browser,

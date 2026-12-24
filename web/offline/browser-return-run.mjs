@@ -12,7 +12,7 @@
 import { readWebdavInventory } from "./webdav-read.mjs";
 import { appendWebdavBatch } from "./webdav-append.mjs";
 import { unlockSealedVault } from "./webdav-seal.mjs";
-import { WebdavRunError, canonicalEndpoint, normalizeCredentials, canonicalJson, cloneJson, withVaultLock, webdavLockIdentity } from "./webdav-run.mjs";
+import { WebdavRunError, canonicalEndpoint, normalizeCredentials, canonicalJson, cloneJson, withVaultLock, webdavLockIdentity, requireWebdavWriteReady } from "./webdav-run.mjs";
 import { MAX_WEBDAV_BATCH_BYTES, encodeWebdavBatch, createWebdavClock, tickWebdavClock } from "./webdav-store.mjs";
 import { previewReturn, planReturn } from "./browser-return.mjs";
 
@@ -578,6 +578,12 @@ async function confirmStagedVisible(selected, selectedWithVault, record, signal,
   return { ok: true, post };
 }
 
+export async function requireNoStagedWebdavReturns(endpoint) {
+  if ((await readAllStagedRecords()).some((row) => !row?.endpoint || row.endpoint === endpoint)) {
+    fail("unresolved-return", "Resolve the retained WebDAV return before changing this vault's encryption.");
+  }
+}
+
 export async function inspectReturn(options, loadSource) {
   const selected = normalizeOptions(options);
   await stageDbPresent();
@@ -622,6 +628,7 @@ export async function applyReturn(options, loadSource, preview, selectedKeys) {
   if (selected.signal?.aborted) fail("aborted", "WebDAV return was cancelled.");
   const selectedWithVault = { ...selected, vaultId: receipt.vaultId };
   return withVaultLock(webdavLockIdentity(selected.endpoint, receipt.vaultId), selected.signal, async () => {
+    await requireWebdavWriteReady(selected.endpoint);
     if (selected.signal?.aborted) fail("aborted", "WebDAV return was cancelled.");
     let inventory;
     try {
@@ -738,6 +745,7 @@ export async function resumeReturn(options, loadSource) {
   const record = matches[0];
   const selectedWithVault = { ...selected, vaultId: record.vaultId };
   return withVaultLock(webdavLockIdentity(selected.endpoint, record.vaultId), selected.signal, async () => {
+    await requireWebdavWriteReady(selected.endpoint);
     if (selected.signal?.aborted) fail("aborted", "WebDAV return was cancelled.");
     let inventory;
     try {

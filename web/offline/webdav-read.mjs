@@ -532,13 +532,17 @@ async function gunzip(bytes, budget, signal) {
   return out;
 }
 const utf8Bytes = (text) => new TextEncoder().encode(text).byteLength;
-const keyOk = (key) => typeof key === "string" && key.length > 0 && utf8Bytes(key) <= 200;
+// The browser register Map keys tuples with U+0000 separators. Native key_ok
+// accepts U+0000 in a key, but that would make distinct native tuples collide
+// in the Map (and lose a register during migration), so reject it on read.
+const keyOk = (key) => typeof key === "string" && key.length > 0 && utf8Bytes(key) <= 200
+  && !key.includes("\u0000");
 function parseChange(line) {
   const raw = parseJsonStrict(line, "corrupt-batch");
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw fail("corrupt-batch", "Change is not an object");
   const keys = Object.keys(raw);
   if (keys.length !== 5 || !["k", "i", "f", "v", "t"].every((key) => key in raw)) throw fail("corrupt-batch", "Change does not have exactly k, i, f, v, t");
-  if (!keyOk(raw.k) || !keyOk(raw.i) || !keyOk(raw.f)) throw fail("corrupt-batch", "Change key is empty or over 200 bytes");
+  if (!keyOk(raw.k) || !keyOk(raw.i) || !keyOk(raw.f)) throw fail("corrupt-batch", "Change key is empty, over 200 bytes or contains the register separator");
   if (typeof raw.t !== "string" || !HLC.test(raw.t)) throw fail("corrupt-batch", "Change has a non-canonical HLC stamp");
   return { kind: raw.k, id: raw.i, field: raw.f, value: raw.v, stamp: raw.t };
 }

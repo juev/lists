@@ -1,27 +1,41 @@
-// Optional read-only WebDAV attachment panel for an existing plaintext format-2 vault.
+// Optional read-only WebDAV attachment panel for an existing plaintext format-2
+// or encrypted format-4 vault.
 //
 // No app, transport, storage or network imports. The parent injects callbacks:
-//   onInspect({ endpoint, username, password, signal })
+//   onInspect({ endpoint, username, password, passphrase, signal })
 //     -> { sessionId, vaultId, lists: [{ id, name, attachmentCount? }] }
 //   onAttachments({ sessionId, listId, signal })
 //     -> { listRemoteId?, attachments: [{ id, taskId?, taskTitle?, name, mime,
 //          size, sha256, available?, localKey? }] }
-//   onDownload({ sessionId, listId, attachmentId, username, password, signal })
+//   onDownload({ sessionId, listId, attachmentId, username, password, passphrase, signal })
 //     -> { state: "stored", key } | { state: "failed", reason }
 //   onListLocal() -> [{ key, vaultId, listRemoteId, attachmentId, taskId?,
 //                       taskTitle?, name, mime?, size, sha256 }]
 //   onLocalOpen({ key }) -> void
 //   onLocalSave({ key }) -> void
 //   onReset({ sessionId }) -> void (optional; clears parent-side pinned state)
+// Optional new-attachment callbacks (all three enable the format-4 creation UI):
+//   onCreateTargets({ sessionId, listId, signal }) -> { tasks: [{ id, title }] }
+//   onCreatePreview({ sessionId, listId, taskId, username, password, passphrase,
+//                     file, signal }) -> { state: "ready" | "already",
+//                     attachmentId, taskId, taskTitle?, name, mime, size, sha256 }
+//   onCreateAttachment({ sessionId, listId, taskId, username, password,
+//                        passphrase, file, preview, signal }) ->
+//                        { state: "created" | "already" | "pending" | "failed",
+//                          reason?, attachment?: { id, task, name, mime, size, sha256 } }
 //
-// Username and password stay ephemeral in the inputs and session object.
-// Closing the disclosure, opening the mobile menu close path or pressing Reset
-// aborts work, clears credentials and invalidates inspection/selection state.
-// Mounting and opening the disclosure issue no vault request or file open.
-// The downloaded-copies section reads only local summaries through its callback
-// and opens/saves bytes only on an explicit button press.
+// Username, password and passphrase stay ephemeral in the inputs and session
+// object; none is persisted. Closing the disclosure, opening the mobile menu
+// close path or pressing Reset aborts work, clears credentials/passphrase and
+// invalidates inspection/selection state. The passphrase is only needed for
+// format-4 vaults and is handed to the parent for the ephemeral unlock; it is
+// never returned in results or stored. Mounting and opening the disclosure
+// issue no vault request or file open. The downloaded-copies section reads only
+// local summaries through its callback and opens/saves bytes only on an
+// explicit button press.
 const nextId = { value: 0 };
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const make = (tag, className, text) => {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -60,20 +74,56 @@ function describeDownloadFailure(reason) {
     case "truncated": return "the download was truncated before the expected byte count.";
     case "oversized": return "the download exceeds the attachment size limit.";
     case "corrupt": return "the downloaded bytes do not match the SHA-256 metadata.";
+    case "authentication-failed": return "the encrypted attachment did not authenticate at its native path.";
+    case "wrong-passphrase": return "the passphrase does not open the encrypted vault.";
+    case "invalid-passphrase": return "the vault passphrase is invalid.";
+    case "passphrase-required": return "a passphrase is required for this encrypted vault.";
+    case "crypto-unavailable": return "WebCrypto is unavailable in this browser context.";
+    case "unlock-failed": return "the encrypted vault could not be unlocked.";
     case "network-or-cors": return "network or CORS error. Check the connection and the server's allowed origin.";
     case "timeout": return "the request timed out.";
     case "aborted": return "the download was cancelled.";
     case "vault-missing": return "the vault header is missing in the vault.";
     case "vault-changed": return "the vault header changed after inspection.";
     case "wrong-vault": return "a different vault answered at the inspected endpoint.";
-    case "encrypted-vault": return "the vault is encrypted; only plaintext format-2 vaults are supported.";
-    case "unsupported-vault": return "only plaintext format-2 vaults are supported.";
+    case "encrypted-vault": return "the vault is encrypted; enter its passphrase.";
+    case "unsupported-vault": return "only format-2 plaintext and format-4 encrypted vaults are supported.";
     case "invalid-endpoint": return "the inspected endpoint is not a canonical HTTPS or loopback HTTP endpoint.";
+    case "invalid-path": return "the attachment path is not a canonical native blob path.";
     case "invalid-metadata": return "the attachment metadata is invalid.";
+    case "invalid-limit": return "the attachment size limit is invalid.";
     case "invalid-credentials": return "the username or password is invalid.";
     case "stored-invalid": return "the verified bytes could not be saved locally.";
     case "attachment-not-found": return "the attachment no longer matches the inspected list metadata.";
     case "session-expired": return "the inspected vault expired. Inspect the vault again.";
+    case "byte-conflict": return "different content already exists at the attachment path.";
+    case "readback-missing": return "the uploaded attachment is missing on readback.";
+    case "readback-unreadable": return "the uploaded attachment could not be read back.";
+    case "collection-missing": return "the attachment collection is missing in the vault.";
+    case "hash-mismatch": return "the bytes do not match the SHA-256 metadata.";
+    case "invalid-bytes": return "the attachment bytes are invalid.";
+    case "seal-failed": return "the attachment could not be sealed for upload.";
+    case "invalid-file": return "the selected file is invalid.";
+    case "file-too-large": return "the selected file is larger than the 32 MiB browser limit.";
+    case "file-mismatch": return "the selected file changed after preview; preview again.";
+    case "invalid-preview": return "the upload preview is invalid; preview again.";
+    case "preview-mismatch": return "the preview does not match the inspected vault or account.";
+    case "stale-preview": return "the selected task or vault changed after preview; preview again.";
+    case "task-not-found": return "the selected task is no longer available in this list.";
+    case "ineligible-task": return "the selected task cannot receive attachments.";
+    case "subtask": return "a subtask cannot have attachments.";
+    case "id-conflict": return "the deterministic attachment id collides with incompatible vault data.";
+    case "append-failed": return "the attachment metadata append was not verified.";
+    case "folder-create-failed": return "the blob folder could not be created.";
+    case "path-conflict": return "the staged attachment log path already exists; preview again.";
+    case "stage-conflict": return "the staged attachment plan does not match this preview.";
+    case "batch-too-large": return "the attachment metadata batch exceeds the 1 MiB limit.";
+    case "device-unavailable": return "a secure unused attachment device id could not be generated.";
+    case "unstable-inventory": return "the vault changed while it was being read; nothing was written.";
+    case "inventory-failed": return "the vault inventory could not be read.";
+    case "hash-failed": return "the attachment SHA-256 could not be computed.";
+    case "preview-failed": return "the attachment preview failed.";
+    case "lost-response": return "the upload response was lost.";
     default: return reason || "unknown error";
   }
 }
@@ -171,6 +221,58 @@ function readLocalList(result) {
   }
   return entries;
 }
+function readCreateTargets(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+  if (!Array.isArray(result.tasks)) return null;
+  const seen = new Set();
+  const tasks = [];
+  for (const item of result.tasks) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    if (typeof item.id !== "string" || !item.id || seen.has(item.id)) return null;
+    if (typeof item.title !== "string" || !item.title.trim()) return null;
+    seen.add(item.id);
+    tasks.push({ id: item.id, title: item.title });
+  }
+  return tasks;
+}
+function readCreatePreview(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+  if (result.state !== "ready" && result.state !== "already") return null;
+  if (typeof result.attachmentId !== "string" || !result.attachmentId) return null;
+  if (typeof result.taskId !== "string" || !result.taskId) return null;
+  if (typeof result.name !== "string" || !result.name.trim()) return null;
+  if (typeof result.mime !== "string" || !result.mime.trim()) return null;
+  if (!Number.isSafeInteger(result.size) || result.size <= 0) return null;
+  if (typeof result.sha256 !== "string" || !SHA256_RE.test(result.sha256)) return null;
+  if (result.taskTitle !== undefined && result.taskTitle !== null && typeof result.taskTitle !== "string") return null;
+  return {
+    state: result.state,
+    attachmentId: result.attachmentId,
+    taskId: result.taskId,
+    taskTitle: result.taskTitle ?? null,
+    name: result.name,
+    mime: result.mime,
+    size: result.size,
+    sha256: result.sha256,
+  };
+}
+function readCreateResult(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+  if (!["created", "already", "pending", "failed"].includes(result.state)) return null;
+  if (result.state === "pending" || result.state === "failed") {
+    if (typeof result.reason !== "string" || !result.reason) return null;
+    return { state: result.state, reason: result.reason };
+  }
+  const attachment = result.attachment;
+  if (attachment !== undefined) {
+    if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) return null;
+    if (typeof attachment.id !== "string" || !attachment.id) return null;
+    if (typeof attachment.name !== "string" || !attachment.name.trim()) return null;
+    if (!Number.isSafeInteger(attachment.size) || attachment.size <= 0) return null;
+    if (typeof attachment.sha256 !== "string" || !SHA256_RE.test(attachment.sha256)) return null;
+  }
+  return { state: result.state, attachment: attachment ?? null };
+}
 
 export function mountWebdavAttachmentPanel(container, options = {}) {
   if (!container?.append) throw new TypeError("mountWebdavAttachmentPanel requires a container element");
@@ -181,6 +283,10 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
   const onLocalOpen = typeof options?.onLocalOpen === "function" ? options.onLocalOpen : null;
   const onLocalSave = typeof options?.onLocalSave === "function" ? options.onLocalSave : null;
   const onReset = typeof options?.onReset === "function" ? options.onReset : null;
+  const onCreateTargets = typeof options?.onCreateTargets === "function" ? options.onCreateTargets : null;
+  const onCreatePreview = typeof options?.onCreatePreview === "function" ? options.onCreatePreview : null;
+  const onCreateAttachment = typeof options?.onCreateAttachment === "function" ? options.onCreateAttachment : null;
+  const canCreate = Boolean(onCreateTargets && onCreatePreview && onCreateAttachment);
   if (!onInspect || !onAttachments || !onDownload || !onListLocal || !onLocalOpen || !onLocalSave) {
     return null;
   }
@@ -201,16 +307,20 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
   Object.assign(username, { type: "text", autocomplete: "off", spellcheck: false });
   const password = make("input", "caldav-password webdav-attachment-password");
   Object.assign(password, { type: "password", autocomplete: "off" });
+  const passphrase = make("input", "caldav-password webdav-attachment-passphrase");
+  Object.assign(passphrase, { type: "password", autocomplete: "off", spellcheck: false });
   form.append(
     field("WebDAV endpoint", endpoint, `${prefix}-endpoint`),
     field("Username (optional)", username, `${prefix}-username`),
     field("Password (optional)", password, `${prefix}-password`),
+    field("Vault passphrase (format 4, optional)", passphrase, `${prefix}-passphrase`),
   );
 
   const caution = make("p", "caldav-summary-line webdav-attachment-caution",
-    "Read-only plaintext format-2 vault attachments. Inspection pins the endpoint and vault header in memory only. "
-    + "A download is saved locally only after the exact byte count and SHA-256 match the validated native metadata; "
-    + "missing, interrupted, oversized or corrupted downloads are never marked available. Credentials are not saved. "
+    "Read-only format-2 plaintext and format-4 encrypted vault attachments. Inspection pins the endpoint and vault header in memory only. "
+    + "A download is saved locally only after the exact byte count and SHA-256 match the validated native metadata; format-4 blobs are "
+    + "authenticated at their native logical path and read from their HMAC-derived physical path. "
+    + "Missing, interrupted, oversized, corrupted or unauthenticated downloads are never marked available. Credentials and the vault passphrase are not saved. "
     + "This panel never writes, moves or deletes remote blobs, and saved copies open with an inert type, never the remote MIME.");
   caution.id = `${prefix}-caution`;
   form.setAttribute("aria-describedby", caution.id);
@@ -255,11 +365,51 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
   localList.hidden = true;
   localSection.append(localTitle, refreshLocalButton, localStatus, localError, localList);
 
-  body.append(form, caution, selectWrap, status, errorLine, remoteSection, localSection);
+  let createSection = null, createTaskSelect = null, createFile = null, createPreviewButton = null;
+  let createConfirmButton = null, createStatus = null, createError = null, createPreviewLine = null;
+  if (canCreate) {
+    createSection = make("div", "webdav-attachment-create");
+    createSection.append(make("p", "caldav-summary-line webdav-attachment-create-title",
+      "New attachment (encrypted format 4)"));
+    const taskLabel = make("label", "caldav-label webdav-attachment-label", "Existing task");
+    createTaskSelect = make("select", "caldav-calendar webdav-attachment-task");
+    createTaskSelect.id = `${prefix}-task`;
+    taskLabel.htmlFor = createTaskSelect.id;
+    const taskWrap = make("div", "caldav-field webdav-attachment-field");
+    taskWrap.append(taskLabel, createTaskSelect);
+    const fileLabel = make("label", "caldav-label webdav-attachment-label", "File to upload (max 32 MiB)");
+    createFile = make("input", "caldav-file webdav-attachment-file");
+    createFile.id = `${prefix}-file`;
+    createFile.type = "file";
+    createFile.autocomplete = "off";
+    fileLabel.htmlFor = createFile.id;
+    const fileWrap = make("div", "caldav-field webdav-attachment-field");
+    fileWrap.append(fileLabel, createFile);
+    const createActions = make("div", "caldav-actions webdav-attachment-create-actions");
+    createPreviewButton = make("button", "caldav-discover webdav-attachment-preview", "Preview upload");
+    createPreviewButton.type = "button";
+    createConfirmButton = make("button", "caldav-discover webdav-attachment-confirm", "Confirm upload");
+    createConfirmButton.type = "button";
+    createActions.append(createPreviewButton, createConfirmButton);
+    createPreviewLine = make("p", "caldav-summary-line webdav-attachment-preview-summary", "");
+    createPreviewLine.hidden = true;
+    createStatus = make("p", "caldav-status webdav-attachment-create-status", "");
+    createStatus.setAttribute("role", "status");
+    createStatus.setAttribute("aria-live", "polite");
+    createError = make("p", "caldav-error webdav-attachment-create-error", "");
+    createError.setAttribute("role", "alert");
+    createSection.append(taskWrap, fileWrap, createActions, createPreviewLine, createStatus, createError);
+    createSection.hidden = true;
+  }
+
+  body.append(form, caution, selectWrap, status, errorLine, remoteSection);
+  if (createSection) body.append(createSection);
+  body.append(localSection);
   container.replaceChildren(details);
 
   let generation = 0, busy = false, session = null, lists = [], attachments = [], request = null;
   let localBusy = false;
+  let createTasks = [], createPreview = null, createPreviewRaw = null;
 
   function placeholder(text) {
     select.replaceChildren();
@@ -275,6 +425,51 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
     remoteList.replaceChildren();
     remoteList.hidden = true;
   }
+  function placeholderTask(text) {
+    if (!createTaskSelect) return;
+    createTaskSelect.replaceChildren();
+    const option = make("option", "", text);
+    option.value = "";
+    createTaskSelect.append(option);
+    createTaskSelect.disabled = true;
+  }
+  if (createSection) {
+    placeholderTask("Inspect the vault first");
+  }
+  function syncCreateControls() {
+    if (!createSection) return;
+    const hasSession = Boolean(session);
+    const listId = select.value;
+    const targetId = createTaskSelect?.value || "";
+    createTaskSelect.disabled = busy || !hasSession || !listId || createTasks.length === 0;
+    createFile.disabled = busy || !hasSession || !listId || createTasks.length === 0;
+    const file = createFile.files?.[0] ?? null;
+    createPreviewButton.disabled = busy || !hasSession || !file || !targetId;
+    createConfirmButton.disabled = busy || !createPreview || createPreview.state !== "ready"
+      || createPreview.taskId !== targetId || !file;
+    if (createPreview && createPreview.state === "ready") {
+      const pending = createConfirmButton.textContent === "Retry uncertain upload";
+      if (!pending) createConfirmButton.textContent = "Confirm upload";
+    }
+  }
+  function clearCreateState({ keepTasks } = {}) {
+    createPreview = null;
+    createPreviewRaw = null;
+    if (createPreviewLine) {
+      createPreviewLine.textContent = "";
+      createPreviewLine.hidden = true;
+    }
+    if (createStatus) createStatus.textContent = "";
+    if (createError) createError.textContent = "";
+    if (createFile) createFile.value = "";
+    if (createConfirmButton) createConfirmButton.textContent = "Confirm upload";
+    if (!keepTasks) {
+      createTasks = [];
+      if (createTaskSelect) placeholderTask(session ? "Choose a list first" : "Inspect the vault first");
+    }
+    if (createSection) createSection.hidden = !session;
+    syncCreateControls();
+  }
   function notifyReset(previous) {
     if (!previous?.sessionId || !onReset) return;
     try { onReset({ sessionId: previous.sessionId }); } catch { /* parent reset is best-effort */ }
@@ -282,10 +477,11 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
   function setBusy(value) {
     busy = value;
     if (!value) request = null;
-    endpoint.disabled = username.disabled = password.disabled = value;
+    endpoint.disabled = username.disabled = password.disabled = passphrase.disabled = value;
     inspectButton.disabled = value;
     select.disabled = value || !session || lists.length === 0;
     for (const button of remoteList.querySelectorAll("button")) button.disabled = value;
+    syncCreateControls();
   }
   function resetInspection({ keepInputs, keepEndpoint }) {
     const previous = session;
@@ -296,11 +492,13 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
     session = null;
     lists = [];
     clearAttachments();
+    clearCreateState();
     placeholder("Inspect the vault first");
     status.textContent = "";
     errorLine.textContent = "";
     if (!keepInputs) {
       password.value = "";
+      passphrase.value = "";
       username.value = "";
     }
     if (!keepEndpoint) endpoint.value = "";
@@ -316,6 +514,7 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
     session = null;
     lists = [];
     clearAttachments();
+    clearCreateState();
     placeholder("Inspect the vault first");
     status.textContent = "";
     errorLine.textContent = "";
@@ -446,12 +645,14 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
     }
     const usernameValue = username.value;
     const passwordValue = password.value;
+    const passphraseValue = passphrase.value;
     const previous = session;
     const myGeneration = ++generation;
     request?.abort();
     session = null;
     lists = [];
     clearAttachments();
+    clearCreateState();
     placeholder("Inspecting vault first");
     errorLine.textContent = "";
     status.textContent = "Inspecting vault…";
@@ -464,6 +665,7 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
         endpoint: endpointValue,
         username: usernameValue,
         password: passwordValue,
+        passphrase: passphraseValue,
         signal: controller.signal,
       });
       if (myGeneration !== generation || !details.open || controller.signal.aborted) return;
@@ -475,6 +677,7 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
         session = null;
         lists = [];
         clearAttachments();
+        clearCreateState();
         placeholder("Inspect the vault first");
         status.textContent = "";
         errorLine.textContent = "Inspection failed: invalid result; no vault or existing lists reported.";
@@ -486,9 +689,11 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
         endpoint: endpointValue,
         username: usernameValue,
         password: passwordValue,
+        passphrase: passphraseValue,
         vaultId: parsed.vaultId,
         sessionId: parsed.sessionId,
       };
+      clearCreateState();
       select.replaceChildren();
       if (lists.length === 0) {
         placeholder("No existing lists available");
@@ -511,6 +716,7 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
       session = null;
       lists = [];
       clearAttachments();
+      clearCreateState();
       placeholder("Inspect the vault first");
       status.textContent = "";
       errorLine.textContent = formatError(error, "Inspection");
@@ -523,6 +729,7 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
     const listId = select.value;
     errorLine.textContent = "";
     clearAttachments();
+    clearCreateState();
     if (!listId) {
       status.textContent = `Inspected vault ${session.vaultId}; found ${lists.length} existing list(s).`;
       return;
@@ -552,6 +759,49 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
       }
       attachments = parsed.attachments;
       renderAttachments();
+      if (canCreate) {
+        let targetResult = null;
+        let targetLoaded = false;
+        try {
+          targetResult = await onCreateTargets({
+            sessionId: session.sessionId,
+            listId,
+            signal: controller.signal,
+          });
+          targetLoaded = true;
+        } catch (error) {
+          if (myGeneration !== generation || !details.open || controller.signal.aborted) return;
+          createTasks = [];
+          placeholderTask("Tasks unavailable");
+          createError.textContent = formatError(error, "Attachment targets");
+          syncCreateControls();
+        }
+        if (myGeneration !== generation || !details.open || controller.signal.aborted) return;
+        if (targetLoaded) {
+          const tasks = readCreateTargets(targetResult);
+          if (!tasks) {
+            createTasks = [];
+            placeholderTask("Tasks unavailable");
+            createError.textContent = "Attachment targets failed: invalid result.";
+          } else if (tasks.length === 0) {
+            createTasks = [];
+            placeholderTask("No eligible tasks in this list");
+          } else {
+            createTasks = tasks;
+            createTaskSelect.replaceChildren();
+            const choose = make("option", "", "Choose an existing task");
+            choose.value = "";
+            createTaskSelect.append(choose);
+            for (const task of tasks) {
+              const option = make("option", "", task.title.trim() || task.id);
+              option.value = task.id;
+              createTaskSelect.append(option);
+            }
+            createTaskSelect.value = "";
+          }
+          syncCreateControls();
+        }
+      }
       status.textContent = `Found ${attachments.length} attachment(s) in list ${item.name.trim() || listId}.`;
       setBusy(false);
     } catch (error) {
@@ -581,6 +831,7 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
         attachmentId: item.id,
         username: session.username,
         password: session.password,
+        passphrase: session.passphrase,
         signal: controller.signal,
       });
       if (myGeneration !== generation || !details.open || controller.signal.aborted) return;
@@ -616,9 +867,202 @@ export function mountWebdavAttachmentPanel(container, options = {}) {
     }
   }
 
+  async function previewCreate() {
+    if (busy || !session || !canCreate) return;
+    const listId = select.value;
+    const taskId = createTaskSelect?.value || "";
+    createError.textContent = "";
+    createStatus.textContent = "";
+    createPreview = null;
+    createPreviewRaw = null;
+    createConfirmButton.textContent = "Confirm upload";
+    createPreviewLine.textContent = "";
+    createPreviewLine.hidden = true;
+    syncCreateControls();
+    if (!listId || !taskId) {
+      createError.textContent = "Choose an existing task for the new attachment.";
+      return;
+    }
+    const file = createFile.files?.[0] ?? null;
+    if (!file) {
+      createError.textContent = "Choose a file to upload.";
+      return;
+    }
+    if (!Number.isSafeInteger(file.size) || file.size <= 0) {
+      createError.textContent = "The selected file is empty.";
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      createError.textContent = "Preview failed: the selected file is larger than the 32 MiB browser limit.";
+      return;
+    }
+    const myGeneration = ++generation;
+    request?.abort();
+    request = new AbortController();
+    const controller = request;
+    createStatus.textContent = "Preparing attachment preview…";
+    setBusy(true);
+    try {
+      const result = await onCreatePreview({
+        sessionId: session.sessionId,
+        listId,
+        taskId,
+        username: session.username,
+        password: session.password,
+        passphrase: session.passphrase,
+        file,
+        signal: controller.signal,
+      });
+      if (myGeneration !== generation || !details.open || controller.signal.aborted) return;
+      const parsed = readCreatePreview(result);
+      if (!parsed || parsed.taskId !== taskId) {
+        createStatus.textContent = "";
+        createError.textContent = "Preview failed: invalid result; nothing was uploaded.";
+        setBusy(false);
+        return;
+      }
+      createPreview = parsed;
+      createPreviewRaw = result;
+      const targetTitle = parsed.taskTitle
+        || createTasks.find((task) => task.id === parsed.taskId)?.title || parsed.taskId;
+      createPreviewLine.textContent = `${parsed.name} — ${parsed.size} bytes · ${parsed.mime}`
+        + ` · SHA-256 ${parsed.sha256} · target ${targetTitle} (${parsed.attachmentId})`;
+      createPreviewLine.hidden = false;
+      if (parsed.state === "already") {
+        createStatus.textContent = "This attachment already exists on the task; no upload is needed.";
+        createConfirmButton.textContent = "Already attached";
+      } else {
+        createStatus.textContent = "Review the preview, then confirm the upload.";
+        createConfirmButton.textContent = "Confirm upload";
+      }
+      setBusy(false);
+      if (parsed.state === "ready") createConfirmButton.focus();
+    } catch (error) {
+      if (myGeneration !== generation || !details.open) return;
+      createPreview = null;
+      createPreviewRaw = null;
+      createStatus.textContent = "";
+      createError.textContent = formatError(error, "Preview");
+      setBusy(false);
+    }
+  }
+
+  async function confirmCreate() {
+    if (busy || !session || !canCreate || !createPreview || createPreview.state !== "ready") return;
+    const listId = select.value;
+    const taskId = createTaskSelect?.value || "";
+    if (!listId || taskId !== createPreview.taskId) {
+      createError.textContent = "The selected task changed after preview; preview again.";
+      return;
+    }
+    const file = createFile.files?.[0] ?? null;
+    if (!file) {
+      createPreview = null;
+      createConfirmButton.textContent = "Confirm upload";
+      createPreviewLine.textContent = "";
+      createPreviewLine.hidden = true;
+      createError.textContent = "The selected file is missing; preview again.";
+      syncCreateControls();
+      return;
+    }
+    const fileName = createPreview.name;
+    const myGeneration = ++generation;
+    request?.abort();
+    request = new AbortController();
+    const controller = request;
+    const retrying = createConfirmButton.textContent === "Retry uncertain upload";
+    createError.textContent = "";
+    createStatus.textContent = retrying
+      ? "Retrying the same staged upload…"
+      : "Uploading and verifying the attachment…";
+    setBusy(true);
+    try {
+      const result = await onCreateAttachment({
+        sessionId: session.sessionId,
+        listId,
+        taskId,
+        username: session.username,
+        password: session.password,
+        passphrase: session.passphrase,
+        file,
+        preview: createPreviewRaw,
+        signal: controller.signal,
+      });
+      if (myGeneration !== generation || !details.open || controller.signal.aborted) return;
+      const parsed = readCreateResult(result);
+      if (!parsed) {
+        createPreview = null;
+        createPreviewRaw = null;
+        createConfirmButton.textContent = "Confirm upload";
+        createStatus.textContent = "";
+        createError.textContent = "Upload failed: invalid result; preview again before retrying.";
+        setBusy(false);
+        return;
+      }
+      if (parsed.state === "pending") {
+        createStatus.textContent = `Upload is uncertain: ${describeDownloadFailure(parsed.reason)} `
+          + "Confirm again to retry the same staged upload without creating a duplicate.";
+        createConfirmButton.textContent = "Retry uncertain upload";
+        setBusy(false);
+        createConfirmButton.focus();
+        return;
+      }
+      if (parsed.state === "failed") {
+        createPreview = null;
+        createPreviewRaw = null;
+        createConfirmButton.textContent = "Confirm upload";
+        createPreviewLine.textContent = "";
+        createPreviewLine.hidden = true;
+        createStatus.textContent = "";
+        createError.textContent = `Upload failed: ${describeDownloadFailure(parsed.reason)} `
+          + "Preview again before retrying.";
+        setBusy(false);
+        return;
+      }
+      createPreview = null;
+      createPreviewRaw = null;
+      createConfirmButton.textContent = "Confirm upload";
+      createPreviewLine.textContent = "";
+      createPreviewLine.hidden = true;
+      createFile.value = "";
+      createStatus.textContent = parsed.state === "already"
+        ? `Attachment ${fileName} is already attached to the task.`
+        : `Uploaded and verified ${fileName}; attachment metadata was appended to the task.`;
+      setBusy(false);
+    } catch (error) {
+      if (myGeneration !== generation || !details.open) return;
+      createStatus.textContent = "";
+      createError.textContent = formatError(error, "Upload");
+      setBusy(false);
+    }
+  }
+
   form.addEventListener("submit", inspect);
-  for (const input of [endpoint, username, password]) {
+  for (const input of [endpoint, username, password, passphrase]) {
     input.addEventListener("input", invalidateInspection);
+  }
+  if (canCreate) {
+    const clearPreview = () => {
+      createPreview = null;
+      createPreviewRaw = null;
+      createConfirmButton.textContent = "Confirm upload";
+      createPreviewLine.textContent = "";
+      createPreviewLine.hidden = true;
+      createStatus.textContent = "";
+      createError.textContent = "";
+      syncCreateControls();
+    };
+    createTaskSelect.addEventListener("change", () => {
+      clearPreview();
+      createFile.value = "";
+      syncCreateControls();
+    });
+    createFile.addEventListener("change", () => {
+      clearPreview();
+      syncCreateControls();
+    });
+    createPreviewButton.addEventListener("click", previewCreate);
+    createConfirmButton.addEventListener("click", confirmCreate);
   }
   select.addEventListener("change", loadAttachments);
   refreshLocalButton.addEventListener("click", refreshLocal);

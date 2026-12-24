@@ -1,8 +1,9 @@
-// Durable local copies of explicitly downloaded WebDAV attachments (WW5).
+// Durable local copies of explicitly downloaded WebDAV attachments (WW5/WW8).
 //
-// Records contain no passwords, authorization headers, remote URLs or other
-// credentials. Persistence is partitioned by vault id, the exact SHA-256 of
-// the pinned `lists/vault.json` header bytes, and the validated native
+// Records contain no passwords, authorization headers, remote URLs, vault
+// passphrases, wrapped keys or other credentials. Persistence is partitioned by
+// vault id, the exact SHA-256 of the pinned `lists/vault.json` header bytes
+// (format-2 or format-4; only its digest is stored), and the validated native
 // attachment metadata (id, sha256, size). A record is committed only after
 // `downloadWebdavAttachment` reports a completed download whose bytes, byte
 // count and SHA-256 match the metadata. Stored bytes are re-verified on load.
@@ -144,11 +145,21 @@ function validateVault(vaultId, vaultHeader) {
   if (!isPlainObject(value) || !Number.isInteger(value.format)) {
     fail("malformed-vault", "WebDAV vault header is malformed.");
   }
-  if (value.format === 4) fail("encrypted-vault", "Encrypted WebDAV vaults are not supported.");
-  if (value.format !== 2) fail("unsupported-vault", "Only plaintext format-2 WebDAV vaults are supported.");
+  if (value.format !== 2 && value.format !== 4) {
+    fail("unsupported-vault", "Only format-2 and format-4 WebDAV vaults are supported.");
+  }
   if (typeof value.vault !== "string" || !value.vault || value.vault.length > 128
     || CONTROL_RE.test(value.vault)) {
     fail("malformed-vault", "WebDAV vault identifier is malformed.");
+  }
+  if (value.format === 4) {
+    // Only the public wrapped-key fields are validated here. Their exact header
+    // digest partitions local records; no key material is copied into a record.
+    for (const field of ["salt", "nonce", "key"]) {
+      if (typeof value[field] !== "string" || !value[field]) {
+        fail("malformed-vault", "Encrypted WebDAV vault header is missing its wrapped key.");
+      }
+    }
   }
   if (value.vault !== vaultId) {
     fail("vault-mismatch", "WebDAV vault header does not match the selected vault.");

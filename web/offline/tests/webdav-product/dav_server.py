@@ -28,8 +28,8 @@ def main():
         simple_dc={"user_mapping": {"*": {username: {"password": password}}}},
         cors=dict(
             allow_origin=origin,
-            allow_methods=["GET", "PROPFIND", "OPTIONS", "PUT"],
-            allow_headers=["Depth", "Content-Type", "Authorization", "If-None-Match"],
+            allow_methods=["GET", "PROPFIND", "OPTIONS", "PUT", "MKCOL", "DELETE"],
+            allow_headers=["Depth", "Content-Type", "Authorization", "If-None-Match", "If-Match"],
             expose_headers=["ETag", "DAV"],
             max_age=0,
         ),

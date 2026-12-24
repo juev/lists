@@ -67,6 +67,7 @@ function httpRaw(port, method, pathname, body, headers, cookie) {
       res.on("end", () => resolve({
         status: res.statusCode,
         headers: res.headers,
+        bytes: Buffer.concat(chunks),
         text: Buffer.concat(chunks).toString("utf8"),
       }));
     });
@@ -154,6 +155,12 @@ export async function startNativePeer({
     request,
     call,
     stderr: () => stderr,
+    async downloadAttachment(task, id) {
+      const query = new URLSearchParams({ task, id });
+      const response = await httpRaw(port, "GET", `/api/file?${query}`, Buffer.alloc(0), { "X-Lists": "1" }, cookie);
+      if (response.status !== 200) throw new Error(`native download failed: ${response.status} ${response.text}`);
+      return response.bytes;
+    },
     async uploadAttachment(taskId, name, bytes, mime = "application/octet-stream") {
       const query = new URLSearchParams({ task: taskId, name });
       const response = await httpRaw(
