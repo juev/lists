@@ -1314,6 +1314,231 @@ async function testAccountIdentityAtomic(browser, origin) {
   console.log("PASS account identity persists exactly and atomically with list/sidecars; invalid attempts leave no partial rows");
 }
 
+async function testObservedInitializationAtomic(browser, origin) {
+  console.log("== initial observed witness persists atomically; cloned before awaits; malformed leaves no rows");
+  const SECRET = "webdav-observed-secret-532";
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await setupPage(page, origin);
+  const created = await page.evaluate(async ({ SECRET }) => {
+    const { store, openV3, all, projectionFor, bindingView, HOME, TARGET } = window.__ws;
+    const db = await openV3("webdav-observed");
+    const observed = {
+      version: 1,
+      cursors: { "1472e9d06223": 2 },
+      registers: {
+        [`list\u0000${HOME}\u0000name`]: {
+          stamp: "01a2a4cefe89-0000-1472e9d06223", value: JSON.stringify("Home"),
+        },
+        [`task\u0000${TARGET}\u0000title`]: {
+          stamp: "01a2a4cefee3-0000-1472e9d06223",
+          value: JSON.stringify("Call electrician about outlets"),
+        },
+      },
+      eligibility: {
+        [TARGET]: { eligible: true, reasons: [] },
+        "01a2a4ce-fe8e-7236-b4cd-abd1e0feb25b": {
+          eligible: false, reasons: ["missing"], missing: true,
+        },
+      },
+    };
+    const cloneObserved = () => JSON.parse(JSON.stringify(observed));
+    const variant = (change) => {
+      const copy = cloneObserved();
+      change(copy);
+      return copy;
+    };
+    const state = async () => ({
+      bindings: (await all(db, "webdavBindings")).map(bindingView),
+      lists: await all(db, "lists"),
+      tasks: await all(db, "tasks"),
+      sidecars: await all(db, "webdavTasks"),
+      outbox: await all(db, "webdavOutbox"),
+      acks: await all(db, "webdavAcks"),
+      order: await all(db, "order"),
+    });
+    const emptyBefore = await state();
+    const invalidErrors = {};
+    const attempt = async (label, observedInput) => {
+      try {
+        await store.createWebdavBinding(db, {
+          projection: projectionFor(HOME),
+          endpoint: "https://dav.example/dav/",
+          vaultHeader: window.__ws.vaultText,
+          account: "probe",
+          observed: observedInput,
+        });
+        invalidErrors[label] = null;
+      } catch (error) {
+        invalidErrors[label] = error.code || error.name;
+      }
+    };
+    await attempt("null", null);
+    await attempt("emptyObject", {});
+    const missingCursors = cloneObserved();
+    delete missingCursors.cursors;
+    await attempt("missingCursors", missingCursors);
+    const missingRegisters = cloneObserved();
+    delete missingRegisters.registers;
+    await attempt("missingRegisters", missingRegisters);
+    const missingEligibility = cloneObserved();
+    delete missingEligibility.eligibility;
+    await attempt("missingEligibility", missingEligibility);
+    await attempt("badVersion", variant((copy) => { copy.version = 2; }));
+    await attempt("secretInUnknownTopField", variant((copy) => { copy.password = SECRET; }));
+    await attempt("badCursorNegative", variant((copy) => { copy.cursors = { "1472e9d06223": -1 }; }));
+    await attempt("emptyCursorDevice", variant((copy) => { copy.cursors = { "": 2 }; }));
+    await attempt("badRegisterStamp", variant((copy) => {
+      copy.registers[`task\u0000${TARGET}\u0000title`].stamp = "not-a-stamp";
+    }));
+    await attempt("badRegisterValue", variant((copy) => {
+      copy.registers[`task\u0000${TARGET}\u0000title`].value = "{broken";
+    }));
+    await attempt("secretInUnknownRegisterField", variant((copy) => {
+      copy.registers[`task\u0000${TARGET}\u0000title`].password = SECRET;
+    }));
+    await attempt("badEligibility", variant((copy) => {
+      copy.eligibility[TARGET] = { eligible: "yes", reasons: [] };
+    }));
+    await attempt("badEligibilityReason", variant((copy) => {
+      copy.eligibility[TARGET] = { eligible: false, reasons: [12] };
+    }));
+    await attempt("badEligibilityMissing", variant((copy) => {
+      copy.eligibility[TARGET] = { eligible: false, reasons: ["missing"], missing: "yes" };
+    }));
+    await attempt("secretInUnknownEligibilityField", variant((copy) => {
+      copy.eligibility[TARGET] = { eligible: true, reasons: [], token: SECRET };
+    }));
+    const afterInvalid = await state();
+
+    // Mutate the caller's nested witness immediately after the call returns:
+    // the binding must hold the synchronous pre-await snapshot.
+    const mutable = cloneObserved();
+    const createPromise = store.createWebdavBinding(db, {
+      projection: projectionFor(HOME),
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: window.__ws.vaultText,
+      account: "probe",
+      observed: mutable,
+    });
+    mutable.cursors["1472e9d06223"] = 99;
+    mutable.registers[`task\u0000${TARGET}\u0000title`].stamp = "ffffffffffff-ffff-ffffffffffff";
+    mutable.registers[`task\u0000${TARGET}\u0000title`].value = JSON.stringify("Mutated");
+    mutable.eligibility[TARGET].eligible = false;
+    mutable.eligibility[TARGET].reasons.push("mutated");
+    const result = await createPromise;
+    const binding = bindingView(result.binding);
+    const afterCreate = await state();
+    const beforeDuplicate = await state();
+    let duplicateError = null;
+    try {
+      await store.createWebdavBinding(db, {
+        projection: projectionFor(HOME),
+        endpoint: "https://dav.example/dav/",
+        vaultHeader: window.__ws.vaultText,
+        account: "probe",
+        observed: cloneObserved(),
+      });
+    } catch (error) {
+      duplicateError = error.code || error.name;
+    }
+    const afterDuplicate = await state();
+
+    // Optional fixture callers that omit observed keep a binding without an
+    // observed field, so existing create behavior stays compatible.
+    const optionalDb = await openV3("webdav-observed-optional");
+    const optional = await store.createWebdavBinding(optionalDb, {
+      projection: projectionFor(HOME),
+      endpoint: "https://dav.example/dav/",
+      vaultHeader: window.__ws.vaultText,
+    });
+    const optionalBinding = bindingView(optional.binding);
+    optionalDb.close();
+    db.close();
+    return {
+      witness: observed, emptyBefore, afterInvalid, invalidErrors,
+      listId: result.list.id, account: result.binding.account, binding,
+      bindingKeys: Object.keys(result.binding).sort(),
+      afterCreate, duplicateError, beforeDuplicate, afterDuplicate,
+      optionalKeys: Object.keys(optionalBinding).sort(),
+    };
+  }, { SECRET });
+
+  const expectedErrors = {};
+  for (const label of [
+    "null", "emptyObject", "missingCursors", "missingRegisters", "missingEligibility",
+    "badVersion", "secretInUnknownTopField", "badCursorNegative", "emptyCursorDevice",
+    "badRegisterStamp", "badRegisterValue", "secretInUnknownRegisterField",
+    "badEligibility", "badEligibilityReason", "badEligibilityMissing",
+    "secretInUnknownEligibilityField",
+  ]) expectedErrors[label] = "invalid-observation";
+  assert.deepEqual(created.invalidErrors, expectedErrors);
+  assert.deepEqual(created.afterInvalid, created.emptyBefore,
+    "malformed observed options create no binding/list/task/sidecar/order rows");
+  assert.equal(created.account, "probe");
+  assert.ok(created.bindingKeys.includes("observed"));
+  assert.deepEqual(created.binding.observed, created.witness,
+    "binding stores the synchronous pre-await snapshot of the complete witness");
+  assert.deepEqual(created.binding.observed.cursors, { "1472e9d06223": 2 });
+  assert.deepEqual(created.binding.observed.eligibility[TARGET], { eligible: true, reasons: [] });
+  assert.equal(created.binding.observed.registers[`task\u0000${TARGET}\u0000title`].value,
+    JSON.stringify("Call electrician about outlets"));
+  assert.equal(JSON.stringify(created.binding).includes(SECRET), false);
+  assert.deepEqual(created.afterCreate.lists.map((row) => row.id), [created.listId]);
+  assert.equal(created.afterCreate.tasks.length, 5);
+  assert.equal(created.afterCreate.sidecars.length, 5);
+  assert.equal(created.afterCreate.outbox.length, 0);
+  assert.equal(created.afterCreate.order.length, 6);
+  assert.equal(created.duplicateError, "duplicate-binding");
+  assert.deepEqual(created.afterDuplicate, created.beforeDuplicate,
+    "failed duplicate creation leaves binding and witness unchanged");
+  assert.equal(created.optionalKeys.includes("observed"), false,
+    "fixture callers that omit observed keep the previous binding shape");
+
+  await page.reload({ waitUntil: "load" });
+  await attachHelpers(page);
+  const reloaded = await page.evaluate(async ({ listId, SECRET }) => {
+    const { store, openV3, read, all } = window.__ws;
+    const db = await openV3("webdav-observed");
+    const binding = await read(db, "webdavBindings", listId);
+    const snapshot = await store.loadWebdavSnapshot(db, listId);
+    const rows = {
+      lists: await all(db, "lists"),
+      tasks: await all(db, "tasks"),
+      sidecars: await all(db, "webdavTasks"),
+      outbox: await all(db, "webdavOutbox"),
+    };
+    db.close();
+    const optionalDb = await openV3("webdav-observed-optional");
+    const optionalBindings = await all(optionalDb, "webdavBindings");
+    optionalDb.close();
+    return {
+      observed: binding?.observed,
+      account: binding?.account,
+      bindingKeys: Object.keys(binding ?? {}).sort(),
+      snapshotObserved: snapshot?.binding?.observed,
+      listIds: rows.lists.map((row) => row.id),
+      taskCount: rows.tasks.length,
+      sidecarCount: rows.sidecars.length,
+      outboxCount: rows.outbox.length,
+      secret: JSON.stringify({ binding, rows }).includes(SECRET),
+      optionalKeys: Object.keys(optionalBindings[0] ?? {}).sort(),
+    };
+  }, { listId: created.listId, SECRET });
+  assert.deepEqual(reloaded.observed, created.witness, "restart reads the complete initial witness exactly");
+  assert.deepEqual(reloaded.snapshotObserved, created.witness);
+  assert.equal(reloaded.account, "probe");
+  assert.ok(reloaded.bindingKeys.includes("observed"));
+  assert.deepEqual(reloaded.listIds, [created.listId]);
+  assert.equal(reloaded.taskCount, 5);
+  assert.equal(reloaded.sidecarCount, 5);
+  assert.equal(reloaded.outboxCount, 0);
+  assert.equal(reloaded.secret, false);
+  assert.equal(reloaded.optionalKeys.includes("observed"), false);
+  await context.close();
+  console.log("PASS initial observed witness stored atomically with binding/list/tasks/sidecars; synchronous clone and malformed rollback verified");
+}
+
 async function main() {
   const started = await startServer();
   const origin = `http://127.0.0.1:${started.port}`;
@@ -1331,6 +1556,7 @@ async function main() {
     await testAckSnapshotsBytes(browser, origin);
     await testInactiveSidecarAbortsEdit(browser, origin);
     await testAccountIdentityAtomic(browser, origin);
+    await testObservedInitializationAtomic(browser, origin);
     await testTwoTabs(browser, origin);
     assert.deepEqual(pageErrors, []);
     console.log("ALL WEBDAV STORE CHECKS PASSED");

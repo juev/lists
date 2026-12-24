@@ -4,13 +4,15 @@
 // Version-3 stores (createWebdavStores is idempotent, call from onupgradeneeded):
 //   webdavBindings, keyPath listId:
 //     {listId, endpoint, vaultId, vaultHeader: Uint8Array, remoteListId,
-//      remoteList, maxStamp, device, seq, hlc: {ms, counter}, account}
+//      remoteList, maxStamp, device, seq, hlc: {ms, counter}, account, observed?}
 //     One explicitly selected native list is bound to a dedicated fresh local
 //     list. `device` is a stable independent lower-case 12-hex id; `seq` is the
 //     last allocated log sequence (0 before the first edit); `hlc` is the last
 //     native hybrid-clock state after observing stored/remote max stamps.
 //     `account` is the exact normalized account identity string passed by the
-//     caller (empty string for no credentials; never a password).
+//     caller (empty string for no credentials; never a password). `observed` is
+//     the runner's complete prior-observation witness {version: 1, cursors,
+//     registers, eligibility}, cloned synchronously at create time when supplied.
 //   webdavTasks, keyPath taskId:
 //     {taskId, listId, remoteId, remoteTask, inactive?}
 //     Sidecar for one existing eligible task copied at bind time. `remoteTask`
@@ -202,6 +204,78 @@ function checkedDevice(value) {
   return value;
 }
 
+// Clone and structurally validate the runner's complete prior-observation
+// witness before any transaction await. Deep rollback/eligibility semantics stay
+// in the runner; this rejects obviously malformed or unknown-schema shapes.
+function observationValue(input) {
+  if (!isPlainObject(input)) {
+    fail("invalid-observation", "WebDAV initial observation must be a plain object.");
+  }
+  for (const key of Object.keys(input)) {
+    if (key !== "version" && key !== "cursors" && key !== "registers" && key !== "eligibility") {
+      fail("invalid-observation", "WebDAV observation has an unsupported field.");
+    }
+  }
+  if (input.version !== 1) {
+    fail("invalid-observation", "WebDAV observation version must be 1.");
+  }
+  if (!isPlainObject(input.cursors) || !isPlainObject(input.registers) || !isPlainObject(input.eligibility)) {
+    fail("invalid-observation", "WebDAV observation must contain cursors, registers and eligibility objects.");
+  }
+  const cursors = {};
+  for (const [device, seq] of Object.entries(input.cursors)) {
+    if (typeof device !== "string" || !device.length || CONTROL_RE.test(device)
+      || !Number.isSafeInteger(seq) || seq < 0) {
+      fail("invalid-observation", "WebDAV observed cursor is malformed.");
+    }
+    cursors[device] = seq;
+  }
+  const registers = {};
+  for (const [key, register] of Object.entries(input.registers)) {
+    if (typeof key !== "string" || !key.length || !isPlainObject(register)) {
+      fail("invalid-observation", "WebDAV observed register is malformed.");
+    }
+    for (const name of Object.keys(register)) {
+      if (name !== "stamp" && name !== "value") {
+        fail("invalid-observation", "WebDAV observed register has an unsupported field.");
+      }
+    }
+    if (!hasOwn(register, "stamp") || !hasOwn(register, "value")
+      || typeof register.stamp !== "string" || !STAMP_RE.test(register.stamp)
+      || typeof register.value !== "string" || !register.value.length) {
+      fail("invalid-observation", "WebDAV observed register is malformed.");
+    }
+    try {
+      JSON.parse(register.value);
+    } catch {
+      fail("invalid-observation", "WebDAV observed register value is not JSON text.");
+    }
+    registers[key] = { stamp: register.stamp, value: register.value };
+  }
+  const eligibility = {};
+  for (const [remoteId, status] of Object.entries(input.eligibility)) {
+    if (typeof remoteId !== "string" || !remoteId.length || CONTROL_RE.test(remoteId)
+      || !isPlainObject(status)) {
+      fail("invalid-observation", "WebDAV observed eligibility is malformed.");
+    }
+    for (const name of Object.keys(status)) {
+      if (name !== "eligible" && name !== "reasons" && name !== "missing") {
+        fail("invalid-observation", "WebDAV observed eligibility has an unsupported field.");
+      }
+    }
+    if (typeof status.eligible !== "boolean"
+      || !Array.isArray(status.reasons)
+      || status.reasons.some((reason) => typeof reason !== "string" || CONTROL_RE.test(reason))
+      || (hasOwn(status, "missing") && typeof status.missing !== "boolean")) {
+      fail("invalid-observation", "WebDAV observed eligibility is malformed.");
+    }
+    const entry = { eligible: status.eligible, reasons: [...status.reasons] };
+    if (hasOwn(status, "missing")) entry.missing = status.missing;
+    eligibility[remoteId] = entry;
+  }
+  return { version: 1, cursors, registers, eligibility };
+}
+
 function newId() {
   return globalThis.crypto?.randomUUID
     ? crypto.randomUUID()
@@ -377,12 +451,15 @@ export function createWebdavStores(db) {
 // `options.account` is the exact normalized account identity string supplied by
 // the caller (empty string for no credentials; passwords are never accepted or
 // stored) and is committed atomically with the list, tasks and sidecars.
+// `options.observed` optionally initializes the binding's complete prior-
+// observation witness in that same transaction; it is cloned before any await.
 export async function createWebdavBinding(db, options) {
-  assertOptions(options, new Set(["projection", "endpoint", "vaultHeader", "name", "device", "account"]), "binding");
+  assertOptions(options, new Set(["projection", "endpoint", "vaultHeader", "name", "device", "account", "observed"]), "binding");
   const projection = validateProjection(options.projection);
   const endpoint = canonicalEndpoint(options.endpoint);
   const vault = vaultHeaderValue(options.vaultHeader);
   const account = options.account === undefined ? undefined : accountValue(options.account);
+  const observed = options.observed === undefined ? undefined : observationValue(options.observed);
   const remoteListId = projection.list.remoteId;
   let name = typeof projection.list.name === "string" && projection.list.name.trim()
     ? projection.list.name.trim() : "WebDAV list";
@@ -445,6 +522,7 @@ export async function createWebdavBinding(db, options) {
       hlc: { ms: clock.ms, counter: clock.counter },
     };
     if (account !== undefined) binding.account = account;
+    if (observed !== undefined) binding.observed = observed;
 
     await request(lists.put(list));
     await request(tx.objectStore("order").put({ key: `list:${listId}`, value: Date.now() * 1000000 }));
