@@ -148,6 +148,7 @@ export async function startNativePeer({
     port,
     dataDir,
     homeDir,
+    webPassword,
     request,
     call,
     stderr: () => stderr,

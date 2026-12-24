@@ -8,8 +8,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-const HOME = "01a2a4ce-fe89-7480-b50d-ce2b59ab569a";
-const READ_METHODS = ["GET", "HEAD", "OPTIONS", "PROPFIND"];
+export const HOME = "01a2a4ce-fe89-7480-b50d-ce2b59ab569a";
+export const READ_METHODS = ["GET", "HEAD", "OPTIONS", "PROPFIND"];
 
 export class ProductRedError extends Error {
   constructor(code, message, details = null) {
@@ -22,7 +22,7 @@ export class ProductRedError extends Error {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function withTimeout(promise, ms, label) {
+export function withTimeout(promise, ms, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timeout: ${label}`)), ms);
     Promise.resolve(promise).then(
@@ -38,7 +38,7 @@ function timingLog(label, started) {
   }
 }
 
-async function waitReady(page, { serviceWorker = true } = {}) {
+export async function waitReady(page, { serviceWorker = true } = {}) {
   await page.waitForFunction(() => document.documentElement.dataset.ready === "1", null, {
     timeout: 15000,
   });
@@ -49,7 +49,7 @@ async function waitReady(page, { serviceWorker = true } = {}) {
   }
 }
 
-async function openApp(context, appOrigin, { serviceWorker = true } = {}) {
+export async function openApp(context, appOrigin, { serviceWorker = true } = {}) {
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -58,7 +58,7 @@ async function openApp(context, appOrigin, { serviceWorker = true } = {}) {
   return { page, errors };
 }
 
-async function assertAttachmentPanelWired(page) {
+export async function assertAttachmentPanelWired(page) {
   try {
     await page.waitForFunction(() => Boolean(document.querySelector("details.webdav-attachment-panel")), null, {
       timeout: 10000,
@@ -91,7 +91,7 @@ async function assertAttachmentPanelWired(page) {
   return info;
 }
 
-async function openAttachmentPanel(page) {
+export async function openAttachmentPanel(page) {
   const details = page.locator("details.webdav-attachment-panel").first();
   await details.waitFor({ state: "visible", timeout: 10000 });
   if (!(await details.evaluate((element) => element.open))) {
@@ -104,7 +104,7 @@ async function openAttachmentPanel(page) {
   await sleep(100);
 }
 
-async function attachmentPanelInfo(page) {
+export async function attachmentPanelInfo(page) {
   return page.evaluate(() => {
     const panel = document.querySelector("details.webdav-attachment-panel");
     if (!panel) return null;
@@ -164,7 +164,7 @@ async function attachmentPanelInfo(page) {
   });
 }
 
-async function inspectAndSelectAttachmentList(page, ctx, endpoint, rust, listId = HOME) {
+export async function inspectAndSelectAttachmentList(page, ctx, endpoint, rust, listId = HOME) {
   await openAttachmentPanel(page);
   const panel = page.locator("details.webdav-attachment-panel").first();
   await page.waitForFunction(() => {
@@ -207,7 +207,8 @@ async function inspectAndSelectAttachmentList(page, ctx, endpoint, rust, listId 
   assert.equal(item.name, rust.name);
   assert.equal(item.available, null, "fresh scenario must not have a local copy yet");
   assert.equal(item.badge, null, "fresh scenario must not be marked available yet");
-  assert.ok(item.meta?.includes("Call electrician about outlets"), `attachment metadata lacks task title: ${item.meta}`);
+  const expectedTaskTitle = rust.taskTitle ?? "Call electrician about outlets";
+  assert.ok(item.meta?.includes(expectedTaskTitle), `attachment metadata lacks task title: ${item.meta}`);
   assert.ok(item.meta?.includes(`${rust.size} bytes`), `attachment metadata lacks byte count: ${item.meta}`);
   assert.ok(item.buttons.some((button) => button.class.includes("webdav-attachment-download")
     && button.ariaLabel === `Download ${rust.name}` && button.disabled === false),
@@ -215,7 +216,7 @@ async function inspectAndSelectAttachmentList(page, ctx, endpoint, rust, listId 
   return info;
 }
 
-async function dumpStorage(page, secret) {
+export async function dumpStorage(page, secret) {
   return page.evaluate(async (secretValue) => {
     const secret = String(secretValue ?? "");
     let secretFound = false;
@@ -469,7 +470,7 @@ async function findStoredBytes(page, expectedSha) {
   }, expectedSha);
 }
 
-function storedExactBytes(snapshot, expectedSha, expectedBytes) {
+export function storedExactBytes(snapshot, expectedSha, expectedBytes) {
   const matches = snapshot.binaryEntries.filter((entry) => entry.sha256 === expectedSha && entry.b64);
   if (!matches.length) return null;
   for (const match of matches) {
@@ -479,7 +480,7 @@ function storedExactBytes(snapshot, expectedSha, expectedBytes) {
   return null;
 }
 
-function assertNoSecret(snapshot, password, label) {
+export function assertNoSecret(snapshot, password, label) {
   assert.equal(snapshot.secretFound, false, `${label}: password found in browser storage or cache`);
   for (const [key, value] of Object.entries(snapshot.localStorage)) {
     assert.ok(!key.includes(password) && !String(value).includes(password), `${label}: localStorage secret`);
@@ -491,7 +492,7 @@ function assertNoSecret(snapshot, password, label) {
 }
 
 
-function assertReadOnlyBrowserEvents(events, scenario, label) {
+export function assertReadOnlyBrowserEvents(events, scenario, label) {
   const scenarioEvents = events.filter((event) => event.path.startsWith(`/${scenario}/`));
   for (const event of scenarioEvents) {
     assert.ok(READ_METHODS.includes(event.method),
@@ -500,7 +501,7 @@ function assertReadOnlyBrowserEvents(events, scenario, label) {
   return scenarioEvents;
 }
 
-function assertNoLocalAttachmentRecord(snapshot, rust, label) {
+export function assertNoLocalAttachmentRecord(snapshot, rust, label) {
   const db = snapshot.stores["lists-offline"] || {};
   const store = db.webdavAttachments;
   assert.ok(Array.isArray(store), `${label}: webdavAttachments store missing`);

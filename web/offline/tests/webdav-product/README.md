@@ -130,3 +130,41 @@ Scenarios:
 - Native writes (sequence-zero snapshot/marker, backup and its own journal) are
   expected after the browser phase and are compared separately; the browser
   phase itself is append-only.
+
+## Cutover/rollback lane
+
+`--cutover` runs a test-only isolated static cutover rehearsal with the pinned
+original Rust v0.8.10 client and Chromium. Rust pulls the fixture into a
+disposable WsgiDAV vault, attaches a synthetic 4096-byte blob to attached task
+B (`Renew car insurance`), and keeps its server/DB running. The actual
+`web/offline` app on its own static origin binds Home, skips B with reason
+`attachments`, downloads/verifies B's blob through the real attachment panel,
+reopens offline with zero app/DAV requests and hashes the stored and saved
+bytes, then edits distinct eligible task A (the original task ID) and appends
+one conditional journal. The same Rust process pulls the journal, compares all
+untouched registers (including the old attachment metadata and Trash task),
+and the old web UI served by that binary shows task A, B's attachment bytes and
+the Trash task. A separate format-4 encrypted vault copy is refused without
+writes. No product route, backend or stylesheet is changed.
+
+```sh
+CHROMIUM=/path/to/chrome \
+PLAYWRIGHT_PATH="$SCRATCH/pw/node_modules/playwright-core" \
+WSGIDAV_PYTHON="$SCRATCH/wsgidav-venv/bin/python" \
+NODE=/path/to/node \
+LISTS_NATIVE_BIN=/path/to/lists-web \
+TMPDIR="$SCRATCH/short-tmp" \
+  timeout 180 node web/offline/tests/webdav-product/run.mjs --cutover
+```
+
+Measured on Node v26.12.0 / Chromium 1254 with the pinned binary: 159 oracle
+rows, Rust upload adds 5 attachment rows (164 rows total), 23 native tasks and
+2 attachment records. Candidate projection: 4 eligible tasks, 9 skipped
+(task B reason `attachments`), 4 imported sidecars, 1 outbox record, 1 ack,
+1 conditional `PUT` (368 bytes). Attachment blob 4096 bytes SHA-256
+`4e441a3533bb2c10cd5649981d395744213e09a336746b5a3458fee4057205ec` matched
+before offline, in IndexedDB offline, in the offline saved download, in the
+old Rust DB and through the old web UI; offline reopen made 0 DAV/app requests.
+Native consume pulled 2 / pushed 0; 162 untouched rows matched. Encrypted
+format-4 inspection failed closed with `Encrypted vaults are not supported;
+stopped after vault.json`, 0 writes and unchanged tree.

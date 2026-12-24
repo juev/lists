@@ -19,6 +19,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { startDavProxy } from "./proxy.mjs";
 import { ProductRedError, runProductAcceptance } from "./product.mjs";
+import { runCutoverAcceptance } from "./cutover.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -199,6 +200,7 @@ async function startAppServer() {
     if (file.endsWith(".svg")) return "image/svg+xml";
     return "application/octet-stream";
   };
+  const requests = [];
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -207,6 +209,7 @@ async function startAppServer() {
         res.writeHead(400).end("bad path");
         return;
       }
+      requests.push({ method: req.method, path: pathname });
       if (pathname === "/") pathname = "/index.html";
       const target = path.resolve(APP_ROOT, pathname.replace(/^\/+/, ""));
       if (target !== APP_ROOT && !target.startsWith(`${APP_ROOT}${path.sep}`)) {
@@ -232,6 +235,7 @@ async function startAppServer() {
   return {
     port,
     origin: `http://127.0.0.1:${port}`,
+    requests,
     async close() {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
@@ -446,6 +450,7 @@ function installSignalCleanup(cleanup) {
 
 async function main() {
   const prereqOnly = process.argv.includes("--prereqs-only");
+  const cutover = process.argv.includes("--cutover");
   let config = null;
   let fixture = null;
   let tempRoot = null;
@@ -476,6 +481,70 @@ async function main() {
     verifyNativeBinary(config.nativeBinary);
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wdp-"));
     const davRoot = path.join(tempRoot, "dav");
+    if (cutover) {
+      fs.mkdirSync(davRoot, { recursive: true });
+      app = await startAppServer();
+      dav = await startDav({
+        root: davRoot,
+        origin: app.origin,
+        username: config.username,
+        password: config.password,
+        wsgiPython: config.wsgiPython,
+      });
+      proxy = await startDavProxy({ targetPort: dav.port });
+      browser = await config.chromium.launch({
+        executablePath: config.chromiumPath,
+        headless: true,
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      });
+      const result = await runCutoverAcceptance({
+        browser,
+        app,
+        proxy,
+        dav,
+        davRoot,
+        tempRoot,
+        manifest: fixture.manifest,
+        fixtureRows: fixture.rows,
+        username: config.username,
+        password: config.password,
+        nativeBinary: config.nativeBinary,
+        binarySha256: PIN.binarySha256,
+        binarySize: PIN.binarySize,
+        tree,
+        sha256,
+      });
+      verifyFixture();
+      verifyNativeBinary(config.nativeBinary);
+      console.log(
+        "PASS cutover acceptance: Rust v0.8.10 generated tasks A+B with attachment, static Chromium "
+          + "downloaded/verified B offline, edited A, old Rust server/DB consumed under original IDs, "
+          + "old web UI verified, encrypted vault refused without writes",
+      );
+      console.log(
+        `PASS cutover counts: ${JSON.stringify({
+          fixtureRows: result.nativeConsumed.rows,
+          nativeTasks: result.counts.nativeTasks,
+          nativeAttachments: result.counts.nativeAttachments,
+          eligibleTasks: result.candidate.eligibleTasks,
+          skippedTasks: result.candidate.skippedTasks,
+          importedSidecars: result.candidate.importedSidecars,
+          browserOutbox: result.counts.browserOutboxHistory,
+          browserAcks: result.counts.browserAcks,
+          browserPuts: result.counts.browserPutCount,
+          attachmentBytes: result.candidate.attachmentBytes,
+          attachmentSha256: result.candidate.attachmentSha256,
+          offlineStoredSha256: result.candidate.offlineStoredSha256,
+          putSha256: result.candidate.putBodySha256,
+          nativeLogSha256: result.nativeConsumed.browserLogSha256,
+          oldAttachmentFileSha256: result.oldClientUi.attachmentFileSha256,
+          oldUiHomeTasks: result.oldClientUi.homeTaskCount,
+          untouchedRowsCompared: result.nativeConsumed.untouchedRowsCompared,
+          unsupportedError: result.unsupported.error,
+        })}`,
+      );
+      return;
+    }
     copyScenarios(davRoot, fixture.manifest);
 
     await runExistingProbe(config, tempRoot);

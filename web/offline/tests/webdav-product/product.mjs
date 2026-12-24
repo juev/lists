@@ -13,10 +13,10 @@ import {
   startNativeProcess,
 } from "./native.mjs";
 
-const HOME = "01a2a4ce-fe89-7480-b50d-ce2b59ab569a";
-const TASK = "01a2a4ce-fe9d-75ab-998b-984baf5a2764";
-const OLD_TITLE = "Call electrician about outlets";
-const OLD_NOTES = "Ask about the kitchen outlets and the new circuit.";
+export const HOME = "01a2a4ce-fe89-7480-b50d-ce2b59ab569a";
+export const TASK = "01a2a4ce-fe9d-75ab-998b-984baf5a2764";
+export const OLD_TITLE = "Call electrician about outlets";
+export const OLD_NOTES = "Ask about the kitchen outlets and the new circuit.";
 const STAMP_RE = /^[0-9a-f]{12}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const REPLY_TITLE = "Native reply 521";
 const REPLY_NOTES = "Native notes reply 521";
@@ -40,7 +40,7 @@ function timingLog(label, started) {
   }
 }
 
-function withTimeout(promise, ms, label) {
+export function withTimeout(promise, ms, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timeout: ${label}`)), ms);
     Promise.resolve(promise).then(
@@ -57,16 +57,16 @@ function compareRows(left, right) {
   return 0;
 }
 
-function canonicalRows(rows) {
+export function canonicalRows(rows) {
   return JSON.stringify([...rows].map((row) => [row[0], row[1], row[2], row[3], row[4]])
     .sort(compareRows));
 }
 
-function rowsExcept(rows, fields) {
+export function rowsExcept(rows, fields) {
   return rows.filter((row) => !(row[0] === "task" && row[1] === TASK && fields.includes(row[2])));
 }
 
-function rowFor(rows, field) {
+export function rowFor(rows, field) {
   const matches = rows.filter((row) => row[0] === "task" && row[1] === TASK && row[2] === field);
   assert.equal(matches.length, 1, `expected one ${field} register`);
   return matches[0];
@@ -80,7 +80,7 @@ function wireBatch(device, seq, changes) {
   return Buffer.from(`${lines.join("\n")}\n`, "utf8");
 }
 
-function decodeOutbox(record) {
+export function decodeOutbox(record) {
   const bytes = Buffer.from(record.bytesB64, "base64");
   const text = bytes.toString("utf8");
   assert.ok(text.endsWith("\n"), "outbox bytes must end with LF");
@@ -100,7 +100,7 @@ function decodeOutbox(record) {
   return { bytes, header, changes };
 }
 
-async function readState(page) {
+export async function readState(page) {
   return page.evaluate(async () => {
     const databases = await indexedDB.databases();
     const db = await new Promise((resolve, reject) => {
@@ -155,32 +155,37 @@ async function readState(page) {
   });
 }
 
-function findBinding(state, remoteListId = HOME) {
+export function findBinding(state, remoteListId = HOME) {
   const matches = state.bindings.filter((item) => item.remoteListId === remoteListId);
   assert.ok(matches.length <= 1, "one bound local list per remote native list");
   return matches[0] ?? null;
 }
 
-function findSidecar(state, listId, remoteId = TASK) {
+export function findSidecar(state, listId, remoteId = TASK) {
   const matches = state.sidecars.filter((item) => item.listId === listId && item.remoteId === remoteId);
   assert.ok(matches.length <= 1, "one sidecar per bound task");
   return matches[0] ?? null;
 }
 
-function pendingBatches(state, listId) {
+export function pendingBatches(state, listId) {
   const acked = new Set(state.acks.map((entry) => entry.path));
   return state.outbox
     .filter((record) => record.listId === listId && !acked.has(record.path))
     .sort((left, right) => left.seq - right.seq);
 }
 
-function assertNoSecret(state, password, label) {
+export function assertNoSecret(state, password, label, { allowShellCache = false } = {}) {
   assert.equal(JSON.stringify(state).includes(password), false, `${label}: password leaked into storage`);
   for (const binding of state.bindings) {
     assert.equal("username" in binding || "password" in binding || "authorization" in binding, false,
       `${label}: credentials stored on binding`);
   }
-  assert.deepEqual(state.cacheKeys, [], `${label}: unexpected Cache Storage entry`);
+  if (allowShellCache) {
+    assert.ok(state.cacheKeys.every((key) => /:shell-/.test(key)),
+      `${label}: unexpected Cache Storage entry ${JSON.stringify(state.cacheKeys)}`);
+  } else {
+    assert.deepEqual(state.cacheKeys, [], `${label}: unexpected Cache Storage entry`);
+  }
 }
 
 function assertSamePersistentState(before, after, binding, sidecar, title, notes, label) {
@@ -209,13 +214,13 @@ function assertSamePersistentState(before, after, binding, sidecar, title, notes
   assert.equal(task.notes, notes, `${label}: local notes`);
 }
 
-async function waitReady(page) {
+export async function waitReady(page) {
   await page.waitForFunction(() => document.documentElement.dataset.ready === "1", null, {
     timeout: 15000,
   });
 }
 
-async function openApp(context, appOrigin) {
+export async function openApp(context, appOrigin) {
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -224,7 +229,7 @@ async function openApp(context, appOrigin) {
   return { page, errors };
 }
 
-async function assertPanelWired(page) {
+export async function assertPanelWired(page) {
   try {
     await page.waitForFunction(() => Boolean(document.querySelector("details.webdav-panel")), null, {
       timeout: 10000,
@@ -261,7 +266,7 @@ async function assertPanelWired(page) {
   return info;
 }
 
-async function panelInfo(page) {
+export async function panelInfo(page) {
   return page.evaluate(() => {
     const panel = document.querySelector("details.webdav-panel");
     if (!panel) return null;
@@ -281,7 +286,7 @@ async function panelInfo(page) {
   });
 }
 
-async function openPanel(page) {
+export async function openPanel(page) {
   const details = page.locator("details.webdav-panel").first();
   await details.waitFor({ state: "visible", timeout: 10000 });
   if (!(await details.evaluate((element) => element.open))) {
@@ -292,7 +297,7 @@ async function openPanel(page) {
   });
 }
 
-async function inspectAndSelect(page, ctx, endpoint, remoteListId = HOME) {
+export async function inspectAndSelect(page, ctx, endpoint, remoteListId = HOME) {
   await openPanel(page);
   const panel = page.locator("details.webdav-panel").first();
   await page.waitForFunction(() => {
@@ -324,7 +329,7 @@ async function inspectAndSelect(page, ctx, endpoint, remoteListId = HOME) {
   return panelInfo(page);
 }
 
-async function confirmWrite(page) {
+export async function confirmWrite(page) {
   await page.locator("details.webdav-panel button.webdav-confirm").click();
   await page.waitForFunction(() => {
     const root = document.querySelector("details.webdav-panel");
@@ -339,7 +344,7 @@ async function confirmWrite(page) {
   return panelInfo(page);
 }
 
-function parseWriteCounts(ui) {
+export function parseWriteCounts(ui) {
   const match = /imported (\d+); uploaded (\d+); pending (\d+); skipped (\d+)\./
     .exec(ui?.writeResult ?? "");
   if (!match) return null;
@@ -351,14 +356,14 @@ function parseWriteCounts(ui) {
   };
 }
 
-function assertWriteSuccess(ui, label) {
+export function assertWriteSuccess(ui, label) {
   if (ui.writeError) throw new Error(`${label}: ${ui.writeError}`);
   const counts = parseWriteCounts(ui);
   assert.ok(counts, `${label}: panel did not report the four counts: ${JSON.stringify(ui)}`);
   return counts;
 }
 
-async function bindList(page, ctx, endpoint, label, expectedTitle = OLD_TITLE, expectedNotes = OLD_NOTES) {
+export async function bindList(page, ctx, endpoint, label, expectedTitle = OLD_TITLE, expectedNotes = OLD_NOTES) {
   const started = Date.now();
   await inspectAndSelect(page, ctx, endpoint, HOME);
   timingLog(`${label} inspect`, started);
@@ -400,7 +405,7 @@ async function bindList(page, ctx, endpoint, label, expectedTitle = OLD_TITLE, e
   return { binding, sidecar, localTask, state };
 }
 
-async function showBoundList(page, listId, taskId, expectedTitle) {
+export async function showBoundList(page, listId, taskId, expectedTitle) {
   const nav = page.locator(`button[data-view="list:${listId}"]`);
   await nav.waitFor({ state: "visible", timeout: 10000 });
   await nav.click();
@@ -411,7 +416,7 @@ async function showBoundList(page, listId, taskId, expectedTitle) {
   return article;
 }
 
-async function editLocalTask(page, { binding, sidecar, newTitle, newNotes, expectedOutbox, currentTitle = OLD_TITLE }) {
+export async function editLocalTask(page, { binding, sidecar, newTitle, newNotes, expectedOutbox, currentTitle = OLD_TITLE }) {
   const article = await showBoundList(page, binding.listId, sidecar.taskId, currentTitle);
   const before = await readState(page);
   await article.locator("button.edit-btn").click();
@@ -478,12 +483,12 @@ async function editLocalTask(page, { binding, sidecar, newTitle, newNotes, expec
   return { before, state, record, decoded, expectedBytes, binding: updatedBinding };
 }
 
-async function reloadSamePage(page) {
+export async function reloadSamePage(page) {
   await page.reload({ waitUntil: "load" });
   await waitReady(page);
 }
 
-async function syncManual(page, ctx, endpoint, { allowError = false } = {}) {
+export async function syncManual(page, ctx, endpoint, { allowError = false } = {}) {
   const started = Date.now();
   await inspectAndSelect(page, ctx, endpoint, HOME);
   timingLog("sync inspect", started);
@@ -518,7 +523,7 @@ function assertWriteTransport(ctx, scenario, pathFilter = null) {
   return records;
 }
 
-function assertTree(ctx, scenarioRoot, before, additions) {
+export function assertTree(ctx, scenarioRoot, before, additions) {
   const actual = ctx.tree(scenarioRoot);
   const expected = { ...before };
   for (const [relative, bytes] of Object.entries(additions)) {
