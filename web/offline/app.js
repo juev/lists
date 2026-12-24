@@ -1,7 +1,7 @@
 "use strict";
 
 const DB_NAME = "lists-offline";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const ALL_STORES = ["lists", "tasks", "filters", "settings", "imports", "order"];
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 
@@ -13,6 +13,7 @@ const els = {};
 let dbPromise = null;
 let caldavStore = null;
 let webdavStore = null;
+let webdavAttachmentStore = null;
 let channel = null;
 let fieldCounter = 0;
 let orderCounter = Math.floor(Math.random() * 1000);
@@ -82,6 +83,17 @@ async function loadWebdavStore() {
   webdavStore = module;
   return webdavStore;
 }
+async function loadWebdavAttachmentStore() {
+  if (webdavAttachmentStore) return webdavAttachmentStore;
+  const module = await import("./webdav-attachment-store.mjs");
+  if (!Array.isArray(module.WEBDAV_ATTACHMENT_STORES) || typeof module.createWebdavAttachmentStores !== "function" ||
+    typeof module.commitWebdavAttachment !== "function" || typeof module.listWebdavAttachments !== "function" ||
+    typeof module.loadWebdavAttachment !== "function") {
+    throw new Error("WebDAV attachment storage is unavailable.");
+  }
+  webdavAttachmentStore = module;
+  return webdavAttachmentStore;
+}
 function taskTransactionStores() {
   return ["tasks", "order", ...caldavStore.CALDAV_STORES, ...webdavStore.WEBDAV_STORES];
 }
@@ -97,7 +109,8 @@ function openDB() {
       }
       caldavStore.createCaldavStores(db);
       webdavStore.createWebdavStores(db);
-      // Seed only a brand-new database; v1/v2 rows are preserved on upgrade.
+      webdavAttachmentStore.createWebdavAttachmentStores(db);
+      // Seed only a brand-new database; v1/v2/v3 rows are preserved on upgrade.
       if (event.oldVersion === 0) {
         const tx = req.transaction;
         tx.objectStore("lists").put(defaultInbox());
@@ -446,7 +459,9 @@ function setMenuOpen(open, { focusToggle = false } = {}) {
   if (els.sidebar) els.sidebar.classList.toggle("open", menuOpen);
   if (els.menuButton) els.menuButton.setAttribute("aria-expanded", menuOpen ? "true" : "false");
   if (!menuOpen && mobileQuery.matches) {
-    for (const panel of [$("caldav-panel"), $("webdav-panel")]) panel.querySelector("details[open]")?.removeAttribute("open");
+    for (const panel of [$("caldav-panel"), $("webdav-panel"), $("webdav-attachment-panel")]) {
+      panel.querySelector("details[open]")?.removeAttribute("open");
+    }
   }
   if (focusToggle && mobileQuery.matches && els.menuButton) els.menuButton.focus();
 }
@@ -738,6 +753,270 @@ async function handleExport() {
   }
 }
 
+/* WebDAV attachments: explicit read-only GET, verified local copies (WW5). */
+
+const attachmentSessions = new Map();
+let attachmentSessionCounter = 0;
+const newAttachmentSessionId = () => crypto.randomUUID
+  ? crypto.randomUUID()
+  : `attach-${Date.now()}-${attachmentSessionCounter += 1}-${Math.random().toString(16).slice(2)}`;
+
+function normalizeAttachmentCredentials(username, password) {
+  const noUser = username === undefined || username === null || username === "";
+  const noPass = password === undefined || password === null || password === "";
+  if (noUser && noPass) return { username: undefined, password: undefined };
+  if (noUser) {
+    throw Object.assign(new Error("A password requires a WebDAV username."), { code: "invalid-credentials" });
+  }
+  if (typeof username !== "string" || /[\r\n:]/.test(username)) {
+    throw Object.assign(new Error("Invalid WebDAV username."), { code: "invalid-credentials" });
+  }
+  if (typeof password !== "string" || /[\r\n]/.test(password)) {
+    throw Object.assign(new Error("Invalid WebDAV password."), { code: "invalid-credentials" });
+  }
+  return { username, password };
+}
+
+async function inspectWebdavAttachments(selection) {
+  const { readWebdavInventory } = await import("./webdav-read.mjs");
+  const { projectWebdavAttachments } = await import("./webdav-attachment-map.mjs");
+  const credentials = normalizeAttachmentCredentials(selection?.username, selection?.password);
+  const inventory = await readWebdavInventory({
+    endpoint: selection?.endpoint,
+    username: credentials.username,
+    password: credentials.password,
+    signal: selection?.signal,
+  });
+  if (!inventory || inventory.strict !== true || inventory.complete !== true
+    || inventory.vault?.format !== 2 || typeof inventory.vault?.id !== "string" || !inventory.vault.id
+    || typeof inventory.endpoint !== "string" || !inventory.endpoint
+    || !(inventory.vaultHeader instanceof Uint8Array) || !(inventory.registers instanceof Map)) {
+    throw new Error("WebDAV vault inventory is incomplete.");
+  }
+  const names = new Map();
+  for (const register of inventory.registers.values()) {
+    if (register?.kind === "list" && register.field === "name" && typeof register.id === "string") {
+      names.set(register.id, register.value);
+    }
+  }
+  const lists = [];
+  const addList = (id) => {
+    let projection;
+    try {
+      projection = projectWebdavAttachments(inventory.registers, { listId: id });
+    } catch (error) {
+      if (id === "inbox") return;
+      if (["list-deleted", "list-not-found", "malformed-list", "invalid-list-id"].includes(error?.code)) return;
+      throw error;
+    }
+    if (id === "inbox") {
+      lists.push({ id: "inbox", name: "Inbox", attachmentCount: projection.attachments.length });
+      return;
+    }
+    const rawName = names.get(id);
+    const name = typeof rawName === "string" && rawName.trim() ? rawName : id;
+    lists.push({ id, name, attachmentCount: projection.attachments.length });
+  };
+  addList("inbox");
+  for (const id of [...names.keys()].sort()) {
+    if (id !== "inbox") addList(id);
+  }
+  lists.sort((left, right) =>
+    (left.id === "inbox" ? 0 : 1) - (right.id === "inbox" ? 0 : 1)
+    || left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+  const sessionId = newAttachmentSessionId();
+  attachmentSessions.set(sessionId, {
+    endpoint: inventory.endpoint,
+    vaultId: inventory.vault.id,
+    vaultHeader: new Uint8Array(inventory.vaultHeader),
+    inventory,
+  });
+  return { sessionId, vaultId: inventory.vault.id, lists };
+}
+
+const abortedError = () => Object.assign(new Error("WebDAV attachment list was cancelled."), { code: "aborted" });
+
+function attachmentSession(sessionId) {
+  const session = attachmentSessions.get(sessionId);
+  if (!session) {
+    throw Object.assign(new Error("The inspected vault expired. Inspect the vault again."), {
+      code: "session-expired",
+    });
+  }
+  return session;
+}
+
+// Large attachment downloads, commits and verification passes use whole-buffer
+// WebCrypto/IndexedDB copies. Serialize them across tabs with Web Locks where
+// available (falling back to a per-page queue) so concurrent tabs cannot
+// multiply the bounded 32 MiB working set.
+const ATTACHMENT_LOCK_NAME = "lists-offline-webdav-attachments";
+let attachmentLocalQueue = Promise.resolve();
+function withAttachmentWorkLock(task) {
+  const run = async () => task();
+  if (typeof navigator !== "undefined" && navigator.locks
+    && typeof navigator.locks.request === "function") {
+    return navigator.locks.request(ATTACHMENT_LOCK_NAME, { mode: "exclusive" }, run);
+  }
+  const next = attachmentLocalQueue.then(run, run);
+  attachmentLocalQueue = next.catch(() => {});
+  return next;
+}
+
+async function loadWebdavAttachments({ sessionId, listId, signal }) {
+  const session = attachmentSession(sessionId);
+  if (signal?.aborted) throw abortedError();
+  const { projectWebdavAttachments } = await import("./webdav-attachment-map.mjs");
+  const projection = projectWebdavAttachments(session.inventory.registers, { listId });
+  let locals = [];
+  try {
+    locals = await withAttachmentWorkLock(async () => {
+      if (signal?.aborted) throw abortedError();
+      const db = await openDB();
+      return webdavAttachmentStore.listWebdavAttachments(db, {
+        vaultId: session.vaultId,
+        vaultHeader: session.vaultHeader,
+        listRemoteId: projection.listRemoteId,
+      }, { signal });
+    });
+  } catch (error) {
+    if (error?.code === "aborted" || signal?.aborted) throw abortedError();
+    locals = [];
+  }
+  const localByMetadata = new Map();
+  for (const local of locals) {
+    localByMetadata.set(`${local.attachmentId}\u0000${local.sha256}\u0000${local.size}`, local);
+  }
+  return {
+    listRemoteId: projection.listRemoteId,
+    attachments: projection.attachments.map((attachment) => {
+      const local = localByMetadata.get(
+        `${attachment.id}\u0000${attachment.sha256}\u0000${attachment.size}`,
+      );
+      return {
+        id: attachment.id,
+        taskId: attachment.taskId,
+        taskTitle: attachment.taskTitle,
+        name: attachment.name,
+        mime: attachment.mime,
+        size: attachment.size,
+        sha256: attachment.sha256,
+        available: Boolean(local),
+        localKey: local?.key ?? null,
+      };
+    }),
+  };
+}
+
+async function downloadWebdavAttachmentForSession(selection) {
+  const { sessionId, listId, attachmentId, signal } = selection || {};
+  const session = attachmentSession(sessionId);
+  if (signal?.aborted) return { state: "failed", reason: "aborted" };
+  let credentials;
+  try {
+    credentials = normalizeAttachmentCredentials(selection?.username, selection?.password);
+  } catch (error) {
+    return { state: "failed", reason: error?.code || "invalid-credentials" };
+  }
+  const { projectWebdavAttachments } = await import("./webdav-attachment-map.mjs");
+  const projection = projectWebdavAttachments(session.inventory.registers, { listId });
+  const attachment = projection.attachments.find((entry) => entry.id === attachmentId);
+  if (!attachment) return { state: "failed", reason: "attachment-not-found" };
+  return withAttachmentWorkLock(async () => {
+    if (signal?.aborted) return { state: "failed", reason: "aborted" };
+    const { downloadWebdavAttachment } = await import("./webdav-attachment.mjs");
+    const result = await downloadWebdavAttachment({
+      endpoint: session.endpoint,
+      username: credentials.username,
+      password: credentials.password,
+      vaultHeader: new Uint8Array(session.vaultHeader),
+      metadata: { sha256: attachment.sha256, size: attachment.size },
+      signal,
+    });
+    if (result.state !== "downloaded") {
+      return { state: "failed", reason: result.reason || "download-failed" };
+    }
+    if (signal?.aborted) return { state: "failed", reason: "aborted" };
+    try {
+      const db = await openDB();
+      if (signal?.aborted) return { state: "failed", reason: "aborted" };
+      const stored = await webdavAttachmentStore.commitWebdavAttachment(db, {
+        vaultId: session.vaultId,
+        vaultHeader: session.vaultHeader,
+        listRemoteId: projection.listRemoteId,
+        attachment: {
+          id: attachment.id,
+          taskId: attachment.taskId,
+          taskTitle: attachment.taskTitle,
+          name: attachment.name,
+          mime: attachment.mime,
+          size: attachment.size,
+          sha256: attachment.sha256,
+        },
+        result,
+        signal,
+      });
+      return { state: "stored", key: stored.key, sha256: stored.sha256, size: stored.size };
+    } catch (error) {
+      if (error?.code === "aborted" || signal?.aborted) {
+        return { state: "failed", reason: "aborted" };
+      }
+      return { state: "failed", reason: "stored-invalid" };
+    }
+  });
+}
+
+async function listLocalWebdavAttachments() {
+  return withAttachmentWorkLock(async () => {
+    const db = await openDB();
+    return webdavAttachmentStore.listWebdavAttachments(db);
+  });
+}
+
+async function readLocalWebdavAttachment(key) {
+  return withAttachmentWorkLock(async () => {
+    const db = await openDB();
+    const record = await webdavAttachmentStore.loadWebdavAttachment(db, key);
+    if (!record) throw new Error("Stored local attachment was not found.");
+    return record;
+  });
+}
+
+function triggerInertLocalCopy(record) {
+  const blob = new Blob([record.bytes], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = record.name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function openLocalWebdavAttachment({ key }) {
+  const popup = window.open("", "_blank");
+  try {
+    const record = await readLocalWebdavAttachment(key);
+    if (!popup) throw new Error("The browser blocked opening the local copy; use Download local copy.");
+    popup.opener = null;
+    const doc = popup.document;
+    doc.title = record.name;
+    const heading = doc.createElement("h1");
+    heading.textContent = record.name;
+    const pre = doc.createElement("pre");
+    pre.textContent = new TextDecoder("utf-8").decode(record.bytes);
+    doc.body.append(heading, pre);
+  } catch (error) {
+    try { popup?.close(); } catch { /* already closed */ }
+    throw error;
+  }
+}
+
+async function saveLocalWebdavAttachment({ key }) {
+  triggerInertLocalCopy(await readLocalWebdavAttachment(key));
+}
+
 /* Service worker and UI wiring */
 
 async function registerWorker() {
@@ -838,7 +1117,7 @@ async function init() {
     } catch { channel = null; }
   }
   try {
-    await Promise.all([loadCaldavStore(), loadWebdavStore()]);
+    await Promise.all([loadCaldavStore(), loadWebdavStore(), loadWebdavAttachmentStore()]);
     await openDB();
     await load();
     for (const el of [els.newTask, els.addButton, els.appearance, els.importFile, els.exportButton]) el.disabled = false;
@@ -861,6 +1140,20 @@ async function init() {
       onInspect: async selection => (await import("./webdav-run.mjs")).inspectWebdavVault(selection),
       onSync: async selection => syncAndRefresh((await import("./webdav-run.mjs")).syncWebdavList, selection),
     })).catch(() => { webdavPanel.textContent = "WebDAV unavailable."; });
+    const attachmentPanel = $("webdav-attachment-panel");
+    import("./webdav-attachment-panel.mjs").then(({ mountWebdavAttachmentPanel }) =>
+      mountWebdavAttachmentPanel(attachmentPanel, {
+        onInspect: inspectWebdavAttachments,
+        onAttachments: loadWebdavAttachments,
+        onDownload: downloadWebdavAttachmentForSession,
+        onListLocal: listLocalWebdavAttachments,
+        onLocalOpen: openLocalWebdavAttachment,
+        onLocalSave: saveLocalWebdavAttachment,
+        onReset: ({ sessionId }) => {
+          if (sessionId) attachmentSessions.delete(sessionId);
+          else attachmentSessions.clear();
+        },
+      })).catch(() => { attachmentPanel.textContent = "WebDAV attachments unavailable."; });
     registerWorker();
   } catch (err) {
     els.tasks.replaceChildren(node("div", { class: "empty", text: err.message || "Could not open local storage." }));
