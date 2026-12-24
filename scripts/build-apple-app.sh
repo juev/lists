@@ -29,7 +29,16 @@ else
     export LISTS_TEAM_ID="" LISTS_SIGN_IDENTITY="-"
 fi
 
-"$root/scripts/build-apple.sh"
+if [ "${LISTS_SKIP_NATIVE_BUILD:-}" = '1' ]; then
+    for file in lists_core.swift lists_coreFFI.h module.modulemap lib/liblists_core.a; do
+        if [ ! -s "$root/apple/Generated/$file" ]; then
+            echo "apple: apple/Generated/$file is missing or empty" >&2
+            exit 1
+        fi
+    done
+else
+    "$root/scripts/build-apple.sh"
+fi
 (cd "$root/apple" && xcodegen generate --quiet)
 # The project is generated and not tracked, so the pins of the Swift packages are kept in
 # apple/Package.resolved and put where Xcode reads them; a build that would resolve other
