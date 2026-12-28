@@ -5,7 +5,7 @@
 
 # The builder toolchain is shared by the default and CI-only builds below.
 # Pinned by digest as well: a tag can be pushed again. Dependabot raises both.
-FROM rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS toolchain
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS toolchain
 # tini forwards SIGTERM: lists-web installs no signal handlers and would
 # otherwise ignore `docker stop` as PID 1.
 RUN apk add --no-cache musl-dev tini-static
