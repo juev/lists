@@ -30,6 +30,14 @@ To try the pipeline without publishing, start the Release workflow by hand (Acti
 - **The published files.** After the upload the workflow downloads the release again and checks every file against `SHA256SUMS`, and that the release holds the files that were built and no others.
 - **Not checked by a machine:** what the apps show on a screen, the arm64 APK and the Android app on a phone, and a launch of the macOS Release build under the real conditions of a Mac in use: with the installed helper, with notifications allowed and planned, with the keychain asking. The probe covers one way a launch can go wrong, not all of them. Before a tag, install the build on the Mac it is meant for and start it several times.
 
+## Daily dependency audit
+
+The [Audit workflow](../.github/workflows/audit.yml) runs `cargo-deny` on both Rust workspaces. When it finds a vulnerability or a yanked crate, it tries a targeted Cargo update within the existing manifest constraints. The workflow offers a pull request only if the resulting changes are limited to `core/Cargo.lock` and `web/Cargo.lock` and both workspaces pass the full audit. Findings that need a manifest change, a policy decision, or further investigation still fail the run.
+
+To publish the pull requests and start CI automatically, install a dedicated GitHub App on this repository with **Contents** and **Pull requests** set to **Read and write**. Set the repository variable `AUDIT_APP_CLIENT_ID` to its client ID and the Actions secret `AUDIT_APP_PRIVATE_KEY` to its private key. Until the App is configured, audit failures require a manual fix.
+
+Enable **Allow auto-merge** and require a pull request and the four GitHub Actions checks (Core and web server, Android app, macOS app and Docker image) on an up-to-date `main` pull request. The workflow requests squash auto-merge only for its own lockfile pull request and only with those rules in force. A failed CI check keeps the pull request open.
+
 ## Pinned dependencies
 
 What the release jobs run, with the signing secrets in their environment, is pinned to content, not to a name that can be moved:
