@@ -1,8 +1,8 @@
 name: Audit
 
 # CI runs on pushes and pull requests only, so an advisory published in a quiet
-# week would wait for the next change. This run checks the dependencies every
-# day; a failure mails the maintainer.
+# week would wait for the next change. Try lockfile repairs and report any
+# failure that needs a maintainer.
 on:
   schedule:
     - cron: "17 5 * * *"
@@ -11,16 +11,90 @@ on:
 permissions:
   contents: read
 
+concurrency: dependency-audit-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   deny:
     name: Dependencies
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the Rust toolchain
         run: rustup toolchain install
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.20.2
-      - name: Check the dependencies
+      - name: Check the dependencies on other branches
+        if: github.ref != 'refs/heads/main'
         run: make deny
+      - name: Check dependencies and try lockfile repairs
+        id: repair
+        if: github.ref == 'refs/heads/main'
+        run: |
+          python3 scripts/repair-audit.py
+          changed="$(git diff --name-only HEAD)"
+          if [[ -n "$changed" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create a token for the audit bot
+        id: app
+        if: steps.repair.outputs.changed == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AUDIT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUDIT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or update the lockfile pull request
+        id: pr
+        if: steps.repair.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
+        with:
+          token: ${{ steps.app.outputs.token }}
+          base: main
+          branch: automation/audit-lockfiles
+          add-paths: |
+            core/Cargo.lock
+            web/Cargo.lock
+          commit-message: "build(deps): repair audited Cargo dependencies"
+          title: "build(deps): repair audited Cargo dependencies"
+          body: |
+            The daily audit found Rust dependencies with a security advisory or a yanked version.
+            Cargo updated the affected lockfiles within the existing manifest constraints.
+            The full dependency audit passed in both workspaces after the update.
+
+            [Audit run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+      - name: Enable squash auto-merge after required CI
+        if: steps.pr.outputs.pull-request-number != '' && steps.pr.outputs.pull-request-operation != 'closed'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.pr.outputs.pull-request-head-sha }}
+        run: |
+          # Without these rules, gh pr merge --auto can merge an already-mergeable PR immediately.
+          gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" | jq -e '
+            any(.[]; .type == "pull_request") and (
+              ["Core and web server", "Android app", "macOS app", "Docker image"] -
+              [.[] | select(.type == "required_status_checks" and .parameters.strict_required_status_checks_policy)
+                | .parameters.required_status_checks[] | select(.integration_id == 15368) | .context]
+              | length == 0
+            )
+          ' > /dev/null
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -e --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" --arg bot "${APP_SLUG}[bot]" '
+              .state == "open" and .user.login == $bot and
+              .base.ref == "main" and .head.ref == "automation/audit-lockfiles" and
+              .head.repo.full_name == $repo and .head.sha == $sha
+            ' > /dev/null
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/files" | jq -e '
+            add | length > 0 and all(.[]; .status == "modified" and
+              (.filename == "core/Cargo.lock" or .filename == "web/Cargo.lock"))
+          ' > /dev/null
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
