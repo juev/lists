@@ -29,7 +29,7 @@ icu_collator = "~2.4.1"
 jiff = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 roxmltree = "0.21"
-rusqlite = { version = "0.43", features = ["bundled", "collation", "fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "collation", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
